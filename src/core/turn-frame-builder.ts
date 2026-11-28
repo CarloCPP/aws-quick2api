@@ -19,6 +19,7 @@ export interface OutboundTurnFrameParams {
   turn: ParsedProtocolTurn;
   agentMode: string;
   thinkingEffort?: string;
+  explicitThinkingEffort?: boolean;
   chatAgentId?: string;
   effectiveCustomPrompt: string | null;
   attachments: QuickAttachment[];
@@ -28,7 +29,38 @@ export interface OutboundTurnFrameParams {
   surfaceName: "web" | "desktop";
   threadId: string;
   isIncognito: boolean;
+  hasThreadAttachments?: boolean;
   editBranch?: OutboundEditBranch;
+}
+
+export function resolveEffectiveThinkingEffort(params: {
+  agentMode: string;
+  thinkingEffort?: string;
+  explicitThinkingEffort?: boolean;
+  hasClientTools: boolean;
+  isFinal?: boolean;
+  isInternalRephraseCall?: boolean;
+}): string | undefined {
+  const {
+    agentMode,
+    thinkingEffort,
+    explicitThinkingEffort,
+    hasClientTools,
+    isFinal = true,
+    isInternalRephraseCall = false,
+  } = params;
+  if (isInternalRephraseCall) return undefined;
+  const effectiveAgentMode = isFinal ? agentMode : "fast";
+  if (effectiveAgentMode === "fast") return "off";
+  if (
+    effectiveAgentMode === "smart" &&
+    hasClientTools &&
+    !explicitThinkingEffort &&
+    (!thinkingEffort || thinkingEffort === "off")
+  ) {
+    return "low";
+  }
+  return thinkingEffort;
 }
 
 export function buildOutboundChatFrame(params: OutboundTurnFrameParams): Record<string, unknown> {
@@ -41,6 +73,7 @@ export function buildOutboundChatFrame(params: OutboundTurnFrameParams): Record<
     turn,
     agentMode,
     thinkingEffort,
+    explicitThinkingEffort,
     chatAgentId,
     effectiveCustomPrompt,
     attachments,
@@ -50,6 +83,7 @@ export function buildOutboundChatFrame(params: OutboundTurnFrameParams): Record<
     surfaceName,
     threadId,
     isIncognito,
+    hasThreadAttachments,
     editBranch,
   } = params;
 
@@ -67,17 +101,27 @@ export function buildOutboundChatFrame(params: OutboundTurnFrameParams): Record<
   const effectiveAgentMode = isFinal ? agentMode : "fast";
   // Match official desktop capture: explicitly send `"off"` for `fast` mode instead of omitting
   // (including intermediate inline-chunk ack frames which run on `fast`).
-  const effectiveThinkingEffort = isInternalRephraseCall
-    ? undefined
-    : effectiveAgentMode === "fast"
-      ? "off"
-      : thinkingEffort;
+  // For `smart` with client tools where the caller did NOT explicitly disable thinking,
+  // default `"off"` to `"low"` so the model runs a minimal internal intent check (preventing
+  // reflexive prompt-injection refusals on `<tool_call>` blocks) while keeping TTFT ~34% faster
+  // than `"medium"` and avoiding visible thinking blocks. Explicit `none`/`disabled`/`off` is always honored.
+  const effectiveThinkingEffort = resolveEffectiveThinkingEffort({
+    agentMode,
+    thinkingEffort,
+    explicitThinkingEffort,
+    hasClientTools,
+    isFinal,
+    isInternalRephraseCall,
+  });
+  const effectiveDirectChat =
+    hasClientTools && (!isFinal || (!hasThreadAttachments && attachments.length === 0 && !effectiveWebSearch));
 
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   const locale = process.env.AWS_QUICK_LOCALE?.trim() || "en";
 
   if (editBranch) {
-    // Match official desktop `edit_message` capture (omits session capability flags and `incognito`).
+    // Match official desktop `edit_message` capture while preserving `direct_chat` parity with `user_message`
+    // so Retry/Edit on local client-tool turns never falls back into AWS Quick cloud workspace refusals.
     return {
       type: "edit_message",
       payload: {
@@ -101,6 +145,7 @@ export function buildOutboundChatFrame(params: OutboundTurnFrameParams): Record<
         ...(effectiveThinkingEffort ? { thinking_effort: effectiveThinkingEffort } : {}),
         auto_routing: turn.requestedModel.trim().toLowerCase() === "auto",
         web_search_enabled: effectiveWebSearch,
+        direct_chat: effectiveDirectChat,
         user_timezone: timezone,
         user_locale: locale,
       },
@@ -133,7 +178,9 @@ export function buildOutboundChatFrame(params: OutboundTurnFrameParams): Record<
       ...(effectiveThinkingEffort ? { thinking_effort: effectiveThinkingEffort } : {}),
       auto_routing: isFinal && turn.requestedModel.trim().toLowerCase() === "auto",
       web_search_enabled: effectiveWebSearch,
-      direct_chat: false,
+      // Enable `direct_chat` for client-tool turns without attachments or native web search so AWS Quick
+      // skips cloud workspace orchestration and directly honors structured `<tool_call>` output.
+      direct_chat: effectiveDirectChat,
       voice_mode: false,
       voice_id: "matthew",
       tts_speed: 1.1,

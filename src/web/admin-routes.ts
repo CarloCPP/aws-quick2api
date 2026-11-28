@@ -864,17 +864,25 @@ export async function tryHandleWebAdminRoute(
       }
 
       const uniqueIds = [...new Set(ids)];
+      const beforeProxyBySlot = new Map(
+        keyPool.allManagedKeys().map((k) => [k.slotId, k.proxyUrl || ""] as const),
+      );
+      const changedCandidateIds: string[] = [];
       let affected = 0;
-      let changed = 0;
       for (const id of uniqueIds) {
-        const before = keyPool.allManagedKeys().find((k) => k.slotId === id);
-        if (!before) continue;
+        if (!beforeProxyBySlot.has(id)) continue;
         const nextProxy = normalizedTargets[affected % normalizedTargets.length] ?? "";
         // `updateSlotMeta` already emits `onSlotInvalidated` -> `invalidateWarmSessionsForSlot` + standby re-warm.
         keyPool.updateSlotMeta(id, { proxyUrl: nextProxy });
-        const after = keyPool.allManagedKeys().find((k) => k.slotId === id);
+        changedCandidateIds.push(id);
         affected += 1;
-        if ((before.proxyUrl || "") !== (after?.proxyUrl || "")) {
+      }
+      const afterProxyBySlot = new Map(
+        keyPool.allManagedKeys().map((k) => [k.slotId, k.proxyUrl || ""] as const),
+      );
+      let changed = 0;
+      for (const id of changedCandidateIds) {
+        if ((beforeProxyBySlot.get(id) ?? "") !== (afterProxyBySlot.get(id) ?? "")) {
           changed += 1;
         }
       }
@@ -924,11 +932,12 @@ export async function tryHandleWebAdminRoute(
         ? await ctx.syncKeyQuotas({ includeDisabled: true, forceRefresh: true, slotIds: validIds }).catch(() => [] as AccountQuotaReport[])
         : [];
       const lang = resolveAdminLang(req);
-      for (const id of validIds) {
-        const target = keyPool.allManagedKeys().find((k) => k.slotId === id);
+      const resolvedValidIds = validIds.map((id) => keyPool.resolveSlotId(id));
+      for (let i = 0; i < validIds.length; i += 1) {
+        const curId = resolvedValidIds[i]!;
+        const target = keyPool.allManagedKeys().find((k) => k.slotId === curId);
         if (!target) continue;
-        const masked = keyPool.statusSnapshot().find((s) => s.slotId === id)?.maskedKey;
-        const mine = reports.find((r) => r.maskedKey === masked);
+        const mine = reports[i] || reports.find((r) => r.maskedKey === keyPool.statusSnapshot().find((s) => s.slotId === curId)?.maskedKey);
         if (mine?.status === "error" && /HTTP (401|403)\b/.test(mine.error ?? "")) {
           keyPool.reportAuthFailure(
             target.rawKey,
@@ -937,7 +946,8 @@ export async function tryHandleWebAdminRoute(
         }
       }
       const snap = keyPool.statusSnapshot();
-      const checked = snap.filter((s) => validIds.includes(s.slotId));
+      const resolvedSet = new Set(resolvedValidIds);
+      const checked = snap.filter((s) => resolvedSet.has(s.slotId));
       const okCount = checked.filter((s) => s.enabled && !s.lastSyncError).length;
       const failedCount = checked.length - okCount;
       sendJson(res, 200, {
@@ -1007,7 +1017,15 @@ export async function tryHandleWebAdminRoute(
     const wsHost = typeof body.wsHost === "string" && body.wsHost.trim() ? body.wsHost.trim() : undefined;
     const region = typeof body.region === "string" && body.region.trim() ? body.region.trim() : undefined;
     const label = typeof body.label === "string" && body.label.trim() ? body.label.trim() : undefined;
-    const proxyUrl = typeof body.proxyUrl === "string" && body.proxyUrl.trim() ? body.proxyUrl.trim() : undefined;
+    const rawProxyUrl = typeof body.proxyUrl === "string" && body.proxyUrl.trim() ? body.proxyUrl.trim() : undefined;
+    let proxyUrl: string | undefined;
+    if (rawProxyUrl) {
+      try {
+        proxyUrl = validateProxyUrl(rawProxyUrl);
+      } catch (err) {
+        throw new GatewayError(err instanceof Error ? err.message : "Invalid proxy URL.", 400, "invalid_proxy_url");
+      }
+    }
     const chatAgentId = typeof body.chatAgentId === "string" && body.chatAgentId.trim() ? body.chatAgentId.trim() : undefined;
     const started = await startOAuthPkceFlow({
       ...(discoveryCallbackUrl ? { discoveryCallbackUrl } : {}),
@@ -1048,7 +1066,15 @@ export async function tryHandleWebAdminRoute(
       throw new GatewayError("`flowId` and `callbackUrl` strings are required.", 400, "invalid_request_error");
     }
     const label = typeof body.label === "string" && body.label.trim() ? body.label.trim() : undefined;
-    const proxyUrl = typeof body.proxyUrl === "string" && body.proxyUrl.trim() ? body.proxyUrl.trim() : undefined;
+    const rawProxyUrl = typeof body.proxyUrl === "string" && body.proxyUrl.trim() ? body.proxyUrl.trim() : undefined;
+    let proxyUrl: string | undefined;
+    if (rawProxyUrl) {
+      try {
+        proxyUrl = validateProxyUrl(rawProxyUrl);
+      } catch (err) {
+        throw new GatewayError(err instanceof Error ? err.message : "Invalid proxy URL.", 400, "invalid_proxy_url");
+      }
+    }
     const chatAgentId = typeof body.chatAgentId === "string" && body.chatAgentId.trim() ? body.chatAgentId.trim() : undefined;
     const oauthCred = await completeOAuthPkceCallback(body.flowId, body.callbackUrl);
     const nextNum = keyPool.allManagedKeys().length + 1;
@@ -1180,17 +1206,18 @@ export async function tryHandleWebAdminRoute(
     if (!target) throw new GatewayError("Key slot not found.", 404, "not_found");
     keyPool.recheckSlot(slotId);
     const reports = await ctx.syncKeyQuotas({ includeDisabled: false, forceRefresh: true, slotIds: [slotId] }).catch(() => [] as AccountQuotaReport[]);
-    const masked = keyPool.statusSnapshot().find((s) => s.slotId === slotId)?.maskedKey;
-    const mine = reports.find((r) => r.maskedKey === masked);
+    const resolvedSlotId = keyPool.resolveSlotId(slotId);
+    const updatedTarget = keyPool.allManagedKeys().find((k) => k.slotId === resolvedSlotId) || target;
+    const mine = reports[0] || reports.find((r) => r.maskedKey === keyPool.statusSnapshot().find((s) => s.slotId === resolvedSlotId)?.maskedKey);
     // A rejected key is tripped again right away so the console shows the real reason instead of "enabled".
     if (mine?.status === "error" && /HTTP (401|403)\b/.test(mine.error ?? "")) {
       const lang = resolveAdminLang(req);
       keyPool.reportAuthFailure(
-        target.rawKey,
+        updatedTarget.rawKey,
         lang === "zh" ? "重新检测仍被上游拒绝" : "Recheck rejected by upstream (401/403)."
       );
     }
-    const status = keyPool.statusSnapshot().find((s) => s.slotId === slotId);
+    const status = keyPool.statusSnapshot().find((s) => s.slotId === resolvedSlotId);
     sendJson(res, 200, {
       ok: true,
       recovered: Boolean(status?.enabled),

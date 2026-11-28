@@ -496,8 +496,8 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
   keyPool.setOnSlotInvalidated((slotId, opts) => {
     engine.invalidateWarmSessionsForSlot(slotId, opts);
   });
-  keyPool.setOnSlotRekeyed((oldSlotId, newSlotId) => {
-    engine.rekeyWarmSessionsForSlot(oldSlotId, newSlotId);
+  keyPool.setOnSlotRekeyed((oldSlotId, newSlotId, newRawKey) => {
+    engine.rekeyWarmSessionsForSlot(oldSlotId, newSlotId, newRawKey);
   });
   keyPool.setStandbyProbe((slotId) => engine.hasOpenStandbyForSlot(slotId, keyPool.getSettings().incognitoMode));
 
@@ -599,7 +599,10 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
     };
     try {
       for await (const ev of events) {
-        if (ttftMs === undefined && (ev.type === "text" || ev.type === "thinking" || ev.type === "tool_calls")) {
+        if (
+          ttftMs === undefined &&
+          (ev.type === "text" || ev.type === "thinking" || ev.type === "tool_call_start" || ev.type === "tool_calls")
+        ) {
           ttftMs = Date.now() - info.meta.startedAt;
         }
         if (ev.type === "usage") {
@@ -630,7 +633,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
     slotIds?: string[];
   } = {}) => {
     const managed = keyPool.allManagedKeys();
-    const slotFilter = opts.slotIds?.length ? new Set(opts.slotIds) : null;
+    const slotFilter = opts.slotIds?.length ? new Set(opts.slotIds.map((id) => keyPool.resolveSlotId(id))) : null;
     const targetManaged = slotFilter
       ? managed.filter((m) => slotFilter.has(m.slotId))
       : opts.includeDisabled
@@ -666,7 +669,12 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         }
         const detectedEmail = rep.identity?.userEmail;
         if (detectedEmail && detectedEmail.includes("@")) {
-          const slot = keyPool.allManagedKeys().find((m) => m.rawKey === rawKey);
+          const allNow = keyPool.allManagedKeys();
+          const slot =
+            allNow.find((m) => m.rawKey === rawKey) ||
+            (targetManaged[idx]
+              ? allNow.find((m) => m.slotId === keyPool.resolveSlotId(targetManaged[idx]!.slotId))
+              : undefined);
           const curLabel = (slot?.label || "").trim();
           if (slot && (!curLabel || /^(Account #\d+|AWS #[A-Za-z0-9]+)$/i.test(curLabel))) {
             keyPool.updateSlotMeta(slot.slotId, { label: detectedEmail });

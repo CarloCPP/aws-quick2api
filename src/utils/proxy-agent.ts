@@ -159,6 +159,10 @@ export function maskProxyUrl(raw: string | undefined): string {
  *   - `user:pass@host:port`   -> `http://user:pass@host:port`
  *   - `host:port:user:pass`   -> `http://user:pass@host:port`
  */
+function stripIpv6Brackets(host: string): string {
+  return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+}
+
 export function validateProxyUrl(raw: string | undefined): string | undefined {
   const trimmed = (raw || "").trim();
   if (!trimmed) return undefined;
@@ -170,7 +174,36 @@ export function validateProxyUrl(raw: string | undefined): string | undefined {
   if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) {
     if (candidate.includes("@")) {
       // user:pass@host:port
-      candidate = `http://${candidate}`;
+      const atIdx = candidate.lastIndexOf("@");
+      const rawCreds = candidate.slice(0, atIdx);
+      const hostPort = candidate.slice(atIdx + 1);
+      if (/[#?/]/.test(rawCreds)) {
+        throw new Error(
+          "Proxy credentials contain unescaped `#`, `?`, or `/` characters; percent-encode them (`%23`, `%3F`, `%2F`).",
+        );
+      }
+      candidate = `http://${rawCreds}@${hostPort}`;
+    } else if (candidate.startsWith("[")) {
+      // Bracketed IPv6 shorthand: [::1]:7890 or [::1]:7890:user:pass
+      const closeBracket = candidate.indexOf("]");
+      if (closeBracket <= 1 || candidate[closeBracket + 1] !== ":") {
+        throw new Error("Invalid IPv6 proxy shorthand (expected [ipv6]:port or [ipv6]:port:user:pass).");
+      }
+      const ipv6Host = candidate.slice(0, closeBracket + 1);
+      const rest = candidate.slice(closeBracket + 2).split(":");
+      const port = Number(rest[0] || "");
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error("Invalid proxy shorthand port.");
+      }
+      if (rest.length === 1) {
+        candidate = `http://${ipv6Host}:${port}`;
+      } else if (rest.length >= 3) {
+        const user = rest[1]!;
+        const pass = rest.slice(2).join(":");
+        candidate = `http://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${ipv6Host}:${port}`;
+      } else {
+        throw new Error("Invalid IPv6 proxy shorthand (expected [ipv6]:port or [ipv6]:port:user:pass).");
+      }
     } else {
       const parts = candidate.split(":");
       if (parts.length >= 4 && /^\d{1,5}$/.test(parts[1]!)) {
@@ -210,6 +243,24 @@ export function validateProxyUrl(raw: string | undefined): string | undefined {
   if (!u.hostname) {
     throw new Error("Proxy URL is missing hostname.");
   }
+  if ((u.pathname && u.pathname !== "/") || u.search || u.hash) {
+    throw new Error(
+      "Proxy URL must not contain a path, query (`?`), or fragment (`#`); percent-encode special characters in credentials (`%23`, `%3F`, `%2F`, `%40`).",
+    );
+  }
+  if (u.username || u.password) {
+    let decodedUser = "";
+    let decodedPass = "";
+    try {
+      decodedUser = u.username ? decodeURIComponent(u.username) : "";
+      decodedPass = u.password ? decodeURIComponent(u.password) : "";
+    } catch {
+      throw new Error("Proxy credentials contain invalid percent-encoding (escape literal `%` as `%25`).");
+    }
+    if (decodedUser === "***" || decodedPass === "***" || u.username === "***" || u.password === "***") {
+      throw new Error("Proxy URL contains masked `***` placeholder credentials; enter the real username/password.");
+    }
+  }
   if (u.port) {
     const p = Number(u.port);
     if (!Number.isInteger(p) || p < 1 || p > 65535) {
@@ -232,9 +283,9 @@ class HttpConnectTunnelAgent extends https.Agent {
     options: https.RequestOptions,
     callback?: (err: Error | null, stream: Duplex) => void,
   ): Duplex | null | undefined {
-    const targetHost = String(options.host || options.hostname || "");
+    const targetHost = stripIpv6Brackets(String(options.host || options.hostname || ""));
     const targetPort = Number(options.port || 443);
-    const proxyHost = this.proxyUrl.hostname;
+    const proxyHost = stripIpv6Brackets(this.proxyUrl.hostname);
     const proxyPort = Number(this.proxyUrl.port || (this.proxyUrl.protocol === "https:" ? 443 : 80));
 
     const headers: Record<string, string> = {
@@ -300,7 +351,7 @@ export function establishSocks5Tunnel(
   targetPort: number,
   timeoutMs = 10_000,
 ): Promise<net.Socket> {
-  const proxyHost = proxyUrl.hostname;
+  const proxyHost = stripIpv6Brackets(proxyUrl.hostname);
   const proxyPort = Number(proxyUrl.port || 1080);
   const username = proxyUrl.username ? decodeURIComponent(proxyUrl.username) : "";
   const password = proxyUrl.password ? decodeURIComponent(proxyUrl.password) : "";
@@ -573,7 +624,7 @@ function doProxiedHttpsRequest(
     const req = requester(
       {
         protocol: u.protocol,
-        hostname: u.hostname,
+        hostname: stripIpv6Brackets(u.hostname),
         port: u.port ? Number(u.port) : isHttp ? 80 : 443,
         path: `${u.pathname}${u.search}`,
         method: init.method || "GET",

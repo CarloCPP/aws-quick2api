@@ -1,3 +1,4 @@
+import { parseToolCallsFromText } from "../core/tool-bridge.js";
 import { GatewayError } from "../core/types.js";
 import type {
   GatewayStreamEvent,
@@ -35,7 +36,10 @@ function upgradeRoutedHeaderExact(thinking: string, actualModel: string): string
 /**
  * Shared non-streaming event accumulator used across OpenAI Chat, OpenAI Responses, and Anthropic Messages.
  */
-export async function collectTurnEvents(events: AsyncIterable<GatewayStreamEvent>): Promise<CollectedTurnResult> {
+export async function collectTurnEvents(
+  events: AsyncIterable<GatewayStreamEvent>,
+  opts?: { allowedToolNames?: Set<string>; customToolNames?: Set<string>; disableParallelToolUse?: boolean },
+): Promise<CollectedTurnResult> {
   let thinking = "";
   let text = "";
   let toolCalls: NormalizedToolCall[] = [];
@@ -71,7 +75,57 @@ export async function collectTurnEvents(events: AsyncIterable<GatewayStreamEvent
     } else if (ev.type === "done") stopReason = ev.stopReason;
   }
 
+  if (toolCalls.length === 0 && opts?.allowedToolNames && opts.allowedToolNames.size > 0 && text) {
+    const recovered = parseToolCallsFromText(text, opts.allowedToolNames, opts.customToolNames);
+    if (recovered.toolCalls.length > 0) {
+      text = recovered.cleanText;
+      toolCalls = opts.disableParallelToolUse ? recovered.toolCalls.slice(0, 1) : recovered.toolCalls;
+      stopReason = "tool_calls";
+    }
+  }
+
   return { thinking, text, toolCalls, stopReason, metrics };
+}
+
+/**
+ * Extracts active client tool whitelists for non-streaming bare-fence recovery,
+ * honoring forced `tool_choice: { type: "tool", name }`, custom `wireName`s, and parallel caps.
+ */
+export function toolRecoverySetsForTurn(
+  turn: Pick<ParsedProtocolTurn, "tools" | "toolChoice" | "rawBody">,
+): { allowedToolNames?: Set<string>; customToolNames?: Set<string>; disableParallelToolUse?: boolean } {
+  if (!turn.tools.length || turn.toolChoice === "none") return {};
+  const rawTc =
+    turn.rawBody?.tool_choice && typeof turn.rawBody.tool_choice === "object"
+      ? (turn.rawBody.tool_choice as { disable_parallel_tool_use?: unknown })
+      : undefined;
+  const disableParallelToolUse =
+    turn.rawBody?.parallel_tool_calls === false || rawTc?.disable_parallel_tool_use === true;
+  const forcedToolName =
+    typeof turn.toolChoice === "object" && turn.toolChoice.type === "tool" && turn.toolChoice.name
+      ? turn.toolChoice.name.trim()
+      : "";
+  const allowedToolNames = new Set<string>();
+  const customToolNames = new Set<string>();
+  for (const t of turn.tools) {
+    const matchesForced = !forcedToolName || t.name === forcedToolName || t.wireName === forcedToolName;
+    if (matchesForced) {
+      if (t.name) allowedToolNames.add(t.name);
+      if (t.wireName) allowedToolNames.add(t.wireName);
+    }
+    if (t.toolKind === "custom") {
+      if (t.name) customToolNames.add(t.name);
+      if (t.wireName) customToolNames.add(t.wireName);
+    }
+  }
+  if (forcedToolName && allowedToolNames.size === 0) {
+    allowedToolNames.add(forcedToolName);
+  }
+  return {
+    allowedToolNames,
+    ...(customToolNames.size > 0 ? { customToolNames } : {}),
+    ...(disableParallelToolUse ? { disableParallelToolUse: true } : {}),
+  };
 }
 
 /**

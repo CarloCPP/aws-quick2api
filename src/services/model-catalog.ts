@@ -33,18 +33,18 @@ export const AWS_QUICK_MODELS: SDKModel[] = [
   },
   {
     id: "quick-smart",
-    name: "AWS Quick Smart (Opus / GPT Sol)",
-    displayName: "Quick Smart (Opus)",
-    description: "Deeper reasoning and highest quality (typically routes to Opus / GPT Sol; supports reasoning)",
+    name: "AWS Quick Smart (Opus / Sonnet 5 / GPT Sol)",
+    displayName: "Quick Smart (Opus / Sonnet 5)",
+    description: "Deeper reasoning and highest quality (dynamically routed by AWS Quick to Opus / Sonnet 5 / GPT Sol; supports reasoning)",
     agentMode: "smart",
     thinkingEffort: "off",
     parameters: [{ id: "effort", values: ["off", "low", "medium", "high", "max"] }],
   },
   {
     id: "quick-smart-think",
-    name: "AWS Quick Smart Think (Opus)",
-    displayName: "Quick Smart Think (Opus)",
-    description: "Smart mode with high reasoning enabled by default (typically routes to Opus)",
+    name: "AWS Quick Smart Think (Opus / Sonnet 5)",
+    displayName: "Quick Smart Think (Opus / Sonnet 5)",
+    description: "Smart mode with high reasoning enabled by default (dynamically routed by AWS Quick to Opus / Sonnet 5)",
     agentMode: "smart",
     thinkingEffort: "high",
     parameters: [{ id: "effort", values: ["low", "medium", "high", "max"] }],
@@ -123,7 +123,7 @@ function matchKnownModel(requestedModel: string | undefined): {
 
   // Extract optional hyphenated effort suffix e.g. `claude-opus-5-5-high`, `quick-smart-low`, `quick-balanced-thinking`
   if (!AWS_QUICK_MODELS.some((m) => m.id === baseId)) {
-    const hypMatch = /^(.+?)-(off|none|low|medium|mid|high|xhigh|max|thinking)$/i.exec(baseId);
+    const hypMatch = /^(.+?)-(off|none|disabled|low|medium|mid|high|xhigh|max|thinking)$/i.exec(baseId);
     if (hypMatch) {
       const parsed = hypMatch[2]!.toLowerCase() === "thinking" ? "high" : parseEffort(hypMatch[2]);
       if (parsed) {
@@ -142,13 +142,13 @@ function matchKnownModel(requestedModel: string | undefined): {
   const directMatch = AWS_QUICK_MODELS.find((m) => m.id === baseId);
   const aliasMatch =
     directMatch ??
-    (/advanced/i.test(baseId)
+    (/advanced|\bgpt[-_ ]?max\b/i.test(baseId)
       ? AWS_QUICK_MODELS.find((m) => m.id === "quick-advanced")
-      : /opus|\bsmart\b/i.test(baseId)
+      : /opus|\bsmart\b|\bgpt[-_ ]?sol\b|sonnet[-_. ]?5(?![-_. ]?\d)/i.test(baseId)
         ? AWS_QUICK_MODELS.find((m) => m.id === (/think/i.test(baseId) ? "quick-smart-think" : "quick-smart"))
-        : /haiku|\bfast\b/i.test(baseId)
+        : /haiku|\bfast\b|\bgpt[-_ ]?luna\b/i.test(baseId)
           ? AWS_QUICK_MODELS.find((m) => m.id === "quick-fast")
-          : /sonnet|\bbalanced\b/i.test(baseId)
+          : /sonnet|\bbalanced\b|\bgpt[-_ ]?terra\b/i.test(baseId)
             ? AWS_QUICK_MODELS.find((m) => m.id === (/think/i.test(baseId) ? "quick-balanced-think" : "quick-balanced"))
             : undefined);
 
@@ -201,16 +201,24 @@ export function resolveModelSelection(
     ? (body.output_config as { effort?: unknown })
     : undefined;
   const thinkingObj = body.thinking && typeof body.thinking === "object"
-    ? (body.thinking as { type?: string; budget_tokens?: number })
+    ? (body.thinking as { type?: string; budget_tokens?: number; enabled?: boolean })
     : undefined;
   const explicitBodyEffort =
     parseEffort(body.reasoning_effort) ||
     parseEffort(body.effort) ||
     parseEffort(reasoningObj?.effort) ||
     parseEffort(outputConfigObj?.effort);
-  const thinkingDisabled = thinkingObj?.type === "disabled" || body.enable_thinking === false;
+  const thinkingDisabled =
+    thinkingObj?.type === "disabled" ||
+    thinkingObj?.enabled === false ||
+    (typeof thinkingObj?.budget_tokens === "number" && thinkingObj.budget_tokens <= 0) ||
+    body.thinking === false ||
+    body.reasoning === false ||
+    body.reasoning === null ||
+    body.enable_thinking === false ||
+    explicitModelEffort === "off";
   const implicitThinkingEffort: QuickThinkingEffort | undefined =
-    thinkingObj?.type === "enabled"
+    thinkingObj?.type === "enabled" && !(typeof thinkingObj.budget_tokens === "number" && thinkingObj.budget_tokens <= 0)
       ? typeof thinkingObj.budget_tokens === "number" && thinkingObj.budget_tokens < 2048
         ? "low"
         : typeof thinkingObj.budget_tokens === "number" && thinkingObj.budget_tokens < 8192
@@ -247,11 +255,14 @@ export function resolveModelSelection(
     effort = "high";
   }
 
+  const explicitThinkingEffort = Boolean(thinkingDisabled || explicitBodyEffort || explicitModelEffort);
+
   return {
     selection: {
       model: found.id,
       agentMode: found.agentMode,
       thinkingEffort: found.agentMode === "fast" ? "off" : effort,
+      explicitThinkingEffort,
     },
     canonicalId: found.id,
   };

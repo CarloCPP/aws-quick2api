@@ -48,10 +48,24 @@ export function shouldOffloadPromptToOob(params: {
   safeSingleFrameTotal: number;
   hasClientTools: boolean;
   agentMode?: string;
+  isWarmIncremental?: boolean;
+  hasExistingAttachments?: boolean;
 }): boolean {
-  const { promptJsonBytes, customPromptBytes, safeSingleFrameTotal, hasClientTools, agentMode } = params;
+  const {
+    promptJsonBytes,
+    customPromptBytes,
+    safeSingleFrameTotal,
+    hasClientTools,
+    agentMode,
+    isWarmIncremental,
+    hasExistingAttachments,
+  } = params;
   if (promptJsonBytes <= 2_048) return false;
   if (promptJsonBytes + customPromptBytes <= safeSingleFrameTotal) return false;
+  // On already-warm incremental turns (e.g. a single >46.5KB `[TOOL_RESULT]`) or turns that already
+  // carry cloud attachments (`direct_chat` is already `false`), offload directly in 1 OOB frame
+  // instead of injecting 2–4 synthetic `Reply "OK"` ack turns onto the live thread.
+  if (isWarmIncremental || hasExistingAttachments) return true;
   const preferInlineFirst =
     hasClientTools && (agentMode === "smart" || agentMode === "advanced" || agentMode === "fast");
   if (!preferInlineFirst) return true;
@@ -259,6 +273,7 @@ export async function buildPromptAndAttachmentsForTurn(
           safeSingleFrameTotal: baseSafeForImg,
           hasClientTools: hasClientToolsForImg,
           agentMode,
+          isWarmIncremental: incremental,
         });
       const willChunkInline = approxTextBytes > baseSafeForImg && !willUseOutOfBandText;
       const adaptiveImageBudget = willUseOutOfBandText
@@ -320,6 +335,8 @@ export async function buildPromptAndAttachmentsForTurn(
           safeSingleFrameTotal: baseSafeSingleFrame,
           hasClientTools: hasClientToolsForPre,
           agentMode,
+          isWarmIncremental: incremental,
+          hasExistingAttachments: true,
         })
       ) {
         const suffix = incremental ? `_${crypto.randomUUID().slice(0, 4)}` : "";
@@ -406,7 +423,6 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
     threadId,
     isWarmIncremental,
     overridePromptText,
-    customPrompt,
     isOAuthAccount,
     oauthCred,
     isWeb,
@@ -416,6 +432,7 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
     agentMode,
   } = params;
   let prompt = params.prompt;
+  let customPrompt = params.customPrompt;
   let attachments = params.attachments;
 
   const preOobPrompt = prompt;
@@ -441,6 +458,8 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
         safeSingleFrameTotal,
         hasClientTools: hasClientToolsForOob,
         agentMode,
+        isWarmIncremental,
+        hasExistingAttachments: attachments.length > 0,
       })
     ) {
       const uploadTimeoutSignal = turn.signal
@@ -530,6 +549,12 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
           fitted = fitInlineExcerpt(undefined);
         }
         prompt = fitted.wrapped;
+        // If `quick-fast` baked a strict "NEVER inspect `attached_files/`" clause into `customPrompt`
+        // before knowing this oversized turn would offload to an OOB `.txt` attachment, relax that clause
+        // so Haiku can read the attached transcript archive when needed.
+        if (customPrompt && customPrompt.includes("/ `attached_files/`")) {
+          customPrompt = customPrompt.replace(" / `attached_files/`", "");
+        }
       } catch (uploadErr) {
         const errMsg = uploadErr instanceof Error ? uploadErr.message : String(uploadErr);
         if (!(isWeb && /\((?:inner\s+)?(?:404|405)\)/i.test(errMsg))) {

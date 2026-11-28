@@ -54,6 +54,7 @@ import { RequestAttachmentCache } from "./request-attachment-cache.js";
 import {
   buildToolBridgePrompt,
   deepSanitizeClientSystemPrompt,
+  sanitizeClientSystemPromptForQuick,
   StreamingToolCallFilter,
   stripHighRiskClientHeaders,
 } from "./tool-bridge.js";
@@ -62,6 +63,7 @@ import {
   finalizePromptChunksAndOutOfBandText,
   shouldOffloadPromptToOob,
 } from "./turn-attachment-builder.js";
+import { resolveEffectiveThinkingEffort } from "./turn-frame-builder.js";
 import {
   parseRoutedModelThinkingMode,
   runTurnStream,
@@ -182,7 +184,10 @@ export class QuickExecutionEngine {
       standbyTtlMs: options.standbyTtlMs,
       onStandbyRemoved: (slotId, reason) => this.handleStandbyRemoved(slotId, reason),
     });
-    this.autoEnsureCodingAgent = process.env.AUTO_ENSURE_CODING_AGENT !== "false";
+    this.autoEnsureCodingAgent =
+      options.config.autoEnsureCodingAgent !== undefined
+        ? options.config.autoEnsureCodingAgent
+        : process.env.AUTO_ENSURE_CODING_AGENT !== "false";
     this.showRoutedModelInThinking =
       options.config.showRoutedModelInThinking ??
       parseRoutedModelThinkingMode(process.env.SHOW_ROUTED_MODEL_IN_THINKING);
@@ -270,8 +275,8 @@ export class QuickExecutionEngine {
    * Preserves live parked & standby WebSockets when an OAuth slot's single-use refresh token
    * rotates (same account, new `slotId`).
    */
-  rekeyWarmSessionsForSlot(oldSlotId: string, newSlotId: string): void {
-    this.warmPool.rekeySlot(oldSlotId, newSlotId);
+  rekeyWarmSessionsForSlot(oldSlotId: string, newSlotId: string, newRawKey?: string): void {
+    this.warmPool.rekeySlot(oldSlotId, newSlotId, newRawKey);
     const oldWsId = this.workingSessionIds.get(oldSlotId);
     if (oldWsId) {
       this.workingSessionIds.delete(oldSlotId);
@@ -284,6 +289,18 @@ export class QuickExecutionEngine {
       this.standbyDialFailures.delete(oldSlotId);
       if (!this.standbyDialFailures.has(newSlotId)) {
         this.standbyDialFailures.set(newSlotId, oldFail);
+      }
+    }
+    const oldEnsureFail = this.autoEnsureFailedSlots.get(oldSlotId);
+    if (oldEnsureFail !== undefined) {
+      this.autoEnsureFailedSlots.delete(oldSlotId);
+      this.autoEnsureFailedSlots.set(newSlotId, oldEnsureFail);
+    }
+    for (const [k, v] of Array.from(this.observedModelBySlotMode.entries())) {
+      if (k.startsWith(`${oldSlotId}:`)) {
+        const suffix = k.slice(oldSlotId.length);
+        this.observedModelBySlotMode.delete(k);
+        this.observedModelBySlotMode.set(`${newSlotId}${suffix}`, v);
       }
     }
   }
@@ -917,7 +934,8 @@ export class QuickExecutionEngine {
     }
 
     const excluded = new Set<string>();
-    const retriedAuthRefreshSlots = new Set<string>();
+    const retriedAuthRefreshKeys = new Set<string>();
+    let totalAuthRefreshRetries = 0;
     const attachmentCache = new RequestAttachmentCache();
     let requiredAccountGroup = poolOpts?.accountGroup?.trim() || undefined;
     const unsubscribeGroupRename = requiredAccountGroup
@@ -968,6 +986,9 @@ export class QuickExecutionEngine {
             capturedFilterCtx.ws = undefined;
             capturedFilterCtx.onIdleErr = undefined;
             if (errFn) staleWs.off("error", errFn);
+            if (staleWs.readyState === WebSocket.OPEN && this.warmPool.releaseUntouchedWs(lease.slotId, staleWs)) {
+              return;
+            }
             staleWs.on("error", () => { });
             try {
               staleWs.close();
@@ -1106,7 +1127,9 @@ export class QuickExecutionEngine {
             ).catch(() => undefined);
 
             if (rephrased && rephrased.trim() && rephrased.trim() !== rawTargetText.trim()) {
+              const hasActiveClientTools = turn.tools.length > 0 && turn.toolChoice !== "none";
               const editBranch =
+                !hasActiveClientTools &&
                 filterCtx?.ws &&
                   filterCtx.ws.readyState === WebSocket.OPEN &&
                   filterCtx.isWarmIncremental &&
@@ -1163,7 +1186,13 @@ export class QuickExecutionEngine {
                     isRephraseRetry: true,
                   },
                 )) {
-                  if (ev.type === "text" || ev.type === "tool_calls") {
+                  if (
+                    ev.type === "text" ||
+                    ev.type === "tool_calls" ||
+                    ev.type === "tool_call_start" ||
+                    ev.type === "tool_call_delta" ||
+                    ev.type === "tool_call_end"
+                  ) {
                     yieldedOutput = true;
                     hasEmittedClientText = true;
                   } else if (ev.type === "thinking") {
@@ -1251,16 +1280,22 @@ export class QuickExecutionEngine {
             throw new GatewayError(finalErr.message, 400, "invalid_request_error");
           }
 
-          // On 401/403 auth errors for OAuth accounts, force-refresh once before marking auth-failed.
+          // On 401/403 auth errors for OAuth accounts, force-refresh once per immutable OIDC clientId
+          // (never keyed by `lease.slotId`, which rotates on single-use refresh tokens) before marking auth-failed.
           if (
             isAuthErr &&
             !yieldedOutput &&
             !turn.signal?.aborted &&
-            !retriedAuthRefreshSlots.has(lease.slotId)
+            totalAuthRefreshRetries < 3
           ) {
             const parsedCred = parseQuickCredential(lease.apiKey);
-            if (parsedCred.mode === "oauth" && parsedCred.oauth) {
-              retriedAuthRefreshSlots.add(lease.slotId);
+            const immutableAuthKey =
+              parsedCred.mode === "oauth" && parsedCred.oauth?.clientId
+                ? `oauth:${parsedCred.oauth.clientId}`
+                : lease.slotId;
+            if (parsedCred.mode === "oauth" && parsedCred.oauth && !retriedAuthRefreshKeys.has(immutableAuthKey)) {
+              retriedAuthRefreshKeys.add(immutableAuthKey);
+              totalAuthRefreshRetries += 1;
               try {
                 await resolveOAuthAccessToken(parsedCred.oauth, true, lease.proxyUrl);
                 attempt -= 1;
@@ -1478,45 +1513,36 @@ export class QuickExecutionEngine {
       compactForCustomAgent: hasCustomAgent,
       preferClientToolsOverWorkspace: true,
       preferLocalToolsStrictly: selection.agentMode === "fast",
+      hasTurnAttachments: (turn.files?.length ?? 0) > 0 || (turn.images?.length ?? 0) > 0,
     });
     const sanitizeMode = parseSanitizeClientSystemPromptMode(
       keyPool ? keyPool.getSettings().sanitizeClientSystemPrompt : this.config.sanitizeClientSystemPrompt,
     );
     const customPromptParts: string[] = [];
     let effectiveSystemPromptChars = 0;
+    const structRule = turn.structuredOutputPrompt?.trim() || "";
     if (sanitizeMode === "strip") {
       // Strip mode: drop client-supplied systemPrompt completely, preserving ONLY gateway-bridged JSON constraints + tool schemas.
-      if (turn.structuredOutputPrompt?.trim()) {
-        const jsonRule = turn.structuredOutputPrompt.trim();
-        effectiveSystemPromptChars = jsonRule.length;
-        customPromptParts.push(jsonRule);
+      if (structRule) {
+        effectiveSystemPromptChars = structRule.length;
+        customPromptParts.push(structRule);
       }
-    } else if (turn.systemPrompt?.trim()) {
-      const rawSys = turn.systemPrompt.trim();
-      const deepSanitizeEnabled = sanitizeMode === "true" || Boolean(turnOpts?.isRephraseRetry);
-      const structRule = turn.structuredOutputPrompt?.trim() || "";
-      // Separate gateway-synthesized `structuredOutputPrompt` from caller-authored system prompt
-      // so JSON Schema constraints stay top-level and are never downgraded into caller context notes.
-      const callerRawSys =
-        structRule && rawSys.endsWith(structRule)
-          ? rawSys.slice(0, rawSys.length - structRule.length).trim()
-          : structRule && rawSys.startsWith(structRule)
-            ? rawSys.slice(structRule.length).trim()
-            : rawSys;
-      const sysText = callerRawSys
-        ? deepSanitizeEnabled
-          ? deepSanitizeClientSystemPrompt(callerRawSys)
-          : stripHighRiskClientHeaders(callerRawSys)
-        : "";
-      if (sysText) {
-        effectiveSystemPromptChars += sysText.length;
-        customPromptParts.push(
-          toolBridgePrompt && !deepSanitizeEnabled
-            ? `## Caller Instructions\nThe instructions below come from the calling application (follow them while executing requested actions via the client \`<tool_call>\` tools below):\n${sysText}`
-            : sysText,
-        );
+    } else {
+      if (turn.systemPrompt?.trim()) {
+        const rawSys = turn.systemPrompt.trim();
+        const deepSanitizeEnabled = sanitizeMode === "true" || Boolean(turnOpts?.isRephraseRetry);
+        const sysText = deepSanitizeEnabled
+          ? deepSanitizeClientSystemPrompt(rawSys)
+          : toolBridgePrompt
+            ? sanitizeClientSystemPromptForQuick(stripHighRiskClientHeaders(rawSys), true)
+            : stripHighRiskClientHeaders(rawSys);
+        if (sysText) {
+          effectiveSystemPromptChars += sysText.length;
+          customPromptParts.push(sysText);
+        }
       }
-      if (structRule && callerRawSys !== rawSys) {
+      // Keep gateway-synthesized JSON Schema constraints top-level and separate from caller notes.
+      if (structRule) {
         effectiveSystemPromptChars += structRule.length;
         customPromptParts.push(structRule);
       }
@@ -1524,8 +1550,9 @@ export class QuickExecutionEngine {
     if (toolBridgePrompt) customPromptParts.push(toolBridgePrompt);
     const customPrompt = customPromptParts.length > 0 ? customPromptParts.join("\n\n") : null;
 
+    const hasActiveClientTools = turn.tools.length > 0 && turn.toolChoice !== "none";
     let activeEditBranch = turnOpts?.editBranch;
-    const warmHit =
+    let warmHit =
       !activeEditBranch &&
         !turnOpts?.forceColdReplay &&
         turn.priorPrefixHash &&
@@ -1539,19 +1566,36 @@ export class QuickExecutionEngine {
           normalizedChatAgentId,
         )
         : undefined;
+    // AWS Quick's upstream `edit_message` handler strips `payload.custom_prompt` on the branched turn,
+    // which drops client `<tool_call>` schemas and triggers `"No devices are accessible from this turn"`.
+    // When client tools are active on a Retry/Edit (`editOriginalMessageId`), return the borrowed Primary
+    // Shared WS untouched so `takeStandby` immediately reuses the same open WS with 0 reconnects via `user_message`.
     if (!activeEditBranch && warmHit?.editOriginalMessageId) {
-      activeEditBranch = {
-        ...(warmHit.reusedWs ? { ws: warmHit.reusedWs } : {}),
-        outpostId: warmHit.reusedOutpostId || "web0",
-        originalMessageId: warmHit.editOriginalMessageId,
-        rootSessionId: warmHit.rootThreadId,
-        threadId: warmHit.threadId,
-      };
+      if (hasActiveClientTools) {
+        if (warmHit.reusedWs && warmHit.reusedWs.readyState === WebSocket.OPEN) {
+          if (!this.warmPool.releaseUntouchedWs(lease.slotId, warmHit.reusedWs)) {
+            warmHit.reusedWs.on("error", () => { });
+            try {
+              warmHit.reusedWs.close();
+            } catch { }
+          }
+        }
+        warmHit = undefined;
+      } else {
+        activeEditBranch = {
+          ...(warmHit.reusedWs ? { ws: warmHit.reusedWs } : {}),
+          outpostId: warmHit.reusedOutpostId || "web0",
+          originalMessageId: warmHit.editOriginalMessageId,
+          rootSessionId: warmHit.rootThreadId,
+          threadId: warmHit.threadId,
+        };
+      }
     }
     let warmThreadId = activeEditBranch ? activeEditBranch.threadId : warmHit?.threadId;
     const rootThreadId = activeEditBranch ? activeEditBranch.rootSessionId : warmHit?.rootThreadId;
     let reusedWs = activeEditBranch ? activeEditBranch.ws : warmHit?.reusedWs;
     let isWarmIncremental = Boolean(activeEditBranch || warmThreadId);
+    let hasThreadAttachments = Boolean(warmHit?.hasThreadAttachments);
 
     let tempReusedDead = false;
     let reusedWsTrackedActive = false;
@@ -1899,6 +1943,7 @@ export class QuickExecutionEngine {
           activeEditBranch = undefined;
           warmThreadId = undefined;
           isWarmIncremental = false;
+          hasThreadAttachments = false;
           threadId = crypto.randomUUID();
           effectiveRootThreadId = threadId;
           const coldBuilt = await buildPromptAndAttachmentsForTurn({
@@ -1935,6 +1980,17 @@ export class QuickExecutionEngine {
         ? "incognito"
         : "cloud";
 
+    const hasClientToolsForMeta = turn.tools.length > 0 && turn.toolChoice !== "none";
+    const reportedThinkingEffort =
+      resolveEffectiveThinkingEffort({
+        agentMode: selection.agentMode,
+        thinkingEffort: selection.thinkingEffort,
+        explicitThinkingEffort: selection.explicitThinkingEffort,
+        hasClientTools: hasClientToolsForMeta,
+        isFinal: true,
+        isInternalRephraseCall: isInternalHelperCall,
+      }) || selection.thinkingEffort;
+
     const buildBaseExecMeta = () => ({
       slotId: lease.slotId,
       maskedKey: lease.maskedKey,
@@ -1943,7 +1999,7 @@ export class QuickExecutionEngine {
       execMode,
       usedProxy: Boolean(resolveEffectiveProxyUrl(lease.proxyUrl, proxyTargetHintUrl)),
       agentMode: selection.agentMode,
-      thinkingEffort: selection.thinkingEffort,
+      thinkingEffort: reportedThinkingEffort,
       effectiveSystemPromptChars,
       ...(turnOpts?.isRephraseRetry ? { contentFilterRecovered: true } : {}),
       ...(turnOpts?.warmFallbackToCold ? { warmFallbackToCold: true } : {}),
@@ -1998,6 +2054,7 @@ export class QuickExecutionEngine {
         activeEditBranch = undefined;
         warmThreadId = undefined;
         isWarmIncremental = false;
+        hasThreadAttachments = false;
         threadId = crypto.randomUUID();
         effectiveRootThreadId = threadId;
         execMode = isIncognito ? "incognito" : "cloud";
@@ -2050,6 +2107,7 @@ export class QuickExecutionEngine {
         if (isIncognito && isWarmIncremental) {
           warmThreadId = undefined;
           isWarmIncremental = false;
+          hasThreadAttachments = false;
           threadId = crypto.randomUUID();
           effectiveRootThreadId = threadId;
           execMode = "incognito";
@@ -2271,8 +2329,11 @@ export class QuickExecutionEngine {
       }
     }
 
-    // OOB `.txt` upload and upstream WS dial succeeded — arm (or reset) the 15s `flushEarly` keepalive timer now.
-    onExecMeta?.({ ...buildBaseExecMeta(), flushEarlyReady: true });
+    // OOB `.txt` upload and upstream WS dial succeeded — arm the 15s `flushEarly` keepalive timer
+    // immediately for single-frame turns, or wait until the final chunk is dispatched for multi-chunk turns.
+    if (chunks.length <= 1) {
+      onExecMeta?.({ ...buildBaseExecMeta(), flushEarlyReady: true });
+    }
 
     yield* runTurnStream({
       ws,
@@ -2300,6 +2361,7 @@ export class QuickExecutionEngine {
       warmGeneration,
       isIncognito,
       isWarmIncremental,
+      hasThreadAttachments,
       isInternalHelperCall,
       isRephraseRetry: turnOpts?.isRephraseRetry,
       threadId,
@@ -2313,6 +2375,13 @@ export class QuickExecutionEngine {
       uiTagSanitizer,
       editBranch: activeEditBranch,
       onContentFilterCapture: turnOpts?.onContentFilterCapture,
+      ...(chunks.length > 1
+        ? {
+          onFinalChunkDispatched: () => {
+            onExecMeta?.({ ...buildBaseExecMeta(), flushEarlyReady: true });
+          },
+        }
+        : {}),
       runMaxTimeoutMs: this.config.runMaxTimeoutMs,
       runIdleTimeoutMs: this.config.runIdleTimeoutMs,
       showRoutedModelInThinking: keyPool
@@ -2341,10 +2410,10 @@ export class QuickExecutionEngine {
     chatAgentId?: string,
   ): Promise<string | undefined> {
     const trimmedInput = rawPrompt.trim();
-    if (!trimmedInput || trimmedInput.length > 24_000) return undefined;
+    if (!trimmedInput) return undefined;
 
-    // Code-level single-turn isolation: only send the final `[USER]:` turn to the helper model
-    // so multi-turn history is never echoed, truncated, or mutated by `quick-fast`.
+    // Code-level single-turn isolation: extract the final `[USER]:` turn BEFORE applying the 20KB
+    // helper-model length cap so 24KB–185KB multi-chunk inline transcripts still recover cleanly!
     const { prefix, lastUser, hasMarkers } = splitTrailingUserTurn(trimmedInput);
     const targetText = lastUser || trimmedInput;
     if (!targetText || targetText.length > 20_000) return undefined;

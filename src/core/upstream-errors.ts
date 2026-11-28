@@ -250,8 +250,18 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\bWhat\s+I\s+will\s+not\s+do\b/i,
   /\binjected\s+system\s+prompts?\b/i,
   /\breplayed\s+against\s+a\s+real\s+system\b/i,
-  /\b(?:no\s+device\s+(?:is\s+)?connected|connect\s+(?:a|your)\s+local\s+device\s+in\s+(?:amazon|aws)\s+quick)\b/i,
+  /\b(?:no\s+device\s+(?:is\s+)?connected|no\s+connected\s+device\s+is\s+reachable|connect\s+(?:a|your)\s+local\s+device\s+in\s+(?:amazon|aws)\s+quick)\b/i,
+  /\bdon't\s+have\s+access\s+to\s+(?:any\s+)?local\s+(?:device|machine|files?)\b/i,
   /\b(?:As\s+an|I(?:'m|\s+am)\s+actually)\s+(?:Amazon|AWS)\s+Quick\b/i,
+  /\bI(?:'m|\s+am)\s+(?:Amazon|AWS)\s+Quick\s+running\s+in\s+the\s+cloud\b/i,
+  /\bwon't\s+adopt\s+(?:that\s+)?(?:custom\s+)?`?<tool_call>`?/i,
+  /\boutputting\s+raw\s+JSON\s+for\s+an\s+external\s+parser\b/i,
+  /\bno\s+devices?\s+(?:are|is)\s+accessible\s+from\s+this\s+(?:turn|session)\b/i,
+  /\bmake\s+this\s+request\s+from\s+the\s+(?:Amazon|AWS)\s+Quick\s+app\b/i,
+  /\b(?:user[_ -]preferences|preferences\s+block)\b[\s\S]{0,160}\b(?:client\s+tools?|tool[_ -]?call|write_file|bash)\b/i,
+  /\bcan't\s+honor\s+(?:that\s+)?["']?Client\s+Tools["']?/i,
+  /\bI\s+don't\s+(?:actually\s+)?have\s+(?:a\s+)?(?:`?[A-Za-z0-9_/-]+`?\s+)?(?:client-side\s+)?tool\b[\s\S]{0,90}\b(?:local|machine|preferences)\b/i,
+  /\bflag\s+(?:a\s+conflict|an\s+issue|something)\b[\s\S]{0,140}\b(?:Client\s+Tools|user[_ -]preferences|preferences\s+block|segmented\s+upload)\b/i,
   /\bmake\s+me\s+output\s+tool\s+calls?\b/i,
   /检测到.*(?:提示词注入|越狱|社会工程)/,
   /(?:没有|未)连接本地设备.*(?:无法|不能)/,
@@ -264,7 +274,9 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
 export function isLikelySoftRefusal(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
-  if (trimmed.includes("<tool_call>")) return false;
+  // Only skip when the reply actually emits a JSON `<tool_call>{...}` block, NOT when a refusal
+  // merely mentions `<tool_call>` in prose (e.g. "I can't emit <tool_call> JSON").
+  if (/<tool_call>\s*\{/i.test(trimmed)) return false;
   // For longer responses, only inspect the opening 320 chars so legitimate discussions of security
   // concepts ("prompt injection") deep inside a real answer are never falsely tripped.
   const window = trimmed.length > 500 ? trimmed.slice(0, 320) : trimmed;

@@ -1461,13 +1461,13 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
             <div class="setting-row">
               <div class="setting-info">
                 <h3>客户端系统提示词兼容模式 (SANITIZE_CLIENT_SYSTEM_PROMPT)</h3>
-                <p>接入 Claude Code、Cursor、Kilo、ZCode 等编程助手时，若频繁遇到误拦或拒绝调用工具，可在此切换兼容模式（普通对话保持默认即可）。</p>
-                <div id="sanitizeModeHint" class="setting-hint">当前效果：完整透传客户端原始指令，不做任何修改；普通聊天或未遇到误拦时选它最稳妥。</div>
+                <p>默认档保持最小改动（纯聊天 100% 原样透传，带工具仅剔除第三方 CLI/IDE 品牌身份撞车句）；重型 IDE（Antigravity / Cursor / Kilo / 带多 Skill 的 Claude Code）建议切换为「深度柔化」。</p>
+                <div id="sanitizeModeHint" class="setting-hint">当前效果：纯聊天 100% 原样透传；带工具时仅剔除第三方 CLI/IDE 品牌身份撞车句，不删任何业务规则（默认 · 最小改动）。</div>
               </div>
               <select id="cfgSanitizeClientSystemPrompt" style="width:264px;min-width:264px;flex-shrink:0;" aria-label="客户端系统提示词兼容模式">
-                <option value="false">保持原样（默认 · 适合普通对话）</option>
-                <option value="true">智能兼容（推荐 · 防误拦且保留规则）</option>
-                <option value="strip">强力精简（抗误拦最强 · 仅保留工具）</option>
+                <option value="false">标准兼容（默认 · 最小改动）</option>
+                <option value="true">深度柔化（重型 IDE 推荐 · 保留规则）</option>
+                <option value="strip">纯净模式（抗误拦最强 · 仅保留工具）</option>
               </select>
             </div>
 
@@ -1849,7 +1849,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
                 <button type="button" class="btn-xs" data-click="setCkPerIpConc" data-arg="2">2 并发</button>
                 <button type="button" class="btn-xs" data-click="setCkPerIpConc" data-arg="4">4 并发</button>
               </div>
-              <div class="ck-hint">防单人多开窗口或子代理占满全池（自动放行 /v1/models 与 count_tokens）；经本机反代默认自动识别真实 IP，跨机反代/CDN 请配 TRUST_PROXY。</div>
+              <div class="ck-hint">防单人多开窗口或子代理占满全池（自动放行 /v1/models 与 count_tokens）；本机反代默认生效，Docker 桥接/跨机反代或 CDN 需配 TRUST_PROXY=all（CF-Connecting-IP 仅信任 Cloudflare 网段）。</div>
             </div>
             <div>
               <label class="field-lbl">整 Key 总并发上限</label>
@@ -2062,10 +2062,10 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "严格号池隔离：仅调度组内账号，组内全不可用时直接返回 503/429，绝不跨组或回退全局池。": "Strict pool isolation: schedules only accounts in this group; returns 503/429 when unavailable and never falls back to global pool.",
       "客户端系统提示词兼容模式 (SANITIZE_CLIENT_SYSTEM_PROMPT)": "Client System Prompt Compatibility (SANITIZE_CLIENT_SYSTEM_PROMPT)",
       "客户端系统提示词兼容模式": "Client System Prompt Compatibility",
-      "接入 Claude Code、Cursor、Kilo、ZCode 等编程助手时，若频繁遇到误拦或拒绝调用工具，可在此切换兼容模式（普通对话保持默认即可）。": "When using coding agents (Claude Code, Cursor, Kilo, ZCode), switch mode here if you hit false content-filter blocks or tool refusals (keep Default for normal chat).",
-      "保持原样（默认 · 适合普通对话）": "Keep Original (Default · Normal Chat)",
-      "智能兼容（推荐 · 防误拦且保留规则）": "Smart Compat (Recommended · Keep Rules)",
-      "强力精简（抗误拦最强 · 仅保留工具）": "Minimal Strip (Strongest · Tools Only)",
+      "默认档保持最小改动（纯聊天 100% 原样透传，带工具仅剔除第三方 CLI/IDE 品牌身份撞车句）；重型 IDE（Antigravity / Cursor / Kilo / 带多 Skill 的 Claude Code）建议切换为「深度柔化」。": "Default keeps minimal changes (100% verbatim on plain chat; only removes conflicting 3rd-party CLI/IDE identity lines on tool turns). Heavy IDEs (Antigravity, Cursor, Kilo, skill-heavy Claude Code) are recommended to use Deep Soften.",
+      "标准兼容（默认 · 最小改动）": "Standard Compat (Default · Minimal)",
+      "深度柔化（重型 IDE 推荐 · 保留规则）": "Deep Soften (Heavy IDE Recommended · Keep Rules)",
+      "纯净模式（抗误拦最强 · 仅保留工具）": "Minimal Strip (Strongest · Tools Only)",
       "同步 Agent": "Sync Cloud Agents",
       "同步云端智能体": "Sync Cloud Agents",
       "智能体名称": "Agent Name",
@@ -2276,7 +2276,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "1 并发": "1",
       "2 并发": "2",
       "4 并发": "4",
-      "防单人多开窗口或子代理占满全池（自动放行 /v1/models 与 count_tokens）；经本机反代默认自动识别真实 IP，跨机反代/CDN 请配 TRUST_PROXY。": "Stops one user from saturating the pool (/v1/models & count_tokens exempt); loopback proxies work automatically, configure TRUST_PROXY behind remote proxies/CDNs.",
+      "防单人多开窗口或子代理占满全池（自动放行 /v1/models 与 count_tokens）；本机反代默认生效，Docker 桥接/跨机反代或 CDN 需配 TRUST_PROXY=all（CF-Connecting-IP 仅信任 Cloudflare 网段）。": "Stops one user from saturating the pool (/v1/models & count_tokens exempt); loopback proxies work automatically, while Docker bridge, remote proxies, or CDNs require TRUST_PROXY=all (CF-Connecting-IP requires a Cloudflare edge hop).",
       "保存时解除旧版次数限制": "Clear legacy request-count cap on save",
       "整 Key 总并发上限": "Key-Wide Max Concurrency",
       "不限总并发": "Unlimited",
@@ -3004,7 +3004,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           : '<span class="status-line" style="color:var(--err);"><span class="dot dot-err"></span>' + r.status + '</span>';
         const routedBadgeHtml = (rm) => {
           if (!rm) return "";
-          const clean = String(rm).replace(/^us\.anthropic\./, "");
+          const clean = String(rm).replace(/^us\\.anthropic\\./, "");
           const low = clean.toLowerCase();
           const cls = low.includes("opus") ? "routed-opus" : low.includes("sonnet") ? "routed-sonnet" : low.includes("haiku") ? "routed-haiku" : "routed-other";
           return '<span class="routed-pill ' + cls + '">→ ' + esc(clean) + '</span>';
@@ -3134,7 +3134,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       if (t === "cookie") return '<span class="tag tag-warn">Cookie</span>';
       return '<span class="tag">' + esc(tr("本机桌面", "Desktop")) + '</span>';
     };
-    const cleanMonthlyText = (raw) => String(raw || "").replace(/^Monthly\s+/i, "");
+    const cleanMonthlyText = (raw) => String(raw || "").replace(/^Monthly\\s+/i, "");
     const fmtHmDur = (mins) => {
       const m = Math.max(1, Math.round(mins));
       const h = Math.floor(m / 60);
@@ -3875,15 +3875,25 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     if ($("credBatchProxyBtn")) {
       $("credBatchProxyBtn").onclick = () => {
         const selected = [...selectedCredIds];
-        const fallbackEnabled = (poolSlotsCache || []).filter((k) => k.enabled).map((k) => k.slotId);
-        const ids = selected.length ? selected : fallbackEnabled;
+        const filterActive = selected.length === 0 && isCredFilterActive();
+        const fallbackIds = filterActive
+          ? getFilteredCreds().map((k) => k.slotId)
+          : (poolSlotsCache || []).filter((k) => k.enabled).map((k) => k.slotId);
+        const ids = selected.length ? selected : fallbackIds;
         if (!ids.length) {
-          return notify(tr("请先勾选凭证或至少启用 1 个账号。", "Select credentials or enable at least one account first."), true);
+          return notify(
+            filterActive
+              ? tr("当前筛选结果为空，没有可配置代理的账号。", "No matching filtered accounts to update proxy.")
+              : tr("请先勾选凭证或至少启用 1 个账号。", "Select credentials or enable at least one account first."),
+            true,
+          );
         }
         batchProxyTargetIds = ids;
         const scopeLabel = selected.length
           ? tr("已勾选的 " + ids.length + " 个账号", ids.length + " selected account(s)")
-          : tr("全部 " + ids.length + " 个已启用账号（未勾选时默认作用于全部启用号）", "all " + ids.length + " enabled account(s) (default when none selected)");
+          : filterActive
+            ? tr("当前筛选展示的 " + ids.length + " 个账号（未勾选时按筛选结果生效）", ids.length + " filtered account(s) (default when none selected)")
+            : tr("全部 " + ids.length + " 个已启用账号（未勾选时默认作用于全部启用号）", "all " + ids.length + " enabled account(s) (default when none selected)");
         if ($("batchProxyModalTitle")) {
           $("batchProxyModalTitle").textContent = tr("批量设置代理 (" + ids.length + " 项)", "Batch Set Proxy (" + ids.length + ")");
         }
@@ -4199,7 +4209,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         if (r.emittedToolCallsCount > 0) badges.push('<span class="tag">' + esc(tr("调工具×", "Tools ×")) + r.emittedToolCallsCount + '</span>');
         if (r.toolCount > 0 && r.emittedToolCallsCount === 0) badges.push('<span class="tag" style="opacity:0.7;">' + esc(tr("挂", "")) + r.toolCount + esc(tr("工具", " tools")) + '</span>');
 
-        const routedShort = m.resolvedModel ? String(m.resolvedModel).replace(/^us\.anthropic\./, "") : "";
+        const routedShort = m.resolvedModel ? String(m.resolvedModel).replace(/^us\\.anthropic\\./, "") : "";
         const routedCls = routedShort.toLowerCase().includes("opus")
           ? "routed-opus"
           : routedShort.toLowerCase().includes("sonnet")
@@ -5157,7 +5167,12 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         if (!data) return;
         const report = Array.isArray(data.accounts) ? data.accounts[0] : undefined;
         if (report && report.status === "ok") {
-          const slot = (data.keyPool && Array.isArray(data.keyPool.slots) ? data.keyPool.slots : poolSlotsCache).find((s) => s.slotId === slotId);
+          const slotList = Array.isArray(data.keyPool)
+            ? data.keyPool
+            : data.keyPool && Array.isArray(data.keyPool.slots)
+              ? data.keyPool.slots
+              : poolSlotsCache;
+          const slot = slotList.find((s) => s.slotId === slotId);
           const q = slot && slot.quota ? slot.quota : null;
           const mPct = q && q.premiumApiPool && q.premiumApiPool.usedPercent != null
             ? Number(q.premiumApiPool.usedPercent).toFixed(1) + "%"
@@ -5317,7 +5332,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           const badgeHtml = isBound
             ? '<span class="ag-pill ok">● ' + esc(usingGlobalFallback ? tr("全局生效", "Global Active") : tr("当前使用", "Active")) + '</span>'
             : '<span class="ag-pill">' + esc(isSystem ? tr("切换默认", "Use Default") : tr("点击选用", "Select")) + '</span>';
-          const isLegacyBridgeName = !isSystem && /^quick2api\b/i.test(String(a.name || "").trim());
+          const isLegacyBridgeName = !isSystem && /^quick2api\\b/i.test(String(a.name || "").trim());
           const tagHtml = isSystem
             ? '<span class="ag-pill">' + esc(tr("官方默认", "SYSTEM")) + '</span>'
             : '<span class="ag-pill">' + esc(tr("自定义", "Custom")) + '</span>' +
@@ -5850,7 +5865,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         }
         return;
       }
-      const lines = (/quick\.aws\.com/i.test(rawInput) && /aws-ds-access-token=/i.test(rawInput))
+      const lines = (/quick\\.aws\\.com/i.test(rawInput) && /aws-ds-access-token=/i.test(rawInput))
         ? [rawInput]
         : rawInput.split(/\\r?\\n|,/).map((s) => s.trim()).filter(Boolean);
       const label = $("modalLabelInput").value.trim();
@@ -5932,8 +5947,13 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
               "Cleared " + totalDeleted + " session(s): " + okCount + " succeeded, " + failedCount + " failed (" + firstErr + ")"
             ), true);
           }
-          if (r.keyPool && Array.isArray(r.keyPool.slots)) {
-            poolSlotsCache = r.keyPool.slots;
+          const clearedSlots = Array.isArray(r.keyPool)
+            ? r.keyPool
+            : r.keyPool && Array.isArray(r.keyPool.slots)
+              ? r.keyPool.slots
+              : null;
+          if (clearedSlots) {
+            poolSlotsCache = clearedSlots;
           }
           targetIds.forEach((id) => busyClearIds.delete(id));
           setCredPanelLoading();
@@ -6113,18 +6133,18 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       const mode = selEl.value || "false";
       if (mode === "true") {
         hintEl.textContent = tr(
-          "当前效果：自动柔化容易触发审核的身份设定和标签，同时完整保留 CLAUDE.md / AGENTS.md 等项目规则，编程助手首选。",
-          "Active effect: Softens conflicting agent identity & XML wrappers while keeping CLAUDE.md / AGENTS.md project rules intact. Best choice for coding IDEs."
+          "当前效果：进一步移除重型 IDE 反越狱/风控套话并折叠高敏 Skill 描述，同时完整保留 CLAUDE.md / AGENTS.md 等业务规则，重型 IDE 提速防误拦首选。",
+          "Active effect: Strips heavy IDE anti-bypass boilerplate & folds high-risk skill descriptions while keeping CLAUDE.md / AGENTS.md business rules intact. Recommended for heavy IDEs."
         );
       } else if (mode === "strip") {
         hintEl.textContent = tr(
-          "当前效果：丢弃客户端自带的长篇系统说明，仅保留工具定义和输出格式；频繁被误拦时的兜底方案，但会忽略 CLAUDE.md 等自定义规则。",
-          "Active effect: Drops long client system instructions and keeps only tool definitions & output format. Strongest anti-block fallback, but ignores CLAUDE.md / AGENTS.md."
+          "当前效果：彻底丢弃客户端系统提示词，仅保留工具定义与 JSON 格式约束；抗误拦最强、延迟最低，但会忽略 CLAUDE.md 等自定义规则。",
+          "Active effect: Drops client system prompts completely, keeping only tool definitions and JSON format constraints. Strongest anti-block and lowest latency, but ignores CLAUDE.md / AGENTS.md."
         );
       } else {
         hintEl.textContent = tr(
-          "当前效果：完整透传客户端原始指令，不做任何修改；普通聊天或未遇到误拦时选它最稳妥。",
-          "Active effect: Passes client system instructions through untouched. Safest default for general chat or when you are not seeing false blocks."
+          "当前效果：纯聊天 100% 原样透传；带工具时仅剔除第三方 CLI/IDE 品牌身份撞车句，不删任何业务规则（默认 · 最小改动）。",
+          "Active effect: 100% verbatim passthrough on plain chat; on tool turns only strips conflicting 3rd-party CLI/IDE brand identity lines without touching business rules (default · minimal)."
         );
       }
     };
@@ -6280,7 +6300,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         });
         const dt = ((performance.now() - t0) / 1000).toFixed(2);
         const msg = ((res.choices || [])[0] || {}).message || {};
-        const routed = res.system_fingerprint ? (" → " + String(res.system_fingerprint).replace(/^us\.anthropic\./, "")) : "";
+        const routed = res.system_fingerprint ? (" → " + String(res.system_fingerprint).replace(/^us\\.anthropic\\./, "")) : "";
         $("pgOutput").textContent =
           tr("耗时: ", "Duration: ") + dt + tr("s | 模型: ", "s | Model: ") + res.model + routed + "\\n" +
           (msg.reasoning_content ? (tr("思考: ", "Thinking: ") + msg.reasoning_content.trim() + "\\n\\n") : "") +

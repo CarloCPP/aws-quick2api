@@ -21,6 +21,8 @@ export interface ModelSelection {
   parameters?: Record<string, string>;
   agentMode: QuickAgentMode;
   thinkingEffort: QuickThinkingEffort;
+  /** True when caller explicitly set thinking/effort (via model suffix/brackets or request body). */
+  explicitThinkingEffort?: boolean;
 }
 
 export interface CloudSessionMeta {

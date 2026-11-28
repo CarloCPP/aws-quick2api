@@ -13,7 +13,7 @@ import { computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialo
 import { deriveConversationAffinityKey } from "../core/session-affinity.js";
 import { formatHistoryToolCall } from "../core/tool-bridge.js";
 import { resolveKnownModelId } from "../services/model-catalog.js";
-import { buildStructuredOutputBridgePrompt, officialErrorType, requireModelField, collectTurnEvents, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
+import { buildStructuredOutputBridgePrompt, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
 
 function flattenAnthropicSystem(system: unknown): string | undefined {
   if (typeof system === "string") return system.trim() || undefined;
@@ -361,7 +361,7 @@ export function parseAnthropicMessagesRequest(
 
   const requestedModel = requireModelField(body);
   const rawSystemPrompt = flattenAnthropicSystem(body.system);
-  const systemPrompt = [rawSystemPrompt, structuredOutputPrompt].filter(Boolean).join("\n\n") || undefined;
+  const systemPrompt = rawSystemPrompt || undefined;
   const { customTools: tools, nativeSdkTools } = parseAnthropicTools(body.tools);
   const toolChoice = parseAnthropicToolChoice(body.tool_choice);
 
@@ -642,7 +642,10 @@ export const anthropicMessagesAdapter: ProtocolAdapter = {
   parse: (body, headers, signal) => parseAnthropicMessagesRequest(body, headers, signal),
   async collectJson(events, turn) {
     const id = `msg_${crypto.randomUUID().replace(/-/g, "")}`;
-    const { thinking, text, toolCalls, stopReason: rawStop, metrics } = await collectTurnEvents(events);
+    const { thinking, text, toolCalls, stopReason: rawStop, metrics } = await collectTurnEvents(
+      events,
+      toolRecoverySetsForTurn(turn),
+    );
     const stopReason = rawStop === "tool_calls" ? "tool_use" : rawStop === "length" ? "max_tokens" : "end_turn";
 
     const content: Array<Record<string, unknown>> = [];

@@ -20,6 +20,7 @@ import {
   type LbStrategy,
   type RoutedModelThinkingMode,
   type SanitizeClientSystemPromptMode,
+  type TrustProxyPolicy,
 } from "./types.js";
 
 export function readDotEnvRaw(explicitPath?: string): {
@@ -153,11 +154,16 @@ function parseKeyAddedAt(raw: string | undefined): Record<string, number> {
   return {};
 }
 
-function parseTrustProxy(raw: string | undefined): "loopback" | "all" | "off" {
-  const s = (raw || "").trim().toLowerCase();
-  if (s === "all" || s === "true" || s === "1") return "all";
-  if (s === "off" || s === "false" || s === "0") return "off";
-  return "loopback";
+export function parseTrustProxy(raw: string | undefined): TrustProxyPolicy {
+  const s = (raw || "").trim();
+  const low = s.toLowerCase();
+  if (!low || low === "loopback") return "loopback";
+  if (low === "private" || low === "docker" || low === "lan") return "private";
+  if (low === "cloudflare" || low === "cf") return "cloudflare";
+  if (low === "all" || low === "true" || low === "1") return "all";
+  if (low === "off" || low === "false" || low === "0" || low === "none") return "off";
+  // Allow explicit comma-separated trusted proxy IP(s) or CIDR(s), e.g. "203.0.113.10,10.0.0.0/8"
+  return s;
 }
 
 function parseLbStrategy(raw: string | undefined): LbStrategy {

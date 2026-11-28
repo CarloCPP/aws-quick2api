@@ -69,31 +69,39 @@ export function buildOutOfBandContextPrompt(
   const totalChars = fullPrompt.length;
   const label = isIncremental ? "full incremental context" : "full conversation/context";
   const toolFooter = hasClientTools
-    ? "\n\n[Client tool reminder: For actions matching the Client Tools schema (files, directories, shell, or external APIs), emit matching `<tool_call>` JSON blocks.]"
+    ? "\n\n[Client tool reminder: For actions matching the provided tool schemas (files, directories, shell, or external APIs), emit matching `<tool_call>` JSON blocks.]"
     : "";
   if (maxInlineChars <= 0) {
     if (hasClientTools && !isIncremental) {
-      return `[Earlier transcript archive of this session (${totalChars.toLocaleString()} chars; attached for reference only, not a file in the user's local repository). Inspect the attached transcript archive directly only if needed to recover the user's request, then answer or emit client \`<tool_call>\` blocks for requested actions.]${toolFooter}`;
+      return `[Earlier transcript archive of this session (${totalChars.toLocaleString()} chars; attached for reference only, not a file in the user's local repository). Inspect the attached transcript archive directly if needed to recover earlier turns or the user's request, then answer or emit \`<tool_call>\` blocks for requested actions.]${toolFooter}`;
     }
     if (hasClientTools && isIncremental) {
-      return `[The ${label} (${totalChars.toLocaleString()} chars, such as large current-turn tool output) is attached as \`${filename}\`. Inspect the attached \`${filename}\` directly to read the omitted content, then answer or emit client \`<tool_call>\` blocks for any next actions.]${toolFooter}`;
+      return `[The ${label} (${totalChars.toLocaleString()} chars, such as large current-turn tool output) is attached as \`${filename}\`. Inspect the attached \`${filename}\` directly to read the omitted content, then answer or emit \`<tool_call>\` blocks for any next actions.]${toolFooter}`;
     }
     return `[The ${label} (${totalChars.toLocaleString()} chars) is attached as \`${filename}\`. Inspect the attached \`${filename}\` directly in a single targeted search/read without narrating the file read, then respond directly.]`;
   }
 
   const header =
     hasClientTools && !isIncremental
-      ? `[Earlier transcript archive of this session (${totalChars.toLocaleString()} chars; attached for reference only, not a file in the user's local repository). Recent turns and the latest request are excerpted below. Answer directly from the excerpt if sufficient; only read the attached transcript archive if older context not shown below is needed. For actions matching the Client Tools schema, emit client \`<tool_call>\` blocks.]`
+      ? `[Earlier transcript archive of this session (${totalChars.toLocaleString()} chars; attached for reference only, not a file in the user's local repository). Session start, recent turns, and the latest request are excerpted below. Answer directly from the excerpt if sufficient; if middle turns not shown below are needed, inspect the attached transcript archive first, then emit \`<tool_call>\` blocks for requested actions.]`
       : hasClientTools && isIncremental
-        ? `[The ${label} (${totalChars.toLocaleString()} chars, including large current-turn input or tool output) is attached as \`${filename}\`, with the opening and tail excerpted below. Answer directly if the excerpt below is sufficient; otherwise inspect the attached \`${filename}\` directly for the middle portion, and use client \`<tool_call>\` blocks for any next tool actions.]`
+        ? `[The ${label} (${totalChars.toLocaleString()} chars, including large current-turn input or tool output) is attached as \`${filename}\`, with the opening and tail excerpted below. Answer directly if the excerpt below is sufficient; otherwise inspect the attached \`${filename}\` directly for the middle portion, and use \`<tool_call>\` blocks for any next tool actions.]`
         : `[The ${label} (${totalChars.toLocaleString()} chars) is attached as \`${filename}\`, with the latest request and recent context excerpted below. Answer directly if the excerpt below already has everything needed; if earlier details, code, or facts are missing or referenced, inspect the attached \`${filename}\` directly in a single targeted search/read without narrating the file read, then respond directly.]`;
 
   if (totalChars <= maxInlineChars) {
     return [header, "", fullPrompt.trim()].join("\n") + toolFooter;
   }
 
-  const headBudget = Math.min(1_100, Math.floor(maxInlineChars * 0.32));
-  const tailBudget = Math.max(0, maxInlineChars - headBudget);
+  const useExplicitHint = Boolean(openingHintSource && openingHintSource.trim());
+  // On multi-turn cold replays where `openingHintSource` holds only the latest user turn, reserve
+  // a compact slice for Turn 1 (`[Session start]`) so initial project goals/constants stay immediately visible inline.
+  const sessionStartBudget =
+    useExplicitHint && !isIncremental && maxInlineChars >= 900
+      ? Math.min(1_200, Math.floor(maxInlineChars * 0.22))
+      : 0;
+  const remainingInlineBudget = Math.max(0, maxInlineChars - sessionStartBudget);
+  const headBudget = Math.min(1_100, Math.floor(remainingInlineBudget * 0.32));
+  const tailBudget = Math.max(0, remainingInlineBudget - headBudget);
 
   let tailStart = Math.max(0, totalChars - tailBudget);
   if (tailStart > 0) {
@@ -105,7 +113,18 @@ export function buildOutOfBandContextPrompt(
   }
   const tailText = fullPrompt.slice(tailStart).trimStart();
 
-  const useExplicitHint = Boolean(openingHintSource && openingHintSource.trim());
+  let sessionStartSnippet = "";
+  if (sessionStartBudget > 0 && tailStart > 0) {
+    let sEnd = Math.min(sessionStartBudget, tailStart);
+    const prevNl = fullPrompt.lastIndexOf("\n", sEnd);
+    if (prevNl > Math.floor(sessionStartBudget * 0.45)) sEnd = prevNl;
+    sEnd = clampSurrogateEnd(fullPrompt, sEnd);
+    const candidateStart = fullPrompt.slice(0, sEnd).trim();
+    if (candidateStart && !tailText.includes(candidateStart)) {
+      sessionStartSnippet = candidateStart;
+    }
+  }
+
   const headSource = useExplicitHint ? openingHintSource! : fullPrompt;
   let headSnippet = "";
   let headMergedContiguously = false;
@@ -129,7 +148,10 @@ export function buildOutOfBandContextPrompt(
   }
 
   // Deduplicate partial overlap when openingHintSource (latest user turn) overlaps the start of tailText
-  let includeHead = Boolean(headSnippet) && !tailText.includes(headSnippet);
+  let includeHead =
+    Boolean(headSnippet) &&
+    !tailText.includes(headSnippet) &&
+    (!sessionStartSnippet || !sessionStartSnippet.includes(headSnippet));
   if (includeHead && useExplicitHint && tailText.length >= 24) {
     const tailProbe = tailText.slice(0, Math.min(80, tailText.length));
     const overlapIdx = headSnippet.indexOf(tailProbe);
@@ -142,11 +164,21 @@ export function buildOutOfBandContextPrompt(
     }
   }
 
-  const bodyParts = includeHead
-    ? headMergedContiguously
-      ? [`[Opening of latest request]\n${headSnippet}`, tailText]
-      : [`[Opening of latest request]\n${headSnippet}`, "...", `[Trailing context]\n${tailText}`]
-    : [tailText];
+  const bodyParts: string[] = [];
+  if (sessionStartSnippet) {
+    bodyParts.push(`[Session start]\n${sessionStartSnippet}`, "...");
+  }
+  if (includeHead) {
+    if (headMergedContiguously) {
+      bodyParts.push(`[Opening of latest request]\n${headSnippet}`, tailText);
+    } else {
+      bodyParts.push(`[Opening of latest request]\n${headSnippet}`, "...", `[Trailing context]\n${tailText}`);
+    }
+  } else if (sessionStartSnippet) {
+    bodyParts.push(`[Trailing context]\n${tailText}`);
+  } else {
+    bodyParts.push(tailText);
+  }
 
   return [header, "", ...bodyParts].join("\n") + toolFooter;
 }
@@ -825,12 +857,36 @@ export function splitPromptIntoSafeChunks(
       keptBytes += chBytes;
       keepStart = prevIdx;
     }
-    // Avoid splitting UTF-16 surrogate pairs and snap to a nearby newline boundary
+    // Avoid splitting UTF-16 surrogate pairs and snap to a nearby newline boundary,
+    // NEVER slicing into trailing structured JSON / tool-schema sections (spilling half-sliced tool
+    // schemas into `user_message.text` trips untrusted prompt-injection heuristics).
+    const markerCandidates = [
+      customPrompt.lastIndexOf("\nOutput format preference:"),
+      customPrompt.lastIndexOf("\n## Structured JSON Output Requirement"),
+      customPrompt.lastIndexOf("\n## Structured JSON Schema Output Requirement"),
+      customPrompt.lastIndexOf("\n## Client Tools (JSON Schema)"),
+      customPrompt.lastIndexOf("\n## Tool Schemas (JSON)"),
+    ].filter((idx) => idx >= 0);
+    const earliestProtectedMarker = markerCandidates.length > 0 ? Math.min(...markerCandidates) : -1;
+    const toolSectionStart = earliestProtectedMarker >= 0 ? earliestProtectedMarker + 1 : -1;
+    if (
+      toolSectionStart >= 0 &&
+      keepStart > toolSectionStart &&
+      jsonStringUtf8Bytes(customPrompt.slice(toolSectionStart)) <= Math.max(4_096, safeFinalTotal - 2_048)
+    ) {
+      keepStart = toolSectionStart;
+    }
     if (keepStart > 0 && keepStart < customPrompt.length) {
       const code = customPrompt.charCodeAt(keepStart);
       if (code >= 0xdc00 && code <= 0xdfff) keepStart += 1;
       const nl = customPrompt.indexOf("\n", keepStart);
-      if (nl !== -1 && nl - keepStart < 512) keepStart = nl + 1;
+      if (
+        nl !== -1 &&
+        nl - keepStart < 512 &&
+        (toolSectionStart === -1 || keepStart >= toolSectionStart || nl + 1 <= toolSectionStart)
+      ) {
+        keepStart = nl + 1;
+      }
     }
     const overflowHead = customPrompt.slice(0, keepStart).trim();
     const keptTail = customPrompt.slice(keepStart).trim();
@@ -879,10 +935,25 @@ export function splitPromptIntoSafeChunks(
       if (code >= 0xd800 && code <= 0xdbff) end -= 1;
     }
 
-    const minBreak = offset + Math.floor((end - offset) * 0.8);
-    const nl = fullText.lastIndexOf("\n", end - 1);
-    if (nl >= minBreak) {
-      end = nl + 1;
+    // Prefer clean conversation turn boundaries (`[USER]:`, `[ASSISTANT]:`, `[TOOL_RESULT`, or `\n\n`)
+    // before falling back to an arbitrary newline so historical `<tool_call>` blocks stay intact.
+    const minTurnBreak = offset + Math.floor((end - offset) * 0.55);
+    const searchSliceEnd = end;
+    let chosenTurnBreak = -1;
+    for (const marker of ["\n\n[USER]:", "\n\n[ASSISTANT]:", "\n\n[TOOL_RESULT", "\n\n"]) {
+      const idx = fullText.lastIndexOf(marker, searchSliceEnd - 1);
+      if (idx >= minTurnBreak && idx + 2 < end) {
+        chosenTurnBreak = Math.max(chosenTurnBreak, idx + 2);
+      }
+    }
+    if (chosenTurnBreak > offset) {
+      end = chosenTurnBreak;
+    } else {
+      const minBreak = offset + Math.floor((end - offset) * 0.8);
+      const nl = fullText.lastIndexOf("\n", end - 1);
+      if (nl >= minBreak) {
+        end = nl + 1;
+      }
     }
 
     if (end <= offset) end = Math.min(len, offset + 1);

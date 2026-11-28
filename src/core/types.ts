@@ -162,11 +162,13 @@ export interface AutoDisabledState {
   resetAtMs?: number;
 }
 
+export type TrustProxyPolicy = "loopback" | "private" | "cloudflare" | "all" | "off" | (string & {});
+
 export interface GatewayConfig {
   host: string;
   port: number;
-  /** Trust X-Forwarded-For / X-Real-IP headers: "loopback" (default), "all", or "off". */
-  trustProxy?: "loopback" | "all" | "off";
+  /** Trust proxy headers policy: "loopback" (default), "private" (Docker/LAN), "cloudflare", "all" (private+Cloudflare), "off", or comma-separated proxy IPs/CIDRs. */
+  trustProxy?: TrustProxyPolicy;
   gatewayTokens: Set<string>;
   /** Dedicated admin console password. If unset the admin console is disabled (never falls back to client tokens). */
   adminPassword?: string;
@@ -188,7 +190,7 @@ export interface GatewayConfig {
   autoEnsureCodingAgent?: boolean;
   /** Optional default instructions template used when auto-creating custom agents (`CUSTOM_AGENT_PROMPT`). */
   customAgentPrompt?: string;
-  /** Optional client `systemPrompt` handling (`SANITIZE_CLIENT_SYSTEM_PROMPT`, default `"false"`): `"false"` = untouched passthrough, `"true"` = soften IDE wrappers while preserving rules, `"strip"` = drop client system prompt keeping only tool schemas & JSON constraints. */
+  /** Optional client `systemPrompt` handling (`SANITIZE_CLIENT_SYSTEM_PROMPT`, default `"false"`): `"false"` = verbatim passthrough on plain chat + minimal conflicting CLI/IDE identity removal on tool turns, `"true"` = soften IDE anti-bypass wrappers & fold high-risk skill descriptions while preserving rules, `"strip"` = drop client system prompt keeping only tool schemas & JSON constraints. */
   sanitizeClientSystemPrompt?: SanitizeClientSystemPromptMode;
   /** Emit routed model & thinking effort header in thinking/reasoning block (`SHOW_ROUTED_MODEL_IN_THINKING`, default `"true"`: `"true"` | `"always"` | `"false"`). */
   showRoutedModelInThinking?: RoutedModelThinkingMode;

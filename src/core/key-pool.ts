@@ -266,6 +266,7 @@ export class UpstreamKeyPool {
   private readonly identityFilePath?: string;
   private readonly poolStateWriter?: PoolStateWriter;
   private readonly seenEnvKeyHashes = new Set<string>();
+  private readonly slotIdAliases = new Map<string, string>();
   private migratedFromEnvAt?: string;
   private readonly savedIdentities: Record<string, { userEmail?: string; displayName?: string }> = Object.create(null);
   readonly affinityTable = new SessionAffinityTable();
@@ -286,7 +287,7 @@ export class UpstreamKeyPool {
   private readonly rrIndexByGroup = new Map<string, number>();
   private readonly unsubscribeOAuthRotation: () => void;
   private onSlotInvalidatedCallback?: (slotId: string, opts?: { keepStandby?: boolean }) => void;
-  private onSlotRekeyedCallback?: (oldSlotId: string, newSlotId: string) => void;
+  private onSlotRekeyedCallback?: (oldSlotId: string, newSlotId: string, newRawKey?: string) => void;
   private readonly groupRenameListeners = new Set<(oldName: string, newName: string) => void>();
 
   constructor(config: Pick<
@@ -555,7 +556,7 @@ export class UpstreamKeyPool {
     this.onSlotInvalidatedCallback = cb;
   }
 
-  setOnSlotRekeyed(cb: ((oldSlotId: string, newSlotId: string) => void) | undefined): void {
+  setOnSlotRekeyed(cb: ((oldSlotId: string, newSlotId: string, newRawKey?: string) => void) | undefined): void {
     this.onSlotRekeyedCallback = cb;
   }
 
@@ -572,11 +573,33 @@ export class UpstreamKeyPool {
     }
   }
 
-  private emitSlotRekeyed(oldSlotId: string, newSlotId: string): void {
+  resolveSlotId(slotId: string): string {
+    let cur = slotId;
+    const seen = new Set<string>();
+    while (this.slotIdAliases.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = this.slotIdAliases.get(cur)!;
+    }
+    return cur;
+  }
+
+  private findSlotByRawKeyOrClientId(rawKey: string): InternalKeySlot | undefined {
+    const direct = this.slots.find((s) => s.rawKey === rawKey);
+    if (direct) return direct;
+    if (rawKey.startsWith("oauth:")) {
+      const cid = parseOAuthCredential(rawKey)?.clientId;
+      if (cid) {
+        return this.slots.find((s) => s.authType === "oauth" && parseOAuthCredential(s.rawKey)?.clientId === cid);
+      }
+    }
+    return undefined;
+  }
+
+  private emitSlotRekeyed(oldSlotId: string, newSlotId: string, newRawKey?: string): void {
     if (!oldSlotId || !newSlotId || oldSlotId === newSlotId) return;
     if (this.onSlotRekeyedCallback) {
       try {
-        this.onSlotRekeyedCallback(oldSlotId, newSlotId);
+        this.onSlotRekeyedCallback(oldSlotId, newSlotId, newRawKey);
       } catch {
         // non-fatal
       }
@@ -589,6 +612,10 @@ export class UpstreamKeyPool {
     const oldRawKey = slot.rawKey;
     const oldSlotId = slot.slotId;
     if (oldRawKey === newRawKey) return;
+    if (this.seenEnvKeyHashes.size >= 2048) {
+      const oldestHash = this.seenEnvKeyHashes.values().next().value;
+      if (oldestHash !== undefined) this.seenEnvKeyHashes.delete(oldestHash);
+    }
     this.seenEnvKeyHashes.add(hashEnvKeyForSeedTracking(oldRawKey));
     const newSlotId = computeKeySlotId(newRawKey);
     const newMaskedKey = maskSecretKey(newRawKey);
@@ -596,6 +623,18 @@ export class UpstreamKeyPool {
     slot.slotId = newSlotId;
     slot.maskedKey = newMaskedKey;
     if (oldSlotId !== newSlotId) {
+      this.slotIdAliases.delete(newSlotId);
+      for (const [k, v] of this.slotIdAliases.entries()) {
+        if (v === oldSlotId) {
+          if (k === newSlotId) this.slotIdAliases.delete(k);
+          else this.slotIdAliases.set(k, newSlotId);
+        }
+      }
+      if (this.slotIdAliases.size >= 2048) {
+        const oldestAlias = this.slotIdAliases.keys().next().value;
+        if (oldestAlias !== undefined) this.slotIdAliases.delete(oldestAlias);
+      }
+      this.slotIdAliases.set(oldSlotId, newSlotId);
       if (this.savedIdentities[oldSlotId]) {
         this.savedIdentities[newSlotId] = this.savedIdentities[oldSlotId]!;
         delete this.savedIdentities[oldSlotId];
@@ -607,7 +646,7 @@ export class UpstreamKeyPool {
         this.quotaProbeCooldownBySlot.set(newSlotId, prevProbeAt);
       }
       if (preserveWarmSessions) {
-        this.emitSlotRekeyed(oldSlotId, newSlotId);
+        this.emitSlotRekeyed(oldSlotId, newSlotId, newRawKey);
       } else {
         this.emitSlotInvalidated(oldSlotId);
       }
@@ -1093,14 +1132,28 @@ export class UpstreamKeyPool {
       slot.activeInflight += 1;
     }
     let released = false;
-    return {
-      apiKey: rawKey,
-      slotId: slot?.slotId ?? "direct",
-      maskedKey: slot?.maskedKey ?? maskSecretKey(rawKey),
-      ...(slot?.label ? { label: slot.label } : {}),
-      ...(slot?.group ? { group: slot.group } : {}),
-      ...(slot?.proxyUrl ? { proxyUrl: slot.proxyUrl } : {}),
-      ...(slot?.chatAgentId ? { chatAgentId: slot.chatAgentId } : {}),
+    const lease: KeyLease = {
+      get apiKey() {
+        return slot ? slot.rawKey : rawKey;
+      },
+      get slotId() {
+        return slot ? slot.slotId : "direct";
+      },
+      get maskedKey() {
+        return slot ? slot.maskedKey : maskSecretKey(rawKey);
+      },
+      get label() {
+        return slot?.label;
+      },
+      get group() {
+        return slot?.group;
+      },
+      get proxyUrl() {
+        return slot?.proxyUrl;
+      },
+      get chatAgentId() {
+        return slot?.chatAgentId;
+      },
       viaAffinity,
       markSuccess: () => {
         if (slot) slot.consecutiveRateLimits = 0;
@@ -1112,6 +1165,7 @@ export class UpstreamKeyPool {
         this.notifySlotAvailable(slot);
       }
     };
+    return lease;
   }
 
   private notifySlotAvailable(releasedSlot?: InternalKeySlot, maxWake = 1): void {
@@ -1561,7 +1615,7 @@ export class UpstreamKeyPool {
    * Does NOT escalate exponential cooldown (60s-300s) and does NOT evict sticky affinity.
    */
   reportConnLimit(rawKey: string, backoffMs = DEFAULT_CONN_LIMIT_COOLDOWN_MS): void {
-    const slot = this.slots.find((s) => s.rawKey === rawKey);
+    const slot = this.findSlotByRawKeyOrClientId(rawKey);
     if (!slot) return;
     slot.rateLimits += 1;
     const until = Date.now() + Math.max(500, backoffMs);
@@ -1575,7 +1629,7 @@ export class UpstreamKeyPool {
    * sticky sessions on the account (elastic sticky borrowing handles failover cleanly).
    */
   reportTransientError(rawKey: string, baseBackoffMs = DEFAULT_CONN_LIMIT_COOLDOWN_MS): void {
-    const slot = this.slots.find((s) => s.rawKey === rawKey);
+    const slot = this.findSlotByRawKeyOrClientId(rawKey);
     if (!slot) return;
     const jitterMs = Math.floor(Math.random() * 2_000);
     const until = Date.now() + Math.max(500, baseBackoffMs) + jitterMs;
@@ -1604,7 +1658,7 @@ export class UpstreamKeyPool {
    * concurrent requests hitting 1 burst do not escalate `consecutiveRateLimits` 4x.
    */
   reportRateLimit(rawKey: string, retryAfterMs?: number): void {
-    const slot = this.slots.find((s) => s.rawKey === rawKey);
+    const slot = this.findSlotByRawKeyOrClientId(rawKey);
     if (!slot) return;
     const now = Date.now();
     slot.rateLimits += 1;
@@ -1631,7 +1685,7 @@ export class UpstreamKeyPool {
    * marks the affected pool exhausted, and auto-disables Account A if configured!
    */
   reportQuotaExhausted(rawKey: string, _requestedModel: string, reasonDetail?: string): void {
-    const slot = this.slots.find((s) => s.rawKey === rawKey);
+    const slot = this.findSlotByRawKeyOrClientId(rawKey);
     if (!slot) return;
     slot.quotaExhaustedHits += 1;
     this.affinityTable.evictAllForKey(rawKey);
@@ -1676,7 +1730,7 @@ export class UpstreamKeyPool {
   }
 
   reportAuthFailure(rawKey: string, reasonDetail?: string): void {
-    const slot = this.slots.find((s) => s.rawKey === rawKey);
+    const slot = this.findSlotByRawKeyOrClientId(rawKey);
     if (!slot) return;
     slot.authErrors += 1;
     this.affinityTable.evictAllForKey(rawKey);
@@ -1705,7 +1759,7 @@ export class UpstreamKeyPool {
     bot?: BotQuotaView,
     extra?: { cloudSessionCount?: number | null; tokenRemainingSec?: number | null; syncError?: string | null },
   ): void {
-    const slot = this.slots.find((s) => s.rawKey === rawKey);
+    const slot = this.findSlotByRawKeyOrClientId(rawKey);
     if (!slot) return;
     if (extra?.syncError !== undefined) {
       slot.lastSyncError = extra.syncError ? extra.syncError.slice(0, 220) : undefined;
@@ -1817,9 +1871,10 @@ export class UpstreamKeyPool {
   }
 
   /** Clear an automatic trip so the key is used again; the next request or sync re-trips it if still bad. */
-  recheckSlot(slotId: string): void {
-    const slot = this.slots.find((s) => s.slotId === slotId);
-    if (!slot) throw new GatewayError(`Key slot '${slotId}' not found.`, 404, "not_found");
+  recheckSlot(rawSlotId: string): void {
+    const resolvedId = this.resolveSlotId(rawSlotId);
+    const slot = this.slots.find((s) => s.slotId === resolvedId);
+    if (!slot) throw new GatewayError(`Key slot '${rawSlotId}' not found.`, 404, "not_found");
     if (!slot.enabled && slot.autoDisabledKind) {
       slot.enabled = true;
       slot.autoDisabledReason = undefined;
@@ -1961,11 +2016,12 @@ export class UpstreamKeyPool {
   }
 
   updateSlotMeta(
-    slotId: string,
+    rawSlotId: string,
     patch: { enabled?: boolean; label?: string; group?: string | null; proxyUrl?: string; chatAgentId?: string; clearCooldown?: boolean }
   ): KeySlotStatus {
-    const slot = this.slots.find((s) => s.slotId === slotId);
-    if (!slot) throw new GatewayError(`Key slot '${slotId}' not found.`, 404, "not_found");
+    const resolvedId = this.resolveSlotId(rawSlotId);
+    const slot = this.slots.find((s) => s.slotId === resolvedId);
+    if (!slot) throw new GatewayError(`Key slot '${rawSlotId}' not found.`, 404, "not_found");
 
     // Validate all mutable fields upfront before mutating slot or pool state.
     const nextGroup = patch.group !== undefined ? normalizeAccountGroup(patch.group) : slot.group;
@@ -2040,9 +2096,10 @@ export class UpstreamKeyPool {
     return this.toSlotStatus(slot, this.affinityTable.countBySlot());
   }
 
-  removeKey(slotId: string): void {
-    const idx = this.slots.findIndex((s) => s.slotId === slotId);
-    if (idx < 0) throw new GatewayError(`Key slot '${slotId}' not found.`, 404, "not_found");
+  removeKey(rawSlotId: string): void {
+    const resolvedId = this.resolveSlotId(rawSlotId);
+    const idx = this.slots.findIndex((s) => s.slotId === resolvedId);
+    if (idx < 0) throw new GatewayError(`Key slot '${rawSlotId}' not found.`, 404, "not_found");
     const [removed] = this.slots.splice(idx, 1);
     if (removed) {
       removed.enabled = false;

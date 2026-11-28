@@ -221,7 +221,7 @@ export async function fetchOAuthUserIdentity(
   }
 }
 
-export const QUICK_APP_VERSION = process.env.AWS_QUICK_APP_VERSION?.trim() || "1.2.4757";
+export const QUICK_APP_VERSION = process.env.AWS_QUICK_APP_VERSION?.trim() || "1.2.4759";
 export const QUICK_DESKTOP_USER_AGENT =
   process.platform === "win32"
     ? `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) AmazonQuick/${QUICK_APP_VERSION} Chrome/136.0.7103.113 Electron/36.3.2 Safari/537.36`

@@ -5,7 +5,7 @@ import { persistDisabledModelsToEnvFile } from "../core/config.js";
 import { classifyModelQuotaPool } from "../core/key-pool.js";
 import { GatewayError, type GatewayConfig } from "../core/types.js";
 import { normalizeBaseModelId as normalizeCanonicalBaseModelId } from "../utils/hash.js";
-import { DEFAULT_MODEL } from "./model-catalog.js";
+import { DEFAULT_MODEL, resolveKnownModelId } from "./model-catalog.js";
 
 export interface ManagedModelEntry {
   id: string;
@@ -21,6 +21,8 @@ export interface ManagedModelEntry {
  * into its canonical base model ID (`quick-balanced`, `quick-smart-think`).
  */
 export function normalizeBaseModelId(rawModel: string | undefined): string {
+  const known = rawModel ? resolveKnownModelId(rawModel) : null;
+  if (known) return known;
   const norm = normalizeCanonicalBaseModelId(rawModel || DEFAULT_MODEL);
   return norm || DEFAULT_MODEL;
 }

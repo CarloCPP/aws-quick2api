@@ -191,9 +191,10 @@ docker compose pull && docker compose up -d
 | `WEB_SEARCH_ENABLED` | `true` | 开启 AWS Quick 原生联网搜索 |
 | `SHOW_ROUTED_MODEL_IN_THINKING` | `true` | 控制思考块首行是否展示档位、思考程度与实时观测到的底层实际模型（支持在管理台「路由与策略」热切换并持久化至 `pool-state.json`，仅向下游输出绝不回传上游、零审查影响）：`true`（默认，仅在开启思考或上游输出思考流时显示 `routed=`/`routed≈`，纯文本 `effort=off` 与显式禁用思考时保持纯净不注入）、`always`（强制全显，含 `effort=off` 与显式禁用思考的请求）、`false`（关闭思考块头，仍保留 `x-quick-*` 响应头与后台日志） |
 | `AWS_QUICK_LOCALE` | `en-US` | 上行区域语言 |
-| `AWS_QUICK_APP_VERSION` | `1.2.4757` | 桌面端版本号请求头覆盖 |
+| `AWS_QUICK_APP_VERSION` | `1.2.4759` | 桌面端版本号请求头覆盖 |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` | - | 全局默认出口代理（兼容大小写与 `NO_PROXY`；单账号 `http://`/`https://`/`socks5://` 及简写代理可在管理台单独覆盖） |
-| `SANITIZE_CLIENT_SYSTEM_PROMPT` | `false` | 三态策略（管理台支持热切换，默认 `false` 原样透传）：`false`（保持原样）、`true`（柔化冲突身份/伪系统标签，并折叠超长 `<skills>` 高敏摘要，保留完整工具与业务规则）、`strip`（重度剥离客户端 `system` 文本，仅保留 `<tool_call>` 协议与 JSON 结构化输出约束，解决重型 IDE 客户端误拦） |
+| `SANITIZE_CLIENT_SYSTEM_PROMPT` | `false` | 三态策略（管理台支持热切换，默认 `false` 最小改动）：`false`（纯聊天 100% 原样透传；带工具时仅剥离第三方 CLI/IDE 品牌身份撞车句，保留全部业务规则）、`true`（深度柔化重型 IDE 反越狱套话并折叠高敏 `<skills>`/`<mcp_servers>` 描述，完整保留 `CLAUDE.md`/`AGENTS.md` 规则，重型 IDE 推荐）、`strip`（纯净模式：丢弃客户端 `system` 文本，仅保留 `<tool_call>` 协议与 JSON 格式约束） |
+| `TRUST_PROXY` | `loopback` | 反向代理真实客户端 IP 信任策略：`loopback`（默认，信任本机 `127.0.0.1`/`::1` 反代）、`private`（信任 Docker 桥接/K8s/内网多层反代）、`cloudflare`、`all`（信任本机/内网多层反代与 Cloudflare 边缘网段，同时封堵公网非 CF 直连伪造 `X-Forwarded-For`/`CF-Connecting-IP`）、`off`（直连不信转发头）或自定义反代 IP/CIDR 列表 |
 | `AUTO_REPHRASE_ON_CONTENT_FILTER` | `false` | 可选开关（管理台支持热切换）：开启后仅在收到上游 `content_filtered` 且未吐正文时，用辅助模型润色最后一句提问并死守原模型重试 1 次（热会话走原生 `edit_message` 分支） |
 | `CONTENT_FILTER_REPHRASE_PROMPT` | - | 防御性重述提示词模板（留空使用内置默认模板，可在管理台直接微调并一键恢复默认） |
 | `CONTENT_FILTER_REPHRASE_MODEL` | `quick-fast` | 仅用于短文本重述的辅助模型（`quick-fast` 或 `quick-balanced`），绝不替代最终回答模型 |

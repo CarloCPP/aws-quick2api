@@ -96,6 +96,8 @@ interface WarmThreadEntry {
   editKey?: string;
   /** The `message_id` of the last user turn sent on this thread (passed as `original_message_id` when `editKey` hits). */
   lastUserMessageId?: string;
+  /** True when prior turn(s) on this thread uploaded cloud attachments (keeps `direct_chat: false` on warm follow-ups). */
+  hasAttachments?: boolean;
 }
 
 export interface WarmLookupResult {
@@ -105,6 +107,8 @@ export interface WarmLookupResult {
   reusedOutpostId?: string;
   /** Set when `prefixHash` matched the prior turn's `editKey` (client Retry / Edit of last user prompt). */
   editOriginalMessageId?: string;
+  /** True when earlier turn(s) on this warm thread already uploaded cloud attachments. */
+  hasThreadAttachments?: boolean;
 }
 
 /**
@@ -131,6 +135,7 @@ export class WarmSessionPool {
   private readonly activeWsBySlot = new Map<string, number>();
   private readonly evictSettlingUntilBySlot = new Map<string, number>();
   private readonly slotGeneration = new Map<string, number>();
+  private readonly slotIdAliases = new Map<string, string>();
   private globalGeneration = 0;
   private nextWsId = 0;
 
@@ -188,7 +193,8 @@ export class WarmSessionPool {
    * bumps this generation so in-flight turns finishing with stale settings refuse to park.
    */
   getSlotGeneration(slotId: string): number {
-    return this.globalGeneration + (this.slotGeneration.get(slotId) || 0);
+    const resolved = this.resolveSlotId(slotId);
+    return this.globalGeneration + (this.slotGeneration.get(resolved) || 0);
   }
 
   private countWarmEntriesForSharedWs(wsId: number): number {
@@ -374,7 +380,8 @@ export class WarmSessionPool {
    * When `opts.keepStandby` is true (e.g. only `chatAgentId` or agent instructions changed),
    * healthy primary/standby sockets are preserved because `session_connect` does not bind `chat_agent_id`.
    */
-  invalidateSlot(slotId: string, opts?: { keepStandby?: boolean }): number {
+  invalidateSlot(rawSlotId: string, opts?: { keepStandby?: boolean }): number {
+    const slotId = this.resolveSlotId(rawSlotId);
     this.slotGeneration.set(slotId, (this.slotGeneration.get(slotId) || 0) + 1);
     let invalidated = 0;
     let closedParked = 0;
@@ -470,12 +477,35 @@ export class WarmSessionPool {
     return invalidated;
   }
 
+  private resolveSlotId(slotId: string): string {
+    let cur = slotId;
+    const seen = new Set<string>();
+    while (this.slotIdAliases.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = this.slotIdAliases.get(cur)!;
+    }
+    return cur;
+  }
+
   /**
    * Migrates warm threads, primary shared sockets, standby sockets, and active WS accounting when an
    * OAuth account's single-use refresh token rotates (same account, new `slotId`).
    */
-  rekeySlot(oldSlotId: string, newSlotId: string): void {
+  rekeySlot(oldSlotId: string, newSlotId: string, newApiKey?: string): void {
     if (!oldSlotId || !newSlotId || oldSlotId === newSlotId) return;
+    // Path-compress existing alias chains and remove any cycle back to `newSlotId`.
+    this.slotIdAliases.delete(newSlotId);
+    for (const [k, v] of this.slotIdAliases.entries()) {
+      if (v === oldSlotId) {
+        if (k === newSlotId) this.slotIdAliases.delete(k);
+        else this.slotIdAliases.set(k, newSlotId);
+      }
+    }
+    if (this.slotIdAliases.size >= 2048) {
+      const oldest = this.slotIdAliases.keys().next().value;
+      if (oldest !== undefined) this.slotIdAliases.delete(oldest);
+    }
+    this.slotIdAliases.set(oldSlotId, newSlotId);
     const oldMarker = `|${oldSlotId}|`;
     const newMarker = `|${newSlotId}|`;
     for (const entry of new Set(this.warmThreads.values())) {
@@ -498,6 +528,7 @@ export class WarmSessionPool {
       const prevNew = this.primaryBySlot.get(newSlotId);
       if (prevNew) this.handlePrimaryDead(prevNew, "closed", false);
       primary.slotId = newSlotId;
+      if (newApiKey) primary.apiKey = newApiKey;
       this.primaryBySlot.set(newSlotId, primary);
     }
     const standby = this.standbyBySlot.get(oldSlotId);
@@ -582,17 +613,19 @@ export class WarmSessionPool {
   }
 
   trackActiveWsStart(slotId: string): void {
-    this.activeWsBySlot.set(slotId, (this.activeWsBySlot.get(slotId) || 0) + 1);
+    const resolved = this.resolveSlotId(slotId);
+    this.activeWsBySlot.set(resolved, (this.activeWsBySlot.get(resolved) || 0) + 1);
   }
 
   trackActiveWsEnd(slotId: string): void {
-    const nextActive = (this.activeWsBySlot.get(slotId) || 1) - 1;
-    if (nextActive <= 0) this.activeWsBySlot.delete(slotId);
-    else this.activeWsBySlot.set(slotId, nextActive);
+    const resolved = this.resolveSlotId(slotId);
+    const nextActive = (this.activeWsBySlot.get(resolved) || 1) - 1;
+    if (nextActive <= 0) this.activeWsBySlot.delete(resolved);
+    else this.activeWsBySlot.set(resolved, nextActive);
   }
 
   getActiveWsCount(slotId: string): number {
-    return this.activeWsBySlot.get(slotId) || 0;
+    return this.activeWsBySlot.get(this.resolveSlotId(slotId)) || 0;
   }
 
   /** Counts dedicated per-conversation parked WebSockets (excluding Primary Shared WS). */
@@ -608,7 +641,8 @@ export class WarmSessionPool {
   }
 
   /** Counts dedicated per-conversation parked WebSockets for `slotId`. */
-  countParkedWsForSlot(slotId: string): number {
+  countParkedWsForSlot(rawSlotId: string): number {
+    const slotId = this.resolveSlotId(rawSlotId);
     const seen = new Set<WarmThreadEntry>();
     let n = 0;
     for (const entry of this.warmThreads.values()) {
@@ -643,16 +677,16 @@ export class WarmSessionPool {
     return n;
   }
 
-  private hasOpenOverflowStandby(slotId: string, isIncognito?: boolean): boolean {
-    const entry = this.standbyBySlot.get(slotId);
+  private hasOpenOverflowStandby(rawSlotId: string, isIncognito?: boolean): boolean {
+    const entry = this.standbyBySlot.get(this.resolveSlotId(rawSlotId));
     if (!entry) return false;
     if (entry.ws.readyState !== WebSocket.OPEN) return false;
     if (isIncognito !== undefined && entry.isIncognito !== isIncognito) return false;
     return true;
   }
 
-  private hasIdlePrimary(slotId: string, isIncognito?: boolean): boolean {
-    const p = this.primaryBySlot.get(slotId);
+  private hasIdlePrimary(rawSlotId: string, isIncognito?: boolean): boolean {
+    const p = this.primaryBySlot.get(this.resolveSlotId(rawSlotId));
     if (!p || p.borrowed || p.deadHandled) return false;
     if (p.handle.ws.readyState !== WebSocket.OPEN) return false;
     if (isIncognito !== undefined && p.isIncognito !== isIncognito) return false;
@@ -661,7 +695,8 @@ export class WarmSessionPool {
 
   /** True when `slotId` has an immediately borrowable open WS (idle Primary Shared WS or overflow Standby WS). */
   hasOpenStandby(slotId: string, isIncognito?: boolean): boolean {
-    return this.hasIdlePrimary(slotId, isIncognito) || this.hasOpenOverflowStandby(slotId, isIncognito);
+    const resolved = this.resolveSlotId(slotId);
+    return this.hasIdlePrimary(resolved, isIncognito) || this.hasOpenOverflowStandby(resolved, isIncognito);
   }
 
   /**
@@ -669,7 +704,8 @@ export class WarmSessionPool {
    * in-flight turn) or an open overflow Standby WS. Used to avoid dialing redundant duplicate standby WS
    * while the slot's Primary Shared WS is about to return to idle in ~1.5s.
    */
-  hasLivePrimaryOrStandby(slotId: string, isIncognito?: boolean): boolean {
+  hasLivePrimaryOrStandby(rawSlotId: string, isIncognito?: boolean): boolean {
+    const slotId = this.resolveSlotId(rawSlotId);
     if (this.hasOpenOverflowStandby(slotId, isIncognito)) return true;
     const p = this.primaryBySlot.get(slotId);
     if (!p || p.deadHandled) return false;
@@ -694,7 +730,8 @@ export class WarmSessionPool {
   }
 
   /** Exact count of physical OPEN idle WebSockets held for `slotId` (for strict AWS 5-WS headroom). */
-  countIdleWsForSlot(slotId: string): number {
+  countIdleWsForSlot(rawSlotId: string): number {
+    const slotId = this.resolveSlotId(rawSlotId);
     return (
       this.countParkedWsForSlot(slotId) +
       (this.hasIdlePrimary(slotId) ? 1 : 0) +
@@ -702,21 +739,23 @@ export class WarmSessionPool {
     );
   }
 
-  tryClaimStandbyDial(slotId: string): boolean {
+  tryClaimStandbyDial(rawSlotId: string): boolean {
+    const slotId = this.resolveSlotId(rawSlotId);
     if (this.standbyPendingSlots.has(slotId)) return false;
     this.standbyPendingSlots.add(slotId);
     return true;
   }
 
-  hasPendingStandbyDial(slotId: string): boolean {
-    return this.standbyPendingSlots.has(slotId);
+  hasPendingStandbyDial(rawSlotId: string): boolean {
+    return this.standbyPendingSlots.has(this.resolveSlotId(rawSlotId));
   }
 
-  registerStandbyCancel(slotId: string, cancelFn: () => void): void {
-    this.standbyPendingCancels.set(slotId, cancelFn);
+  registerStandbyCancel(rawSlotId: string, cancelFn: () => void): void {
+    this.standbyPendingCancels.set(this.resolveSlotId(rawSlotId), cancelFn);
   }
 
-  cancelPendingStandbyDial(slotId: string): boolean {
+  cancelPendingStandbyDial(rawSlotId: string): boolean {
+    const slotId = this.resolveSlotId(rawSlotId);
     const cancelFn = this.standbyPendingCancels.get(slotId);
     if (!cancelFn) return false;
     this.standbyPendingCancels.delete(slotId);
@@ -726,12 +765,14 @@ export class WarmSessionPool {
     return true;
   }
 
-  releaseStandbyDial(slotId: string): void {
+  releaseStandbyDial(rawSlotId: string): void {
+    const slotId = this.resolveSlotId(rawSlotId);
     this.standbyPendingSlots.delete(slotId);
     this.standbyPendingCancels.delete(slotId);
   }
 
-  private evictOverflowStandbyForSlot(slotId: string): number {
+  private evictOverflowStandbyForSlot(rawSlotId: string): number {
+    const slotId = this.resolveSlotId(rawSlotId);
     const entry = this.standbyBySlot.get(slotId);
     if (!entry) return 0;
     entry.deadHandled = true;
@@ -744,7 +785,8 @@ export class WarmSessionPool {
     return 1;
   }
 
-  evictStandbyWsForSlot(slotId: string): number {
+  evictStandbyWsForSlot(rawSlotId: string): number {
+    const slotId = this.resolveSlotId(rawSlotId);
     const overflowEvicted = this.evictOverflowStandbyForSlot(slotId);
     if (overflowEvicted > 0) return overflowEvicted;
     const primary = this.primaryBySlot.get(slotId);
@@ -773,7 +815,8 @@ export class WarmSessionPool {
     apiKey?: string;
     proxyUrl?: string;
   }): boolean {
-    const { slotId, isIncognito, expectedGeneration, activeInflightOverride, handle, apiKey, proxyUrl } = params;
+    const { slotId: rawSlotId, isIncognito, expectedGeneration, activeInflightOverride, handle, apiKey, proxyUrl } = params;
+    const slotId = this.resolveSlotId(rawSlotId);
     const { ws, outpostId, encodeFrame } = handle;
     if (ws.readyState !== WebSocket.OPEN) return false;
     if (expectedGeneration !== undefined && expectedGeneration !== this.getSlotGeneration(slotId)) {
@@ -932,7 +975,8 @@ export class WarmSessionPool {
    * Borrows an open pre-warmed WebSocket for a cold turn (preferring overflow standby if present,
    * otherwise borrowing the slot's Primary Shared WS in 0ms while keeping all its warm threads intact!).
    */
-  takeStandby(slotId: string, isIncognito: boolean): StandbyWsHandle | undefined {
+  takeStandby(rawSlotId: string, isIncognito: boolean): StandbyWsHandle | undefined {
+    const slotId = this.resolveSlotId(rawSlotId);
     const overflow = this.standbyBySlot.get(slotId);
     if (overflow && overflow.isIncognito === isIncognito) {
       overflow.deadHandled = true;
@@ -960,7 +1004,7 @@ export class WarmSessionPool {
    * Returns `true` if `ws` is currently the slot's active Primary Shared WS.
    */
   isPrimarySharedWs(slotId: string, ws: WebSocket): boolean {
-    const primary = this.primaryBySlot.get(slotId);
+    const primary = this.primaryBySlot.get(this.resolveSlotId(slotId));
     return Boolean(primary && !primary.deadHandled && primary.handle.ws === ws);
   }
 
@@ -971,7 +1015,7 @@ export class WarmSessionPool {
    * Returns `true` if reclaimed (caller MUST NOT close `ws`), or `false` if caller should close `ws`.
    */
   releaseUntouchedWs(slotId: string, ws: WebSocket): boolean {
-    const primary = this.primaryBySlot.get(slotId);
+    const primary = this.primaryBySlot.get(this.resolveSlotId(slotId));
     if (!primary || primary.deadHandled || !primary.borrowed || primary.handle.ws !== ws) {
       return false;
     }
@@ -1015,7 +1059,8 @@ export class WarmSessionPool {
     return evicted;
   }
 
-  evictParkedWsForSlot(slotId: string, maxEvict = 1): number {
+  evictParkedWsForSlot(rawSlotId: string, maxEvict = 1): number {
+    const slotId = this.resolveSlotId(rawSlotId);
     let evicted = 0;
     // 1. Evict pure standby sockets FIRST (overflow standby, or idle primary with 0 warm threads)
     if (evicted < maxEvict) {
@@ -1037,7 +1082,8 @@ export class WarmSessionPool {
     return evicted;
   }
 
-  getEvictSettlingRemainingMs(slotId: string): number {
+  getEvictSettlingRemainingMs(rawSlotId: string): number {
+    const slotId = this.resolveSlotId(rawSlotId);
     const until = this.evictSettlingUntilBySlot.get(slotId) || 0;
     const rem = until - Date.now();
     if (rem <= 0) {
@@ -1050,16 +1096,21 @@ export class WarmSessionPool {
   lookup(
     scope: string | undefined,
     conversationKey: string | undefined,
-    slotId: string,
+    rawSlotId: string,
     isIncognito: boolean,
     prefixHash: string,
     chatAgentId?: string,
   ): WarmLookupResult | undefined {
+    const slotId = this.resolveSlotId(rawSlotId);
     const key = this.warmKey(scope, conversationKey, slotId, isIncognito, prefixHash, chatAgentId);
     const hit = this.warmThreads.get(key);
     if (!hit) return undefined;
 
     const isEditMatch = Boolean(hit.editKey && hit.editKey === key && hit.lastUserMessageId);
+    const extraMeta = {
+      ...(isEditMatch ? { editOriginalMessageId: hit.lastUserMessageId } : {}),
+      ...(hit.hasAttachments ? { hasThreadAttachments: true } : {}),
+    };
 
     if (Date.now() > hit.expiresAt) {
       for (const k of hit.siblingKeys) {
@@ -1091,7 +1142,7 @@ export class WarmSessionPool {
           return {
             threadId: hit.threadId,
             rootThreadId: hit.rootThreadId || hit.threadId,
-            ...(isEditMatch ? { editOriginalMessageId: hit.lastUserMessageId } : {}),
+            ...extraMeta,
           };
         } else {
           // Atomically consume this entry + any alias keys before borrowing the primary WS.
@@ -1104,7 +1155,7 @@ export class WarmSessionPool {
             rootThreadId: hit.rootThreadId || hit.threadId,
             reusedWs: borrowed.ws,
             reusedOutpostId: borrowed.outpostId,
-            ...(isEditMatch ? { editOriginalMessageId: hit.lastUserMessageId } : {}),
+            ...extraMeta,
           };
         }
       } else {
@@ -1118,7 +1169,7 @@ export class WarmSessionPool {
       return {
         threadId: hit.threadId,
         rootThreadId: hit.rootThreadId || hit.threadId,
-        ...(isEditMatch ? { editOriginalMessageId: hit.lastUserMessageId } : {}),
+        ...extraMeta,
       };
     }
 
@@ -1138,7 +1189,7 @@ export class WarmSessionPool {
           rootThreadId: hit.rootThreadId || hit.threadId,
           reusedWs: h.ws,
           reusedOutpostId: h.outpostId,
-          ...(isEditMatch ? { editOriginalMessageId: hit.lastUserMessageId } : {}),
+          ...extraMeta,
         };
       }
       this.detachParkedWs(h, true);
@@ -1150,7 +1201,7 @@ export class WarmSessionPool {
     return {
       threadId: hit.threadId,
       rootThreadId: hit.rootThreadId || hit.threadId,
-      ...(isEditMatch ? { editOriginalMessageId: hit.lastUserMessageId } : {}),
+      ...extraMeta,
     };
   }
 
@@ -1191,11 +1242,12 @@ export class WarmSessionPool {
     proxyUrl?: string;
     lastAckSeq?: string;
     priority?: number;
+    hasAttachments?: boolean;
   }): boolean {
     const {
       scope,
       conversationKey,
-      slotId,
+      slotId: rawSlotId,
       isIncognito,
       chatAgentId,
       expectedGeneration,
@@ -1212,7 +1264,9 @@ export class WarmSessionPool {
       proxyUrl,
       lastAckSeq,
       priority,
+      hasAttachments,
     } = params;
+    const slotId = this.resolveSlotId(rawSlotId);
     // Race guard: if the slot's agent/settings were hot-updated while this turn was in flight,
     // refuse to park the stale-agent thread or WebSocket so the caller closes it cleanly.
     if (expectedGeneration !== undefined && expectedGeneration !== this.getSlotGeneration(slotId)) {
@@ -1258,6 +1312,7 @@ export class WarmSessionPool {
       priority: priority ?? 1,
       siblingKeys: allKeys,
       ...(uniqueEditKey && lastUserMessageId ? { editKey: uniqueEditKey, lastUserMessageId } : {}),
+      ...(hasAttachments ? { hasAttachments: true } : {}),
     };
 
     const existingPrimary = this.primaryBySlot.get(slotId);
@@ -1277,7 +1332,7 @@ export class WarmSessionPool {
         this.warmThreads.set(k, entry);
       }
       if (lastAckSeq) existingPrimary.lastAckSeq = lastAckSeq;
-      if (apiKey) existingPrimary.apiKey = apiKey;
+      if (apiKey && !this.slotIdAliases.has(rawSlotId)) existingPrimary.apiKey = apiKey;
       if (proxyUrl !== undefined) existingPrimary.proxyUrl = proxyUrl;
       this.attachPrimaryIdleWatchdog(existingPrimary);
       return true;
@@ -1493,6 +1548,7 @@ export class WarmSessionPool {
     }
     this.standbyPendingCancels.clear();
     this.standbyPendingSlots.clear();
+    this.slotIdAliases.clear();
   }
 
   stats(): { warmIncrementalSessions: number; warmIdleSessions: number; standbyWs: number } {

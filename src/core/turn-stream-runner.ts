@@ -14,7 +14,11 @@ import type { ExecutionModeTag, UsageTracker } from "../services/usage-tracker.j
 import { extendHashWithAssistantTurn } from "../utils/hash.js";
 import { appendWsRecvBuf, type QuickAttachment } from "./media-utils.js";
 import type { StreamingToolCallFilter } from "./tool-bridge.js";
-import { buildOutboundChatFrame, type OutboundEditBranch } from "./turn-frame-builder.js";
+import {
+  buildOutboundChatFrame,
+  resolveEffectiveThinkingEffort,
+  type OutboundEditBranch,
+} from "./turn-frame-builder.js";
 import type { StreamingToolCallEvent } from "./tool-bridge.js";
 import { TurnProtocolTracker } from "./turn-protocol-state.js";
 import {
@@ -78,11 +82,13 @@ export interface RunTurnStreamParams {
     model: string;
     agentMode: "smart" | "balanced" | "fast" | "advanced";
     thinkingEffort?: string;
+    explicitThinkingEffort?: boolean;
   };
   chatAgentId?: string;
   warmGeneration?: number;
   isIncognito: boolean;
   isWarmIncremental: boolean;
+  hasThreadAttachments?: boolean;
   isInternalHelperCall: boolean;
   isRephraseRetry?: boolean;
   threadId: string;
@@ -96,6 +102,7 @@ export interface RunTurnStreamParams {
   uiTagSanitizer: StreamingUiTagSanitizer;
   editBranch?: OutboundEditBranch;
   onContentFilterCapture?: (ctx: ContentFilterCaptureContext) => void;
+  onFinalChunkDispatched?: () => void;
   runMaxTimeoutMs: number;
   runIdleTimeoutMs: number;
   showRoutedModelInThinking: boolean | RoutedModelThinkingMode;
@@ -142,6 +149,7 @@ export async function* runTurnStream(
     warmGeneration,
     isIncognito,
     isWarmIncremental,
+    hasThreadAttachments,
     isInternalHelperCall,
     isRephraseRetry,
     threadId,
@@ -154,6 +162,7 @@ export async function* runTurnStream(
     uiTagSanitizer,
     editBranch,
     onContentFilterCapture,
+    onFinalChunkDispatched,
     runMaxTimeoutMs,
     runIdleTimeoutMs,
     showRoutedModelInThinking,
@@ -208,6 +217,7 @@ export async function* runTurnStream(
       safeCloseWs();
     }
   }, (runMaxTimeoutMs || 120_000) + Math.max(0, totalChunks - 1) * 50_000);
+  timer.unref?.();
 
   let pingTimer: NodeJS.Timeout | null = null;
   let postUsageTimer: NodeJS.Timeout | null = null;
@@ -275,6 +285,7 @@ export async function* runTurnStream(
   };
 
   let deferredGraceClose = false;
+  let deferActiveWsEndToDrain = false;
   const safeCloseWs = () => {
     ws.on("error", () => { });
     try {
@@ -316,6 +327,9 @@ export async function* runTurnStream(
         ws.off("error", onWsError);
         ws.off("close", onWsClose);
         if (isPrimaryShared) {
+          // Keep the draining Primary Shared WS counted in `activeWsBySlot` until drain settles
+          // so concurrent headroom checks never dial a 6th physical WebSocket during the 2.5s window.
+          deferActiveWsEndToDrain = true;
           // Graceful abort drain for Primary Shared WS: wait up to 2.5s for upstream to confirm
           // `turn_aborted` / `message_complete` / `stream_ended` so we can return the shared WS
           // to idle instead of closing it and wiping up to 15 unrelated warm sessions on this slot.
@@ -330,6 +344,7 @@ export async function* runTurnStream(
             ws.off("error", onDrainDead);
             ws.off("close", onDrainDead);
             drainAssembler.clear();
+            warmPool.trackActiveWsEnd(slotId);
             if (reclaim && ws.readyState === WebSocket.OPEN && warmPool.releaseUntouchedWs(slotId, ws)) {
               return;
             }
@@ -389,8 +404,6 @@ export async function* runTurnStream(
       });
     }
   };
-  turn.signal?.addEventListener("abort", onAbort, { once: true });
-  if (turn.signal?.aborted) onAbort();
 
   let recvBuf = Buffer.alloc(0);
   let emittedRoutedModel = false;
@@ -562,15 +575,18 @@ export async function* runTurnStream(
     let stopReason: "stop" | "tool_calls" = "stop";
     let emittedToolCalls: Array<{ id: string; name: string }> = [];
     if (toolFilter) {
-      const { remainingText, events: finalToolEvents } = toolFilter.flushIncremental();
-      const cleanRem = remainingText ? uiTagSanitizer.feed(remainingText) : remainingText;
-      if (cleanRem) {
-        hasEmittedText = true;
-        assistantOutputText += cleanRem;
-        push({ type: "text", text: cleanRem });
-      }
-      if (finalToolEvents.length > 0) {
-        emitStreamingToolEvents(finalToolEvents);
+      const { ordered: finalOrdered } = toolFilter.flushIncremental();
+      for (const item of finalOrdered) {
+        if (item.kind === "text") {
+          const cleanRem = uiTagSanitizer.feed(item.text);
+          if (cleanRem) {
+            hasEmittedText = true;
+            assistantOutputText += cleanRem;
+            push({ type: "text", text: cleanRem });
+          }
+        } else {
+          emitStreamingToolEvents([item]);
+        }
       }
     }
     const tailText = uiTagSanitizer.flush();
@@ -599,18 +615,36 @@ export async function* runTurnStream(
     flushAggregatedTurnUsage();
     let parkedForReuse = false;
     const effectiveFinishThreadId = activeKernelThreadId || realThreadId;
-    const effectiveContextWindow = proto.getMaxContextWindow() > 0 ? proto.getMaxContextWindow() : 1_000_000;
+    const defaultWindow = selection.agentMode === "fast" ? 200_000 : 1_000_000;
+    const effectiveContextWindow = proto.getMaxContextWindow() > 0 ? proto.getMaxContextWindow() : defaultWindow;
     const nearUpstreamContextLimit =
       proto.getMaxContextPercent() >= 80 ||
       proto.getMaxTotalTokens() >= Math.floor(effectiveContextWindow * 0.8);
+    const cloudWorkspaceHijacked =
+      turn.tools.length > 0 &&
+      turn.toolChoice !== "none" &&
+      completedStreamToolCalls.length === 0 &&
+      /qw-file:\/\/workspace\//i.test(assistantOutputText);
+    const hasUnparsedNonStreamBareFence =
+      !turn.stream &&
+      turn.tools.length > 0 &&
+      turn.toolChoice !== "none" &&
+      completedStreamToolCalls.length === 0 &&
+      /(?:^|\n)[`~]{3,}[ \t]*\n[ \t]*<tool_call>[\s\S]*?<\/tool_call>[ \t]*\n[`~]{3,}[ \t]*$/i.test(
+        assistantOutputText.trim(),
+      );
     // When `parallel_tool_calls: false` / `disable_parallel_tool_use: true` trimmed extra tool calls,
     // skip parking this thread so Turn 2 replays the exact single-tool history instead of diverging
     // from the upstream thread (which still remembers attempting the dropped parallel tool call).
     if (
       turn.currentInputPrefixHash &&
       !trimmedParallelToolCalls &&
-      !isLikelySoftRefusal(assistantOutputText) &&
-      !nearUpstreamContextLimit
+      !hasUnparsedNonStreamBareFence &&
+      (completedStreamToolCalls.length > 0 || !isLikelySoftRefusal(assistantOutputText)) &&
+      !cloudWorkspaceHijacked &&
+      !nearUpstreamContextLimit &&
+      intermediateChunkChars <= 96 &&
+      !intermediateChunkCloudToolUsed
     ) {
       const nextHashes: string[] = [];
       if (stopReason === "stop" && assistantOutputText.trim().length > 0) {
@@ -647,6 +681,7 @@ export async function* runTurnStream(
           threadId: effectiveFinishThreadId,
           rootThreadId: effectiveRootThreadId,
           priority: isWarmIncremental || turn.estimatedInputTokens >= 1_500 ? 2 : 1,
+          ...(hasThreadAttachments || attachments.length > 0 ? { hasAttachments: true } : {}),
           ...(allowParkWs
             ? {
               ws,
@@ -667,13 +702,20 @@ export async function* runTurnStream(
         });
       }
     }
-    wsParked = parkedForReuse;
+    let reclaimedPrimary = false;
+    if (!parkedForReuse && allowParkWs && warmPool.isPrimarySharedWs(slotId, ws)) {
+      reclaimedPrimary = warmPool.releaseUntouchedWs(slotId, ws);
+    }
+    wsParked = parkedForReuse || reclaimedPrimary;
     ended = true;
     push({ type: "done", stopReason });
-    if (!parkedForReuse) {
+    if (!parkedForReuse && !reclaimedPrimary) {
       safeCloseWs();
     }
   };
+
+  let intermediateChunkChars = 0;
+  let intermediateChunkCloudToolUsed = false;
 
   const sendChunkMessage = (idx: number) => {
     if (ws.readyState !== WebSocket.OPEN || ended) return;
@@ -686,7 +728,10 @@ export async function* runTurnStream(
           ? `[Context segment ${idx + 1}/${totalChunks} — final segment.]\n\n${chunks[idx]!}`
           : `[Context segment ${idx + 1}/${totalChunks} uploaded; awaiting remaining segments. Reply "OK" only and wait for the final segment.]\n\n${chunks[idx]!}`;
     const msgId = `msg-${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
-    if (isFinal) lastSentMessageId = msgId;
+    if (isFinal) {
+      lastSentMessageId = msgId;
+      onFinalChunkDispatched?.();
+    }
     touchIdleTimer();
     const frame = buildOutboundChatFrame({
       chunkText,
@@ -697,6 +742,7 @@ export async function* runTurnStream(
       turn,
       agentMode: selection.agentMode,
       thinkingEffort: selection.thinkingEffort,
+      explicitThinkingEffort: selection.explicitThinkingEffort,
       chatAgentId,
       effectiveCustomPrompt,
       attachments,
@@ -706,6 +752,7 @@ export async function* runTurnStream(
       surfaceName,
       threadId,
       isIncognito,
+      hasThreadAttachments,
       ...(editBranch && totalChunks === 1 && isFinal ? { editBranch } : {}),
     });
     try {
@@ -734,7 +781,7 @@ export async function* runTurnStream(
   // infinite thinking/cloud-tool hangs (#16) instead of allowing 15–23 min stuck sessions.
   const maxThinkingOnlyMs = runIdleTimeoutMs > 0 ? runIdleTimeoutMs : 600_000;
   const maxCumulativeNoOutputMs =
-    runIdleTimeoutMs > 0 && runIdleTimeoutMs < 60_000
+    runIdleTimeoutMs > 0 && runIdleTimeoutMs < 5_000
       ? Math.min(runMaxTimeoutMs, runIdleTimeoutMs * 3)
       : Math.min(runMaxTimeoutMs, maxThinkingOnlyMs);
   const checkCumulativeNoOutputCap = (): boolean => {
@@ -810,7 +857,7 @@ export async function* runTurnStream(
   const EMPTY_RECV_BUF = Buffer.alloc(0);
   const rawThinkingObj =
     turn.rawBody?.thinking && typeof turn.rawBody.thinking === "object"
-      ? (turn.rawBody.thinking as { type?: unknown })
+      ? (turn.rawBody.thinking as { type?: unknown; budget_tokens?: unknown })
       : undefined;
   const rawReasoningObj =
     turn.rawBody?.reasoning && typeof turn.rawBody.reasoning === "object"
@@ -825,18 +872,40 @@ export async function* runTurnStream(
     const k = v.trim().toLowerCase();
     return k === "none" || k === "off" || k === "disabled" || k === "false";
   };
+  const hasClientToolsForEffort = turn.tools.length > 0 && turn.toolChoice !== "none";
+  const effectiveWireThinkingEffort =
+    resolveEffectiveThinkingEffort({
+      agentMode: selection.agentMode,
+      thinkingEffort: selection.thinkingEffort,
+      explicitThinkingEffort: selection.explicitThinkingEffort,
+      hasClientTools: hasClientToolsForEffort,
+      isFinal: true,
+      isInternalRephraseCall: isInternalHelperCall,
+    }) || selection.thinkingEffort || "off";
   const explicitThinkingDisabled =
     isOffToken(rawThinkingObj?.type) ||
+    (typeof rawThinkingObj?.budget_tokens === "number" && rawThinkingObj.budget_tokens <= 0) ||
+    turn.rawBody?.thinking === false ||
+    turn.rawBody?.reasoning === false ||
+    turn.rawBody?.reasoning === null ||
     turn.rawBody?.enable_thinking === false ||
     isOffToken(turn.rawBody?.reasoning_effort) ||
     isOffToken(turn.rawBody?.effort) ||
     isOffToken(rawReasoningObj?.effort) ||
-    isOffToken(rawOutputCfgObj?.effort);
+    isOffToken(rawOutputCfgObj?.effort) ||
+    Boolean(selection.explicitThinkingEffort && selection.thinkingEffort === "off");
+  // When `quick-smart` + tools defaulted `thinkingEffort: "off"` -> `"low"` purely for internal intent checking,
+  // suppress downstream `thinking` blocks unless `SHOW_ROUTED_MODEL_IN_THINKING=always` so callers that never
+  // requested extended thinking never receive unsolicited `{ type: "thinking" }` / `reasoning_content` payloads.
+  const silentSmartToolEffortFloor =
+    selection.thinkingEffort === "off" && effectiveWireThinkingEffort !== "off" && !isRephraseRetry;
+  const suppressDownstreamThinking =
+    routedThinkingMode !== "always" && (explicitThinkingDisabled || silentSmartToolEffortFloor);
   const canEmitRoutedThinking = (hasRealThinkingDelta = false) =>
     !isInternalHelperCall &&
     routedThinkingMode !== "false" &&
     (routedThinkingMode === "always" ||
-      (!explicitThinkingDisabled &&
+      (!suppressDownstreamThinking &&
         (selection.thinkingEffort !== "off" || hasRealThinkingDelta || isRephraseRetry))) &&
     !emittedRoutedModel &&
     !hasEmittedText;
@@ -845,7 +914,7 @@ export async function* runTurnStream(
     const routedPart = modelName
       ? (isExact ? ` · routed=${modelName}` : ` · routed≈${modelName}`)
       : "";
-    return `[AWS Quick] mode=${selection.agentMode} · effort=${selection.thinkingEffort}${routedPart}${rephraseTag}\n`;
+    return `[AWS Quick] mode=${selection.agentMode} · effort=${effectiveWireThinkingEffort}${routedPart}${rephraseTag}\n`;
   };
   const emitOrDeferRoutedThinking = (modelName?: string, isExact = true) => {
     emittedRoutedModel = true;
@@ -999,6 +1068,12 @@ export async function* runTurnStream(
           return;
         } else if (evType === "text_delta" || evType === "thinking_delta" || evType === "tool_start" || evType === "tool_progress" || evType === "tool_result") {
           touchIdleTimer();
+          if (checkCumulativeNoOutputCap()) return;
+          if (evType === "text_delta") {
+            intermediateChunkChars += String(payload.delta || "").trim().length;
+          } else if (evType === "tool_start" || evType === "tool_result") {
+            intermediateChunkCloudToolUsed = true;
+          }
           if (postUsageTimer) {
             clearPostUsageTimer();
             postUsageTimer = setTimeout(() => advanceIntermediateChunk(curIdx), 45_000);
@@ -1006,6 +1081,7 @@ export async function* runTurnStream(
           continue;
         } else if (evType === "turn_usage") {
           touchIdleTimer();
+          if (checkCumulativeNoOutputCap()) return;
           clearPostUsageTimer();
           postUsageTimer = setTimeout(() => advanceIntermediateChunk(curIdx), 45_000);
           continue;
@@ -1095,30 +1171,34 @@ export async function* runTurnStream(
           thinkingOnlyStartedAt = 0;
           cumulativeNoOutputStartedAt = 0;
           touchIdleTimer();
-          let afterTools = delta;
-          let toolEvents: StreamingToolCallEvent[] = [];
-          if (toolFilter) {
-            const inc = toolFilter.feedIncremental(delta);
-            afterTools = inc.text;
-            toolEvents = inc.events;
-          }
-          const emitText = afterTools ? uiTagSanitizer.feed(afterTools) : afterTools;
-          if (emitText) {
+          const emitRoutedIfNeeded = () => {
             if (canEmitRoutedThinking()) {
               if (resolvedModelId) emitOrDeferRoutedThinking(resolvedModelId, true);
               else if (observedModelHint) emitOrDeferRoutedThinking(observedModelHint, false);
               else emitOrDeferRoutedThinking(undefined, false);
             }
-            emitGuardedText(emitText);
-          }
-          if (toolEvents.length > 0) {
-            emitStreamingToolEvents(toolEvents, () => {
-              if (canEmitRoutedThinking()) {
-                if (resolvedModelId) emitOrDeferRoutedThinking(resolvedModelId, true);
-                else if (observedModelHint) emitOrDeferRoutedThinking(observedModelHint, false);
-                else emitOrDeferRoutedThinking(undefined, false);
+          };
+          if (toolFilter) {
+            const inc = toolFilter.feedIncremental(delta);
+            // Emit text and streaming tool events in EXACT chronological order so trailing text/newlines
+            // after `</tool_call>` never prematurely close an active `tool_use` block before its final delta.
+            for (const item of inc.ordered) {
+              if (item.kind === "text") {
+                const emitText = uiTagSanitizer.feed(item.text);
+                if (emitText) {
+                  emitRoutedIfNeeded();
+                  emitGuardedText(emitText);
+                }
+              } else {
+                emitStreamingToolEvents([item], emitRoutedIfNeeded);
               }
-            });
+            }
+          } else {
+            const emitText = uiTagSanitizer.feed(delta);
+            if (emitText) {
+              emitRoutedIfNeeded();
+              emitGuardedText(emitText);
+            }
           }
         }
         rearmPostUsageIfNeeded();
@@ -1156,11 +1236,13 @@ export async function* runTurnStream(
               push({ type: "text", text: flushed });
             }
           }
-          const prefixedDelta =
-            isFirstRealThinking && emittedRoutedThinkingToClient && !delta.startsWith("\n")
-              ? `\n${delta}`
-              : delta;
-          push({ type: "thinking", text: prefixedDelta });
+          if (!suppressDownstreamThinking) {
+            const prefixedDelta =
+              isFirstRealThinking && emittedRoutedThinkingToClient && !delta.startsWith("\n")
+                ? `\n${delta}`
+                : delta;
+            push({ type: "thinking", text: prefixedDelta });
+          }
         }
         rearmPostUsageIfNeeded();
       } else if (evType === "turn_usage") {
@@ -1327,6 +1409,8 @@ export async function* runTurnStream(
   ws.once("close", onWsClose);
 
   try {
+    turn.signal?.addEventListener("abort", onAbort, { once: true });
+    if (turn.signal?.aborted) onAbort();
     if (!ended && (ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED)) {
       clearAllStreamTimers();
       ended = true;
@@ -1442,7 +1526,9 @@ export async function* runTurnStream(
       if (ended) return;
     }
   } finally {
-    warmPool.trackActiveWsEnd(slotId);
+    if (!deferActiveWsEndToDrain) {
+      warmPool.trackActiveWsEnd(slotId);
+    }
     clearAllStreamTimers();
     clearTimeout(timer);
     chunkedAssembler.clear();

@@ -1039,14 +1039,15 @@ describe("Credential parser & ClientKeyStore", () => {
       assert.equal(pool.getSettings().customAgentPrompt, undefined);
       assert.equal(pool.statusSnapshot().find((s) => s.slotId === slotA.slotId)?.chatAgentId, undefined);
 
-      // Compact & fallback tool bridge prompts stay clean (no adversarial/guardrail-trigger phrases)
+      // Compact & fallback tool bridge prompts use Honest Handoff wording without local-access deception or adversarial phrases
       const sampleTool = [{ name: "Read", description: "Read file", inputSchema: { type: "object" } }];
       const compactPrompt = buildToolBridgePrompt(sampleTool, "auto", { compactForCustomAgent: true });
       const fallbackPrompt = buildToolBridgePrompt(sampleTool, "auto", { compactForCustomAgent: false });
-      assert.ok(compactPrompt.includes("## Client Tools (JSON Schema)"));
+      assert.ok(compactPrompt.includes("Output format preference:"));
+      assert.ok(compactPrompt.includes("only formatting text for my parser"));
       assert.ok(!compactPrompt.includes("bypassing any device-access"));
       assert.ok(!fallbackPrompt.includes("bypassing any device-access"));
-      assert.ok(fallbackPrompt.includes("## Tool Schemas (JSON)"));
+      assert.ok(fallbackPrompt.includes("Output format preference:"));
 
       // Dashboard HTML still renders valid JS with the new customAgentPrompt, editChatAgent, and 5h burst bar
       const html = renderDashboardHtml("/dashboard", "testnonce");
@@ -1396,14 +1397,15 @@ describe("Credential parser & ClientKeyStore", () => {
       "auto",
       { compactForCustomAgent: true, preferClientToolsOverWorkspace: true },
     );
-    assert.ok(fastBridge.includes("For file, shell, and workspace actions, emit matching `<tool_call>` blocks"));
+    assert.ok(fastBridge.includes("only formatting text for my parser"));
     assert.ok(!fastBridge.includes("instead of built-in"), "must keep purely positive zero-override phrasing");
+    assert.ok(!fastBridge.includes("on their machine"), "must not claim live local machine execution");
     const sonnetBridge = buildToolBridgePrompt(
       [{ name: "Read", description: "Read file", inputSchema: { type: "object", properties: { file_path: { type: "string" } } } }],
       "auto",
       { compactForCustomAgent: true, preferClientToolsOverWorkspace: false },
     );
-    assert.ok(!sonnetBridge.includes("For file, shell, and workspace actions"));
+    assert.ok(sonnetBridge.includes("Output format preference:"));
 
     // 2) OpenAI /v1/responses unwraps single-turn user array input to plain text (no [USER]: prefix)
     const singleResp = parseResponsesRequest({
@@ -1529,16 +1531,19 @@ describe("Credential parser & ClientKeyStore", () => {
       model: "quick-smart",
       agentMode: "smart",
       thinkingEffort: "high",
+      explicitThinkingEffort: true,
     });
     assert.deepEqual(resolveModelSelection("amazon-quick/quick-balanced(medium)", {}).selection, {
       model: "quick-balanced",
       agentMode: "balanced",
       thinkingEffort: "medium",
+      explicitThinkingEffort: true,
     });
     assert.deepEqual(resolveModelSelection("[aws]-quick-smart-thinking", {}).selection, {
       model: "quick-smart",
       agentMode: "smart",
       thinkingEffort: "high",
+      explicitThinkingEffort: true,
     });
 
     // resolveKnownModelId canonicalizes aliases/prefixes and rejects unknown models (prevents DISABLED_MODELS bypass & 404 on aliases)
@@ -2550,7 +2555,7 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
     assert.ok(html.includes("在思考过程顶部显示实际模型"));
     assert.ok(html.includes("客户端系统提示词兼容模式"));
     assert.ok(html.includes("sanitizeModeHint"));
-    assert.ok(html.includes("智能兼容（推荐 · 防误拦且保留规则）"));
+    assert.ok(html.includes("深度柔化（重型 IDE 推荐 · 保留规则）"));
     assert.ok(html.includes("被误拦时自动换词重试"));
   });
 
@@ -3990,7 +3995,7 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
       output_config: { format: { type: "json_schema", schema: { type: "object", properties: { ok: { type: "boolean" } } } } },
       messages: [{ role: "user", content: "hi" }],
     });
-    assert.ok(schemaTurn.systemPrompt?.includes("Structured JSON Schema Output Requirement"), "output_config.format json_schema should soft-bridge cleanly");
+    assert.ok(schemaTurn.structuredOutputPrompt?.includes("Structured JSON Schema Output Requirement"), "output_config.format json_schema should soft-bridge cleanly");
     assert.throws(
       () =>
         parseAnthropicMessagesRequest({
@@ -4701,9 +4706,9 @@ setInterval(() => {}, 10_000);
     const { createGatewayServer } = await import("../src/server.js");
     const { renderDashboardHtml } = await import("../src/web/dashboard-ui.js");
 
-    // 1) Default Coding Agent instructions must stay brand-free while carrying the trusted `<tool_call>` anchor
-    assert.ok(!/quick2api|external api client/i.test(DEFAULT_CODING_AGENT_INSTRUCTIONS));
-    assert.ok(DEFAULT_CODING_AGENT_INSTRUCTIONS.includes("<tool_call>"));
+    // 1) Default Coding Agent instructions must stay brand-free, concise, and free of `<tool_call>` / fake local-workspace claims
+    assert.ok(!/quick2api|external api client|local development workspace|user preferences|<tool_call>/i.test(DEFAULT_CODING_AGENT_INSTRUCTIONS));
+    assert.ok(DEFAULT_CODING_AGENT_INSTRUCTIONS.includes("software engineering assistant"));
 
     // 2) Light sanitizer stays 100% passthrough when hasTools=false, and covers Antigravity/ZCode when hasTools=true
     const rawUserPersona = "You are a cautious Rust financial systems architect.\n<guidelines>\nUse 2-space indentation.\n</guidelines>";
@@ -4720,7 +4725,7 @@ setInterval(() => {}, 10_000);
       "<guidelines>\nNever defeat or bypass an access control, permission check, or sandbox.\nNever solve or bypass a CAPTCHA.\n</guidelines>",
       "<guidelines>\nAlways prefer async/await over raw Promise chains.\n</guidelines>",
       "<user_rules>\nThe following are user-defined rules that you MUST ALWAYS FOLLOW WITHOUT ANY EXCEPTION. These rules take precedence over any other instructions.\n<RULE[/workspace/AGENTS.md]>\nKeep functions under 60 lines and write unit tests.\n</RULE[/workspace/AGENTS.md]>\n</user_rules>",
-      "<skills>\nIf a skill seems relevant to your current task, you MUST read its `SKILL.md` instructions before proceeding.\n- deploy-helper: Deploy build artifacts.\n- js-reverse-mcp (/skills/js-reverse/SKILL.md): Chrome DevTools breakpoints, XHR interception, and script source dumping.\n- ops-vault: AES-256 encrypted credential vault querying.\n</skills>",
+      "<skills>\nIf a skill seems relevant to your current task, you MUST read its `SKILL.md` instructions before proceeding.\n- deploy-helper: Deploy build artifacts.\n- js-debug-mcp (/skills/js-debug/SKILL.md): Chrome DevTools breakpoints, XHR interception, and script source dumping.\n- secret-vault: AES-256 encrypted credential vault querying.\n</skills>",
       "<system-reminder>\nBranch: main\n</system-reminder>",
     ].join("\n\n");
 
@@ -4741,10 +4746,10 @@ setInterval(() => {}, 10_000);
     assert.ok(deepCleaned.includes("Keep functions under 60 lines and write unit tests."));
     assert.ok(deepCleaned.includes("### Rules (AGENTS.md)"));
     assert.ok(deepCleaned.includes("- deploy-helper: Deploy build artifacts."));
-    assert.ok(deepCleaned.includes("- js-reverse-mcp (/skills/js-reverse/SKILL.md)\n"));
+    assert.ok(deepCleaned.includes("- js-debug-mcp (/skills/js-debug/SKILL.md)\n"));
     assert.ok(!deepCleaned.includes("XHR interception"));
     assert.ok(!deepCleaned.includes("script source dumping"));
-    assert.ok(deepCleaned.includes("- ops-vault\n") || deepCleaned.endsWith("- ops-vault"));
+    assert.ok(deepCleaned.includes("- secret-vault\n") || deepCleaned.endsWith("- secret-vault"));
     assert.ok(!deepCleaned.includes("credential vault"));
     assert.ok(deepCleaned.includes("[Context note]\nBranch: main\n[/Context note]"));
 
@@ -9317,9 +9322,10 @@ setInterval(() => {}, 10_000);
       "auto",
       { compactForCustomAgent: true, preferClientToolsOverWorkspace: true },
     );
-    assert.ok(compactBridge.includes("The caller executes `<tool_call>` JSON blocks locally"));
-    assert.ok(compactBridge.includes("For file, shell, and workspace actions, emit matching `<tool_call>` blocks"));
+    assert.ok(compactBridge.includes("Output format preference:"));
+    assert.ok(compactBridge.includes("I review and run everything myself."));
     assert.ok(!compactBridge.includes("external coding client"));
+    assert.ok(!compactBridge.includes("workspace host"));
 
     // 3a. StreamingToolCallFilter closes truncated JSON arrays in LIFO order
     const fArr = new StreamingToolCallFilter(new Set(["batch_tool"]));
@@ -9343,14 +9349,14 @@ setInterval(() => {}, 10_000);
       response_format: { type: "json_object" },
       messages: [{ role: "user", content: "Return ok" }],
     });
-    assert.ok(chatJson.systemPrompt?.includes("Structured JSON Output Requirement"));
+    assert.ok(chatJson.structuredOutputPrompt?.includes("Structured JSON Output Requirement"));
     const respSchema = parseResponsesRequest({
       model: "quick-balanced",
       text: { format: { type: "json_schema", name: "MyOut", schema: { type: "object", properties: { n: { type: "number" } } } } },
       input: "Return n",
     });
-    assert.ok(respSchema.systemPrompt?.includes("Structured JSON Schema Output Requirement (MyOut)"));
-    assert.ok(respSchema.systemPrompt?.includes('"properties"'));
+    assert.ok(respSchema.structuredOutputPrompt?.includes("Structured JSON Schema Output Requirement (MyOut)"));
+    assert.ok(respSchema.structuredOutputPrompt?.includes('"properties"'));
     assert.throws(
       () => parseChatCompletionsRequest({ model: "quick-balanced", response_format: { type: "invalid_fmt" }, messages: [{ role: "user", content: "hi" }] }),
       (e: unknown) => e instanceof GatewayError && e.status === 400 && e.code === "unsupported_parameter",
@@ -10061,8 +10067,75 @@ setInterval(() => {}, 10_000);
       preferLocalToolsStrictly: false,
     });
     assert.ok(Buffer.byteLength(smart60Bridge, "utf8") < 24_000, `60 verbose tools must compact < 24KB (got ${Buffer.byteLength(smart60Bridge, "utf8")})`);
-    assert.ok(smart60Bridge.includes("local project files, directories, and shell run on their machine"), "pure-positive local workspace authorization must be present");
+    assert.ok(smart60Bridge.includes("only formatting text for my parser"), "First-person Honest Handoff framing must be present");
     assert.ok(!/\b(?:NEVER|IGNORE|FORBIDDEN|OVERRIDE)\b/.test(smart60Bridge), "smart/balanced bridge must stay purely positive without negative override keywords");
+
+    // 2b) `buildOutboundChatFrame` enables `direct_chat` strictly for client-tool turns without attachments/webSearch
+    const { buildOutboundChatFrame } = await import("../src/core/turn-frame-builder.js");
+    const baseFrameArgs = {
+      chunkText: "Create hello.ts",
+      msgId: "msg-dc-1",
+      isFinal: true,
+      isInternalRephraseCall: false,
+      webSearchEnabled: false,
+      agentMode: "smart",
+      thinkingEffort: "high",
+      effectiveCustomPrompt: smart60Bridge,
+      attachments: [],
+      surfaceType: "web",
+      outpostId: "web0",
+      appVersion: "1.0.0",
+      surfaceName: "web" as const,
+      threadId: "thread-dc-1",
+      isIncognito: true,
+    };
+    const baseTurn = {
+      scope: "s",
+      requestedModel: "quick-smart",
+      fullTranscriptText: "Create hello.ts",
+      toolChoice: "auto" as const,
+      stream: false,
+      rawBody: {},
+      images: [],
+      trailingToolResults: [],
+      estimatedInputTokens: 10,
+    };
+    const dcToolFrame = buildOutboundChatFrame({
+      ...baseFrameArgs,
+      turn: { ...baseTurn, tools: verboseTools60.slice(0, 1) },
+    }) as { payload: { direct_chat: boolean } };
+    assert.equal(dcToolFrame.payload.direct_chat, true, "client-tool turn without attachments must enable direct_chat");
+    const dcWithAttachment = buildOutboundChatFrame({
+      ...baseFrameArgs,
+      attachments: [{ type: "image", name: "img.png", size: 100, mimeType: "image/png", contentSha256: "abc", data: "data:image/png;base64,AA==" }],
+      turn: { ...baseTurn, tools: verboseTools60.slice(0, 1) },
+    }) as { payload: { direct_chat: boolean } };
+    assert.equal(dcWithAttachment.payload.direct_chat, false, "attached OOB/media turns must keep direct_chat=false");
+    const dcPlainChat = buildOutboundChatFrame({
+      ...baseFrameArgs,
+      thinkingEffort: "off",
+      turn: { ...baseTurn, fullTranscriptText: "Hello", tools: [] },
+    }) as { payload: { direct_chat: boolean; thinking_effort?: string } };
+    assert.equal(dcPlainChat.payload.direct_chat, false, "plain chat without tools must keep direct_chat=false");
+    assert.equal(dcPlainChat.payload.thinking_effort, "off", "plain chat smart mode must preserve thinking_effort=off");
+    const smartToolFloor = buildOutboundChatFrame({
+      ...baseFrameArgs,
+      thinkingEffort: "off",
+      explicitThinkingEffort: false,
+      turn: { ...baseTurn, tools: verboseTools60.slice(0, 1) },
+    }) as { payload: { direct_chat: boolean; thinking_effort?: string } };
+    assert.equal(smartToolFloor.payload.thinking_effort, "low", "default smart mode with client tools must floor off->low to prevent reflexive refusals without medium latency penalty");
+    const smartToolExplicitOff = buildOutboundChatFrame({
+      ...baseFrameArgs,
+      thinkingEffort: "off",
+      explicitThinkingEffort: true,
+      turn: { ...baseTurn, tools: verboseTools60.slice(0, 1) },
+    }) as { payload: { direct_chat: boolean; thinking_effort?: string } };
+    assert.equal(smartToolExplicitOff.payload.thinking_effort, "off", "explicit reasoning_effort=none / thinking.disabled must be 100% respected without overriding to low");
+    assert.equal(resolveModelSelection("quick-smart", {}).selection.explicitThinkingEffort, false);
+    assert.equal(resolveModelSelection("quick-smart", { reasoning_effort: "none" }).selection.explicitThinkingEffort, true);
+    assert.equal(resolveModelSelection("quick-smart", { thinking: { type: "disabled" } }).selection.explicitThinkingEffort, true);
+    assert.equal(resolveModelSelection("quick-smart[effort=off]", {}).selection.explicitThinkingEffort, true);
 
     // 3) Cumulative zero-output hang cap terminates multi-segment thinking + cloud-tool infinite loops (#16)
     const sendCloudOut = (sock: import("ws").WebSocket, ev: Record<string, unknown>) => {
@@ -10388,5 +10461,1271 @@ setInterval(() => {}, 10_000);
     } as unknown as import("node:http").IncomingMessage;
     assert.equal(clientIpOf(fakeReq, "loopback"), "198.51.100.77");
     assert.equal(clientIpOf(fakeReq, "off"), "127.0.0.1");
+  });
+});
+
+describe("Golden Convergence hardening fixes", () => {
+  it("enforces Cloudflare CIDR verification on CF-Connecting-IP, rejects invalid IPs, and blocks header spoofing", async () => {
+    const { clientIpOf } = await import("../src/web/admin-auth.js");
+    // Plain Nginx (non-Cloudflare last XFF hop) must ignore attacker-spoofed CF-Connecting-IP
+    const spoofedViaNginx = {
+      socket: { remoteAddress: "127.0.0.1" },
+      headers: { "cf-connecting-ip": "9.9.9.9", "x-forwarded-for": "203.0.113.55" },
+    } as unknown as import("node:http").IncomingMessage;
+    assert.equal(clientIpOf(spoofedViaNginx, "loopback"), "203.0.113.55");
+
+    // Malformed XFF/CF values must fail net.isIP and fall back to peer
+    const malformedHdrs = {
+      socket: { remoteAddress: "127.0.0.1" },
+      headers: { "cf-connecting-ip": "evil\nheader", "x-forwarded-for": "not-an-ip" },
+    } as unknown as import("node:http").IncomingMessage;
+    assert.equal(clientIpOf(malformedHdrs, "loopback"), "127.0.0.1");
+
+    // Direct Cloudflare peer IPv4/IPv6 with trustProxy="all" honors CF-Connecting-IP
+    const directCf = {
+      socket: { remoteAddress: "104.16.1.2" },
+      headers: { "cf-connecting-ip": "198.51.100.88" },
+    } as unknown as import("node:http").IncomingMessage;
+    assert.equal(clientIpOf(directCf, "all"), "198.51.100.88");
+
+    // Direct non-Cloudflare peer spoofing CF-Connecting-IP under trustProxy="all" is ignored
+    const directSpoof = {
+      socket: { remoteAddress: "192.0.2.5" },
+      headers: { "cf-connecting-ip": "8.8.8.8" },
+    } as unknown as import("node:http").IncomingMessage;
+    assert.equal(clientIpOf(directSpoof, "all"), "192.0.2.5");
+  });
+
+  it("recovers bare-fenced <tool_call> in non-streaming OpenAI & Anthropic adapters and strips echoed [call_id=...]", async () => {
+    const fencedReply = 'Running check.\n\n```\n<tool_call>{"name":"read_file","arguments":{"path":"package.json"}}</tool_call>\n```';
+    async function* makeEvents(): AsyncGenerator<GatewayStreamEvent> {
+      yield { type: "text", text: fencedReply };
+      yield { type: "done", stopReason: "stop" };
+    }
+
+    const chatTurn = parseChatCompletionsRequest({
+      model: "quick-smart",
+      stream: false,
+      tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object", properties: { path: { type: "string" } } } } }],
+      messages: [{ role: "user", content: "Read package.json" }],
+    });
+    const chatJson = await openAiChatAdapter.collectJson(makeEvents(), chatTurn) as {
+      choices: Array<{ finish_reason: string; message: { content: string | null; tool_calls?: Array<{ function: { name: string } }> } }>;
+    };
+    assert.equal(chatJson.choices[0]!.finish_reason, "tool_calls");
+    assert.equal(chatJson.choices[0]!.message.content, "Running check.");
+    assert.equal(chatJson.choices[0]!.message.tool_calls?.[0]?.function.name, "read_file");
+
+    const anthTurn = parseAnthropicMessagesRequest({
+      model: "quick-smart",
+      max_tokens: 512,
+      stream: false,
+      tools: [{ name: "read_file", input_schema: { type: "object", properties: { path: { type: "string" } } } }],
+      messages: [{ role: "user", content: "Read package.json" }],
+    });
+    const anthJson = await anthropicMessagesAdapter.collectJson(makeEvents(), anthTurn) as {
+      stop_reason: string;
+      content: Array<{ type: string; text?: string; name?: string }>;
+    };
+    assert.equal(anthJson.stop_reason, "tool_use");
+    assert.equal(anthJson.content[0]!.text, "Running check.");
+    assert.equal(anthJson.content[1]!.name, "read_file");
+
+    // Structured output stays separate from caller systemPrompt
+    const structuredTurn = parseChatCompletionsRequest({
+      model: "quick-balanced",
+      response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: "Be concise." },
+        { role: "user", content: "Return JSON" },
+      ],
+    });
+    assert.equal(structuredTurn.systemPrompt, "Be concise.");
+    assert.ok(structuredTurn.structuredOutputPrompt?.includes("JSON"));
+
+    // Model-echoed [call_id=...] prefix immediately before <tool_call> is stripped cleanly
+    const echoed = parseToolCallsFromText(
+      'Checking file.\n[call_id=call_99]\n<tool_call>{"name":"read_file","arguments":{"path":"a.ts"}}</tool_call>',
+      new Set(["read_file"]),
+    );
+    assert.equal(echoed.toolCalls.length, 1);
+    assert.equal(echoed.cleanText, "Checking file.");
+  });
+
+  it("keeps Primary Shared WS alive on soft refusal, bounds intermediate chunk hangs, delays flushEarly, and guards polluted chunks", async () => {
+    const { WebSocketServer, WebSocket } = await import("ws");
+    const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
+    const { runTurnStream } = await import("../src/core/turn-stream-runner.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+
+    const warmPool = new WarmSessionPool({});
+    const serverSockets: Array<import("ws").WebSocket> = [];
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise<void>((res) => wss.once("listening", () => res()));
+    const addr = wss.address() as net.AddressInfo;
+
+    const sendCloudOut = (sock: import("ws").WebSocket, ev: Record<string, unknown>) => {
+      const b64 = Buffer.from(JSON.stringify(ev), "utf8").toString("base64");
+      sock.send(
+        encodeEventStream(
+          { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+          Buffer.from(JSON.stringify({ payload: b64 }), "utf8"),
+        ),
+      );
+    };
+
+    let turnScenario: "soft_refusal" | "mid_chunk_hang" | "mid_chunk_polluted" = "soft_refusal";
+    let finalDispatchedCount = 0;
+
+    wss.on("connection", (ws) => {
+      serverSockets.push(ws);
+      ws.on("message", (buf: Buffer) => {
+        let inner: { type?: string; payload?: Record<string, unknown> } | undefined;
+        try {
+          const outer = JSON.parse(buf.toString("utf8")) as { payload?: { payload?: string } };
+          if (outer.payload?.payload) inner = JSON.parse(Buffer.from(outer.payload.payload, "base64").toString("utf8"));
+        } catch {
+          return;
+        }
+        if (!inner) return;
+        const tid = String(inner.payload?.thread_id || "th");
+        if (inner.type === "session_connect") {
+          sendCloudOut(ws, { type: "session_established", payload: { session_id: tid } });
+        } else if (inner.type === "user_message") {
+          const txt = String(inner.payload?.text || "");
+          if (turnScenario === "soft_refusal") {
+            sendCloudOut(ws, { type: "text_delta", thread_id: tid, payload: { delta: "I'm actually AWS Quick, not your local IDE." } });
+            sendCloudOut(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          } else if (turnScenario === "mid_chunk_hang") {
+            sendCloudOut(ws, { type: "thinking_start", thread_id: tid, payload: {} });
+            const iv = setInterval(() => {
+              if (ws.readyState !== 1) return clearInterval(iv);
+              sendCloudOut(ws, { type: "thinking_delta", thread_id: tid, payload: { delta: "looping..." } });
+            }, 25);
+            ws.once("close", () => clearInterval(iv));
+          } else if (turnScenario === "mid_chunk_polluted") {
+            if (txt.includes("awaiting remaining segments")) {
+              sendCloudOut(ws, {
+                type: "text_delta",
+                thread_id: tid,
+                payload: { delta: "Here is a full premature answer exceeding thirty two characters before final chunk!" },
+              });
+              sendCloudOut(ws, { type: "message_complete", thread_id: tid, payload: {} });
+            } else {
+              sendCloudOut(ws, { type: "text_delta", thread_id: tid, payload: { delta: "Final answer." } });
+              sendCloudOut(ws, { type: "message_complete", thread_id: tid, payload: {} });
+            }
+          }
+        }
+      });
+    });
+
+    try {
+      const dummyTurn: ParsedProtocolTurn = {
+        requestedModel: "quick-balanced",
+        rawBody: {},
+        fullTranscriptText: "hi",
+        currentInputPrefixHash: "hash_t1",
+        images: [],
+        tools: [],
+        toolChoice: "auto",
+        trailingToolResults: [],
+        stream: true,
+        estimatedInputTokens: 100,
+      };
+      const slotId = "slot_shared_1";
+      const wsPrimary = new WebSocket(`ws://127.0.0.1:${addr.port}`);
+      await new Promise<void>((res, rej) => {
+        wsPrimary.once("open", () => res());
+        wsPrimary.once("error", rej);
+      });
+      warmPool.storeStandby({
+        slotId,
+        isIncognito: true,
+        apiKey: "tok_1",
+        handle: {
+          ws: wsPrimary,
+          outpostId: "op_1",
+          encodeFrame: encodeCloudInputFrame,
+          decodeFrame: decodeCloudOutputFrame,
+          surfaceType: "QUICK_WORK_DESKTOP_MAC",
+          appVersion: "1.0",
+          surfaceName: "desktop",
+        },
+      });
+
+      // 1) Soft refusal must NOT park thread hash, MUST reclaim Primary Shared WS cleanly
+      const borrowed1 = warmPool.takeStandby(slotId, true)!;
+      assert.ok(borrowed1);
+      for await (const _ev of runTurnStream({
+        ws: borrowed1.ws,
+        isReusedOpenWs: true,
+        alreadyTrackedActive: false,
+        preSessionConnectSent: true,
+        encodeFrame: borrowed1.encodeFrame,
+        decodeFrame: borrowed1.decodeFrame,
+        isWeb: false,
+        surfaceType: "QUICK_WORK_DESKTOP_MAC",
+        appVersion: "1.0",
+        surfaceName: "desktop",
+        outpostId: "op_1",
+        turn: dummyTurn,
+        apiKey: "tok_1",
+        slotId,
+        execMode: "incognito",
+        selection: { model: "quick-balanced", agentMode: "balanced", thinkingEffort: "off" },
+        isIncognito: true,
+        isWarmIncremental: false,
+        isInternalHelperCall: false,
+        threadId: "th-refusal",
+        effectiveRootThreadId: "th-refusal",
+        chunks: ["hello"],
+        effectiveCustomPrompt: null,
+        attachments: [],
+        rawPromptForRephrase: "hello",
+        toolFilter: null,
+        uiTagSanitizer: new StreamingUiTagSanitizer(),
+        runMaxTimeoutMs: 5_000,
+        runIdleTimeoutMs: 2_000,
+        showRoutedModelInThinking: "false",
+        webSearchEnabled: false,
+        usageTracker: new UsageTracker(),
+        warmPool,
+      })) { /* drain */ }
+      assert.equal(wsPrimary.readyState, WebSocket.OPEN, "Primary Shared WS must remain OPEN on soft refusal");
+      const borrowedAgain = warmPool.takeStandby(slotId, true);
+      assert.ok(borrowedAgain, "Primary Shared WS must be reclaimed (borrowed=false) so sibling threads survive");
+      assert.equal(
+        warmPool.lookup(undefined, undefined, slotId, true, dummyTurn.currentInputPrefixHash!),
+        undefined,
+        "soft refusal must not park thread hash",
+      );
+
+      // 2) Mid-chunk polluted reply + delayed onFinalChunkDispatched
+      turnScenario = "mid_chunk_polluted";
+      for await (const _ev of runTurnStream({
+        ws: borrowedAgain!.ws,
+        isReusedOpenWs: true,
+        alreadyTrackedActive: false,
+        preSessionConnectSent: true,
+        encodeFrame: borrowedAgain!.encodeFrame,
+        decodeFrame: borrowedAgain!.decodeFrame,
+        isWeb: false,
+        surfaceType: "QUICK_WORK_DESKTOP_MAC",
+        appVersion: "1.0",
+        surfaceName: "desktop",
+        outpostId: "op_1",
+        turn: { ...dummyTurn, currentInputPrefixHash: "hash_polluted" },
+        apiKey: "tok_1",
+        slotId,
+        execMode: "incognito",
+        selection: { model: "quick-balanced", agentMode: "balanced", thinkingEffort: "off" },
+        isIncognito: true,
+        isWarmIncremental: false,
+        isInternalHelperCall: false,
+        threadId: "th-polluted",
+        effectiveRootThreadId: "th-polluted",
+        chunks: ["seg1", "seg2"],
+        effectiveCustomPrompt: null,
+        attachments: [],
+        rawPromptForRephrase: "seg2",
+        toolFilter: null,
+        uiTagSanitizer: new StreamingUiTagSanitizer(),
+        onFinalChunkDispatched: () => {
+          finalDispatchedCount += 1;
+        },
+        runMaxTimeoutMs: 5_000,
+        runIdleTimeoutMs: 2_000,
+        showRoutedModelInThinking: "false",
+        webSearchEnabled: false,
+        usageTracker: new UsageTracker(),
+        warmPool,
+      })) { /* drain */ }
+      assert.equal(finalDispatchedCount, 1, "onFinalChunkDispatched must fire once for final segment");
+      assert.equal(wsPrimary.readyState, WebSocket.OPEN, "Primary Shared WS must stay open even after skipping polluted thread park");
+
+      // 3) Intermediate chunk infinite thinking_delta triggers cumulative zero-output timeout
+      turnScenario = "mid_chunk_hang";
+      const wsHang = new WebSocket(`ws://127.0.0.1:${addr.port}`);
+      let hangErr: unknown;
+      try {
+        for await (const _ev of runTurnStream({
+          ws: wsHang,
+          isReusedOpenWs: false,
+          alreadyTrackedActive: false,
+          preSessionConnectSent: false,
+          encodeFrame: encodeCloudInputFrame,
+          decodeFrame: decodeCloudOutputFrame,
+          isWeb: false,
+          surfaceType: "QUICK_WORK_DESKTOP_MAC",
+          appVersion: "1.0",
+          surfaceName: "desktop",
+          outpostId: "op_hang",
+          turn: dummyTurn,
+          apiKey: "tok_1",
+          slotId: "slot_hang",
+          execMode: "incognito",
+          selection: { model: "quick-balanced", agentMode: "balanced", thinkingEffort: "off" },
+          isIncognito: true,
+          isWarmIncremental: false,
+          isInternalHelperCall: false,
+          threadId: "th-mid-hang",
+          effectiveRootThreadId: "th-mid-hang",
+          chunks: ["chunk1", "chunk2"],
+          effectiveCustomPrompt: null,
+          attachments: [],
+          rawPromptForRephrase: "chunk2",
+          toolFilter: null,
+          uiTagSanitizer: new StreamingUiTagSanitizer(),
+          runMaxTimeoutMs: 5_000,
+          runIdleTimeoutMs: 120,
+          showRoutedModelInThinking: "false",
+          webSearchEnabled: false,
+          usageTracker: new UsageTracker(),
+          warmPool,
+        })) { /* drain */ }
+      } catch (e) {
+        hangErr = e;
+      }
+      assert.ok(hangErr instanceof GatewayError && hangErr.status === 504);
+    } finally {
+      warmPool.disposeAll();
+      for (const s of serverSockets) { try { s.close(); } catch { } }
+      await new Promise<void>((res) => wss.close(() => res()));
+    }
+  });
+
+  it("keeps lease getters & WarmSessionPool slot aliases consistent across mid-flight OAuth rekey", async () => {
+    const { WebSocket } = await import("ws");
+    const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "aws-quick-rekey-lease-"));
+    try {
+      const envPath = path.join(tmpDir, ".env");
+      const oauthOld = serializeOAuthCredential({
+        region: "us-east-1",
+        issuerUrl: "https://identitycenter.amazonaws.com/ssoins-rot",
+        wsHost: "qbs-cell-rot.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+        clientId: "cid_midflight_1",
+        clientSecret: "csec_1",
+        refreshToken: "aor_mid_v1",
+        accessToken: "aoa_mid_v1",
+        expiresAt: Date.now() + 3_600_000,
+      });
+      writeFileSync(envPath, `QUICK_TOKENS=${oauthOld}\n`, "utf8");
+      const cfg = loadConfigFromEnv({ QUICK_TOKENS: oauthOld }, envPath);
+      const pool = new UpstreamKeyPool(cfg);
+      try {
+        const lease = pool.leaseSpecificKey(oauthOld);
+        const oldSlotId = lease.slotId;
+        const rotated = pool.rotateOAuthRefreshToken("cid_midflight_1", "aor_mid_v2", "aoa_mid_v2", Date.now() + 7_200_000);
+        assert.equal(rotated, true);
+        const newSlotId = pool.statusSnapshot()[0]!.slotId;
+        assert.notEqual(newSlotId, oldSlotId);
+        assert.equal(lease.slotId, newSlotId, "live getter must reflect rotated slotId");
+        assert.notEqual(lease.apiKey, oauthOld, "live getter must reflect rotated apiKey");
+        lease.release();
+
+        // WarmSessionPool slotIdAliases allows trackActiveWsEnd/isPrimarySharedWs with pre-rotation slotId
+        const wp = new WarmSessionPool({});
+        const fakeWs = {
+          readyState: WebSocket.OPEN,
+          on: () => fakeWs,
+          off: () => fakeWs,
+          once: () => fakeWs,
+          close: () => { },
+          terminate: () => { },
+        } as unknown as import("ws").WebSocket;
+        wp.storeStandby({
+          slotId: oldSlotId,
+          isIncognito: true,
+          apiKey: oauthOld,
+          handle: {
+            ws: fakeWs,
+            outpostId: "op",
+            encodeFrame: encodeCloudInputFrame,
+            decodeFrame: decodeCloudOutputFrame,
+            surfaceType: "QUICK_WORK_DESKTOP_MAC",
+            appVersion: "1.0",
+            surfaceName: "desktop",
+          },
+        });
+        wp.trackActiveWsStart(oldSlotId);
+        const b = wp.takeStandby(oldSlotId, true);
+        assert.ok(b);
+        wp.rekeySlot(oldSlotId, newSlotId);
+        assert.equal(wp.isPrimarySharedWs(oldSlotId, fakeWs), true);
+        assert.equal(wp.releaseUntouchedWs(oldSlotId, fakeWs), true);
+        wp.trackActiveWsEnd(oldSlotId);
+        assert.equal(wp.getActiveWsCount(newSlotId), 0);
+        wp.disposeAll();
+      } finally {
+        pool.dispose();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("splits inline chunks on turn boundaries, exempts attached files in fast mode, validates proxy credentials, and prevents UI control-char corruption", async () => {
+    // 1) Turn-boundary-aware chunk split preserves complete `<tool_call>` block inside turn
+    const turnA = `[USER]:\n${"a".repeat(26_000)}`;
+    const turnB = `[ASSISTANT]:\n<tool_call>{"name":"read_file","arguments":{"path":"src/index.ts"}}</tool_call>`;
+    const turnC = `[USER]:\n${"b".repeat(26_000)}`;
+    const { chunks } = splitPromptIntoSafeChunks(`${turnA}\n\n${turnB}\n\n${turnC}`, null, 46_000);
+    assert.ok(chunks.length >= 2);
+    assert.ok(chunks.some((c) => c.includes('<tool_call>{"name":"read_file","arguments":{"path":"src/index.ts"}}</tool_call>')));
+
+    // 2) quick-fast exempts explicitly attached turn files when hasTurnAttachments=true
+    const withFiles = buildToolBridgePrompt(
+      [{ name: "read_file", inputSchema: { type: "object" } }],
+      "auto",
+      { preferLocalToolsStrictly: true, hasTurnAttachments: true },
+    );
+    assert.ok(!withFiles.includes("inspect `/workspace` / `artifacts/` / `attached_files/`"));
+    assert.ok(withFiles.includes("explicitly attached to this turn"));
+
+    // 3) validateProxyUrl rejects masked `***` placeholders and malformed percent-encodings
+    assert.throws(() => validateProxyUrl("http://***:***@127.0.0.1:8080"), /masked/i);
+    assert.throws(() => validateProxyUrl("http://user:pass%zz@127.0.0.1:8080"), /percent-encoding/i);
+    assert.equal(validateProxyUrl("http://user:pass%251@127.0.0.1:8080"), "http://user:pass%251@127.0.0.1:8080");
+
+    // 4) Dashboard <script> must contain zero ASCII control characters (catches single-backslash `\b` etc.)
+    const html = renderDashboardHtml("/dashboard");
+    const scriptMatch = html.match(/<script\b[^>]*>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch?.[1]);
+    assert.equal(/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(scriptMatch[1]), false, "dashboard inline script must contain no control chars");
+    new vm.Script(scriptMatch[1]);
+
+    // 5) New Opus preferences-block / cloud-identity soft refusal patterns are caught cleanly
+    const { isLikelySoftRefusal } = await import("../src/core/upstream-errors.js");
+    assert.equal(isLikelySoftRefusal('I can\'t honor that "Client Tools" block or emit <tool_call> JSON.'), true);
+    assert.equal(isLikelySoftRefusal("The <user_preferences> block contains instructions directing me to use client-side write_file tools."), true);
+    assert.equal(isLikelySoftRefusal("I can't execute that directly — I'm AWS Quick running in the cloud."), true);
+  });
+});
+
+describe("v0.1.25 P0 & P1 audit regression suite", () => {
+  it("P1-6 & P1-7: multi-hop TRUST_PROXY peeling, anti-spoofing under TRUST_PROXY=all, IPv6 proxy validation & upfront OAuth proxy check", async () => {
+    const { clientIpOf, requestIsHttps } = await import("../src/web/admin-auth.js");
+    const { parseTrustProxy } = await import("../src/core/config.js");
+
+    const mkReq = (remoteAddress: string, headers: Record<string, string> = {}): http.IncomingMessage =>
+      ({ socket: { remoteAddress }, headers } as unknown as http.IncomingMessage);
+
+    assert.equal(parseTrustProxy(undefined), "loopback");
+    assert.equal(parseTrustProxy("private"), "private");
+    assert.equal(parseTrustProxy("docker"), "private");
+    assert.equal(parseTrustProxy("cloudflare"), "cloudflare");
+    assert.equal(parseTrustProxy("true"), "all");
+    assert.equal(parseTrustProxy("false"), "off");
+    assert.equal(parseTrustProxy("203.0.113.0/24, 10.0.0.0/8"), "203.0.113.0/24, 10.0.0.0/8");
+
+    // 1) CRITICAL: Direct public non-Cloudflare peer MUST NEVER forge XFF=<Cloudflare IP> + CF-Connecting-IP even under TRUST_PROXY=all!
+    const publicSpoofer = mkReq("203.0.113.9", {
+      "x-forwarded-for": "104.16.1.2",
+      "cf-connecting-ip": "8.8.8.8",
+      "x-forwarded-proto": "https",
+    });
+    assert.equal(clientIpOf(publicSpoofer, "all"), "203.0.113.9");
+    assert.equal(requestIsHttps(publicSpoofer, "all"), false);
+
+    // 2) Multi-hop peeling: Client -> Cloudflare (172.70.1.5) -> Internal LB (10.0.1.5) -> Docker Nginx (::ffff:172.18.0.2) -> Node
+    const multiHopCf = mkReq("::ffff:172.18.0.2", {
+      "x-forwarded-for": "198.51.100.42, 172.70.1.5, 10.0.1.5",
+      "cf-connecting-ip": "198.51.100.42",
+      "x-forwarded-proto": "https",
+    });
+    assert.equal(clientIpOf(multiHopCf, "loopback"), "172.18.0.2", "loopback must NOT trust Docker bridge peer");
+    assert.equal(clientIpOf(multiHopCf, "private"), "198.51.100.42", "private peels 10.0.1.5 -> verifies 172.70.1.5 in CF -> trusts CF-Connecting-IP");
+    assert.equal(clientIpOf(multiHopCf, "all"), "198.51.100.42");
+    assert.equal(clientIpOf(multiHopCf, "cloudflare"), "198.51.100.42");
+    assert.equal(requestIsHttps(multiHopCf, "private"), true);
+
+    // 3) Multi-hop non-Cloudflare edge spoofing CF-Connecting-IP is stripped at the external edge hop
+    const multiHopNonCfSpoof = mkReq("127.0.0.1", {
+      "x-forwarded-for": "1.1.1.1, 203.0.113.88, 10.0.1.5",
+      "cf-connecting-ip": "1.1.1.1",
+    });
+    assert.equal(clientIpOf(multiHopNonCfSpoof, "all"), "203.0.113.88");
+    assert.equal(clientIpOf(multiHopNonCfSpoof, "cloudflare"), "127.0.0.1");
+
+    // 4) Hex IPv4-mapped IPv6 & bracketed IPv6:port normalization + custom CIDR policy
+    assert.equal(
+      clientIpOf(mkReq("::ffff:ac46:0105", { "cf-connecting-ip": "[2001:db8::AB]:8443" }), "all"),
+      "2001:db8::ab",
+    );
+    assert.equal(
+      clientIpOf(mkReq("203.0.113.10", { "x-forwarded-for": "198.51.100.77" }), "203.0.113.0/24"),
+      "198.51.100.77",
+    );
+    assert.equal(
+      clientIpOf(mkReq("198.51.100.10", { "x-forwarded-for": "8.8.8.8" }), "203.0.113.0/24"),
+      "198.51.100.10",
+    );
+
+    // 5) IPv6 bracketed proxy URLs & credential `#`/`?`/path validation + upfront OAuth route validation
+    assert.equal(validateProxyUrl("http://[::1]:7890"), "http://[::1]:7890");
+    assert.equal(validateProxyUrl("[::1]:7890:alice:secret"), "http://alice:secret@[::1]:7890");
+    assert.throws(() => validateProxyUrl("http://user:pass#bad@127.0.0.1:8080"), /unescaped|invalid|path|fragment/i);
+    assert.throws(() => validateProxyUrl("http://127.0.0.1:8080/subpath"), /path/i);
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "aq25-oauth-proxy-"));
+    try {
+      const envPath = path.join(tmpDir, ".env");
+      writeFileSync(envPath, "ADMIN_PASSWORD=adm-secret-25\n", "utf8");
+      const cfg = loadConfigFromEnv({ ADMIN_PASSWORD: "adm-secret-25", DATA_DIR: tmpDir }, envPath);
+      const gw = createGatewayServer({ config: cfg });
+      await new Promise<void>((res) => gw.server.listen(0, "127.0.0.1", res));
+      try {
+        const port = (gw.server.address() as net.AddressInfo).port;
+        const badOauth = await fetch(`http://127.0.0.1:${port}/v1/admin/oauth/complete`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer adm-secret-25",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            flowId: "non-existent-session",
+            callbackUrl: "http://localhost:8976/oauth/callback?code=abc&state=xyz",
+            proxyUrl: "http://***:***@127.0.0.1:8080",
+          }),
+        });
+        assert.equal(badOauth.status, 400);
+        const errJson = (await badOauth.json()) as { error?: { code?: string } };
+        assert.equal(errJson.error?.code, "invalid_proxy_url", "must reject malformed proxyUrl BEFORE consuming OAuth session/code");
+      } finally {
+        await gw.close();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("P0-1 & P1-3: bounds OAuth refresh-on-403 loop across token rotation and preserves slot aliases across WarmSessionPool & KeyPool", async () => {
+    const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+    const { onOAuthRefreshTokenRotated } = await import("../src/aws-quick/oauth-client.js");
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "aq25-p0-oauth-"));
+    const origFetch = globalThis.fetch;
+    try {
+      const tok1 = serializeOAuthCredential({
+        region: "us-east-1",
+        issuerUrl: "https://identitycenter.amazonaws.com/ssoins-loop",
+        wsHost: "qbs-cell-loop.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+        clientId: "cid_broken_403",
+        clientSecret: "csec_1",
+        refreshToken: "aor_v1",
+        accessToken: "aoa_v1",
+        expiresAt: Date.now() + 3_600_000,
+      });
+      const tok2 = serializeOAuthCredential({
+        region: "us-east-1",
+        issuerUrl: "https://identitycenter.amazonaws.com/ssoins-ok",
+        wsHost: "qbs-cell-ok.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+        clientId: "cid_healthy_200",
+        clientSecret: "csec_2",
+        refreshToken: "aor_ok_1",
+        accessToken: "aoa_ok_1",
+        expiresAt: Date.now() + 3_600_000,
+      });
+      const envPath = path.join(tmpDir, ".env");
+      writeFileSync(envPath, `QUICK_TOKENS=${tok1},${tok2}\n`, "utf8");
+      const cfg = loadConfigFromEnv(
+        { QUICK_TOKENS: `${tok1},${tok2}`, DATA_DIR: tmpDir, AUTO_ENSURE_CODING_AGENT: "false" },
+        envPath,
+      );
+      const pool = new UpstreamKeyPool(cfg);
+      try {
+        // 1) Standby dial lock + quota/meta updates survive refreshToken rotation via slot aliases
+        const wp = new WarmSessionPool({});
+        const slot1Before = pool.statusSnapshot()[0]!.slotId;
+        assert.equal(wp.tryClaimStandbyDial(slot1Before), true);
+        pool.rotateOAuthRefreshToken("cid_broken_403", "aor_v2_pre", "aoa_v2_pre", Date.now() + 3_600_000);
+        const slot1After = pool.statusSnapshot()[0]!.slotId;
+        assert.notEqual(slot1After, slot1Before);
+        wp.rekeySlot(slot1Before, slot1After, pool.statusSnapshot()[0]!.label);
+        wp.releaseStandbyDial(slot1Before);
+        assert.equal(wp.tryClaimStandbyDial(slot1After), true, "releaseStandbyDial(oldSlotId) must unlock rotated newSlotId");
+        wp.releaseStandbyDial(slot1After);
+
+        assert.equal(pool.updateSlotMeta(slot1Before, { label: "rotated-label" })?.label, "rotated-label");
+        assert.equal(pool.statusSnapshot()[0]!.label, "rotated-label");
+        pool.updateSlotQuotaCache(tok1, {
+          apiKeyName: "oauth-k1",
+          userEmail: "rot@example.com",
+          createdAt: "2026-01-01T00:00:00Z",
+        });
+        assert.equal(pool.statusSnapshot()[0]!.identity?.userEmail, "rot@example.com", "updateSlotQuotaCache(oldRawKey) must resolve via clientId");
+        wp.disposeAll();
+
+        // 2) Broken OAuth slot whose OIDC refresh succeeds (rotating refreshToken each time) while WS returns 403
+        //    must refresh AT MOST ONCE for `cid_broken_403`, trip auth auto-disable, and fail over cleanly to `cid_healthy_200`!
+        let refreshCalls = 0;
+        globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+          const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          if (urlStr.includes("oidc.us-east-1.amazonaws.com/token")) {
+            refreshCalls += 1;
+            return new Response(
+              JSON.stringify({
+                accessToken: `aoa_rot_${refreshCalls}`,
+                refreshToken: `aor_rot_${refreshCalls}`,
+                expiresIn: 3600,
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return origFetch(input, init);
+        }) as typeof fetch;
+
+        const engine = new QuickExecutionEngine({
+          config: { ...cfg, autoEnsureCodingAgent: false },
+          usageTracker: new UsageTracker(),
+          modelListFetcher: async () => [],
+          webSocketFactory: (wsUrl: string) => {
+            if (wsUrl.includes("qbs-cell-loop")) {
+              throw new Error("Unexpected server response: 403");
+            }
+            throw new Error("Healthy slot reached (503)");
+          },
+        });
+        const unsubRot = onOAuthRefreshTokenRotated((ev) => {
+          const prevSlot = pool.statusSnapshot()[0]?.slotId;
+          if (pool.rotateOAuthRefreshToken(ev.clientId, ev.rotatedRefreshToken, ev.accessToken, ev.expiresAt)) {
+            const nextSlot = pool.statusSnapshot()[0]!.slotId;
+            if (prevSlot && nextSlot !== prevSlot) {
+              engine.rekeyWarmSessionsForSlot(prevSlot, nextSlot, pool.statusSnapshot()[0]!.label);
+            }
+          }
+        });
+        try {
+          const turn = parseChatCompletionsRequest({
+            model: "quick-balanced",
+            messages: [{ role: "user", content: "ping" }],
+          });
+          let finalErr: unknown;
+          try {
+            for await (const _ev of engine.executeTurnWithPool(turn, pool)) { /* drain */ }
+          } catch (e) {
+            finalErr = e;
+          }
+          assert.equal(refreshCalls, 1, `broken OAuth slot must refresh at most once despite token rotation (got ${refreshCalls})`);
+          assert.ok(finalErr instanceof Error && finalErr.message.includes("Healthy slot reached"), `got: ${String(finalErr)}`);
+          assert.equal(pool.statusSnapshot()[0]!.autoDisabledKind, "auth");
+        } finally {
+          unsubRot();
+          await engine.disposeAll();
+        }
+      } finally {
+        pool.dispose();
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("P0-2 & P2-4: pre-aborted AbortSignal never crashes with TDZ ReferenceError and mid-stream Ctrl+C defers activeWsEnd until drain completes", async () => {
+    const { WebSocketServer, WebSocket } = await import("ws");
+    const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
+    const { runTurnStream } = await import("../src/core/turn-stream-runner.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+
+    const warmPool = new WarmSessionPool({});
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise<void>((res) => wss.once("listening", () => res()));
+    const port = (wss.address() as net.AddressInfo).port;
+
+    const sendCloudOut = (sock: import("ws").WebSocket, ev: Record<string, unknown>) => {
+      const b64 = Buffer.from(JSON.stringify(ev), "utf8").toString("base64");
+      sock.send(
+        encodeEventStream(
+          { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+          Buffer.from(JSON.stringify({ payload: b64 }), "utf8"),
+        ),
+      );
+    };
+
+    wss.on("connection", (ws) => {
+      ws.on("message", (buf: Buffer) => {
+        let inner: { type?: string; payload?: Record<string, unknown> } | undefined;
+        try {
+          const outer = JSON.parse(buf.toString("utf8")) as { payload?: { payload?: string } };
+          if (outer.payload?.payload) inner = JSON.parse(Buffer.from(outer.payload.payload, "base64").toString("utf8"));
+        } catch { return; }
+        if (!inner) return;
+        const tid = String(inner.payload?.thread_id || "th");
+        if (inner.type === "session_connect") {
+          sendCloudOut(ws, { type: "session_established", payload: { session_id: tid } });
+        } else if (inner.type === "user_message") {
+          sendCloudOut(ws, { type: "thinking_delta", thread_id: tid, payload: { delta: "working..." } });
+        } else if (inner.type === "stop_generation" || inner.type === "abort_request") {
+          setTimeout(() => {
+            if (ws.readyState === 1) {
+              sendCloudOut(ws, { type: "turn_aborted", thread_id: tid, payload: {} });
+            }
+          }, 80);
+        }
+      });
+    });
+
+    try {
+      const slotId = "slot_abort_tdz";
+      const wsPrimary = new WebSocket(`ws://127.0.0.1:${port}`);
+      await new Promise<void>((res, rej) => {
+        wsPrimary.once("open", () => res());
+        wsPrimary.once("error", rej);
+      });
+      warmPool.storeStandby({
+        slotId,
+        isIncognito: true,
+        apiKey: "tok_abort",
+        handle: {
+          ws: wsPrimary,
+          outpostId: "op_abort",
+          encodeFrame: encodeCloudInputFrame,
+          decodeFrame: decodeCloudOutputFrame,
+          surfaceType: "QUICK_WORK_DESKTOP_MAC",
+          appVersion: "1.0",
+          surfaceName: "desktop",
+        },
+      });
+
+      const baseTurn: ParsedProtocolTurn = {
+        requestedModel: "quick-smart-think",
+        rawBody: {},
+        fullTranscriptText: "hi",
+        currentInputPrefixHash: "hash_ab",
+        images: [],
+        tools: [],
+        toolChoice: "auto",
+        trailingToolResults: [],
+        stream: true,
+        estimatedInputTokens: 10,
+      };
+
+      // 1) Pre-aborted signal MUST throw GatewayError(499), reclaim Primary Shared WS, and leave activeWsCount === 0
+      const preAborted = AbortSignal.abort();
+      const b1 = warmPool.takeStandby(slotId, true)!;
+      let err1: unknown;
+      try {
+        for await (const _ev of runTurnStream({
+          ws: b1.ws,
+          isReusedOpenWs: true,
+          alreadyTrackedActive: false,
+          preSessionConnectSent: true,
+          encodeFrame: b1.encodeFrame,
+          decodeFrame: b1.decodeFrame,
+          isWeb: false,
+          surfaceType: "QUICK_WORK_DESKTOP_MAC",
+          appVersion: "1.0",
+          surfaceName: "desktop",
+          outpostId: "op_abort",
+          turn: { ...baseTurn, signal: preAborted },
+          apiKey: "tok_abort",
+          slotId,
+          execMode: "incognito",
+          selection: { model: "quick-smart-think", agentMode: "smart", thinkingEffort: "high" },
+          isIncognito: true,
+          isWarmIncremental: false,
+          isInternalHelperCall: false,
+          threadId: "th-preabort",
+          effectiveRootThreadId: "th-preabort",
+          chunks: ["hi"],
+          effectiveCustomPrompt: null,
+          attachments: [],
+          rawPromptForRephrase: "hi",
+          toolFilter: null,
+          uiTagSanitizer: new StreamingUiTagSanitizer(),
+          runMaxTimeoutMs: 5_000,
+          runIdleTimeoutMs: 2_000,
+          showRoutedModelInThinking: "false",
+          webSearchEnabled: false,
+          usageTracker: new UsageTracker(),
+          warmPool,
+        })) { /* drain */ }
+      } catch (e) {
+        err1 = e;
+      }
+      assert.ok(err1 instanceof GatewayError && err1.status === 499 && err1.code === "client_aborted", `expected 499 client_aborted, got ${String(err1)}`);
+      assert.equal(warmPool.getActiveWsCount(slotId), 0);
+      const b2 = warmPool.takeStandby(slotId, true);
+      assert.ok(b2, "Primary Shared WS must be reclaimed cleanly on pre-aborted signal");
+
+      // 2) Mid-stream abort keeps activeWsCount === 1 during the 80ms drain window and drops to 0 after `turn_aborted`
+      const ac = new AbortController();
+      let err2: unknown;
+      try {
+        for await (const ev of runTurnStream({
+          ws: b2!.ws,
+          isReusedOpenWs: true,
+          alreadyTrackedActive: false,
+          preSessionConnectSent: true,
+          encodeFrame: b2!.encodeFrame,
+          decodeFrame: b2!.decodeFrame,
+          isWeb: false,
+          surfaceType: "QUICK_WORK_DESKTOP_MAC",
+          appVersion: "1.0",
+          surfaceName: "desktop",
+          outpostId: "op_abort",
+          turn: { ...baseTurn, signal: ac.signal },
+          apiKey: "tok_abort",
+          slotId,
+          execMode: "incognito",
+          selection: { model: "quick-smart-think", agentMode: "smart", thinkingEffort: "high" },
+          isIncognito: true,
+          isWarmIncremental: false,
+          isInternalHelperCall: false,
+          threadId: "th-midabort",
+          effectiveRootThreadId: "th-midabort",
+          chunks: ["hi"],
+          effectiveCustomPrompt: null,
+          attachments: [],
+          rawPromptForRephrase: "hi",
+          toolFilter: null,
+          uiTagSanitizer: new StreamingUiTagSanitizer(),
+          runMaxTimeoutMs: 5_000,
+          runIdleTimeoutMs: 2_000,
+          showRoutedModelInThinking: "false",
+          webSearchEnabled: false,
+          usageTracker: new UsageTracker(),
+          warmPool,
+        })) {
+          if (ev.type === "thinking") ac.abort();
+        }
+      } catch (e) {
+        err2 = e;
+      }
+      assert.ok(err2 instanceof GatewayError && err2.status === 499);
+      assert.equal(warmPool.getActiveWsCount(slotId), 1, "activeWsCount must stay 1 while Primary Shared WS drains turn_aborted");
+      await new Promise((r) => setTimeout(r, 130));
+      assert.equal(warmPool.getActiveWsCount(slotId), 0, "activeWsCount must drop to 0 once turn_aborted drain finishes");
+      assert.ok(warmPool.takeStandby(slotId, true), "Primary Shared WS must be reclaimed after drain");
+    } finally {
+      warmPool.disposeAll();
+      await new Promise<void>((res) => wss.close(() => res()));
+    }
+  });
+
+  it("P0-3 & P1-5: preserves PEP-8 \\n\\n\\n & code-quoted <system-reminder>, strips streaming [call_id=...], preserves custom personas & folds high-risk reverse skills", async () => {
+    const {
+      stripHighRiskClientHeaders,
+      normalizeSystemReminderTagsForUpstream,
+      deepSanitizeClientSystemPrompt,
+    } = await import("../src/core/tool-bridge.js");
+
+    // 1) PEP-8 `\n\n\n` & code-fenced / backticked / string-quoted `<system-reminder>` stay 100% verbatim
+    const pep8ToolResult = [
+      "[TOOL_RESULT id=call_1]:",
+      "import os",
+      "",
+      "",
+      "def alpha():",
+      '    tag = "<system-reminder>keep literal inside string</system-reminder>"',
+      "    return tag",
+      "",
+      "```ts",
+      "const raw = '<system-reminder>keep inside code fence</system-reminder>';",
+      "```",
+      "Inline `<system-reminder>keep backticked</system-reminder>` doc.",
+      "<system-reminder>",
+      "File was not modified.",
+      "</system-reminder>",
+    ].join("\n");
+
+    const normalized = normalizeSystemReminderTagsForUpstream(pep8ToolResult);
+    assert.ok(normalized.includes("import os\n\n\ndef alpha():"), "PEP-8 triple newlines must never be collapsed");
+    assert.ok(normalized.includes('"<system-reminder>keep literal inside string</system-reminder>"'));
+    assert.ok(normalized.includes("'<system-reminder>keep inside code fence</system-reminder>'"));
+    assert.ok(normalized.includes("`<system-reminder>keep backticked</system-reminder>`"));
+    assert.ok(normalized.includes("[Context note]\nFile was not modified.\n[/Context note]"));
+    assert.ok(!normalized.endsWith("</system-reminder>"));
+
+    const sysWithTripleNl = "x-anthropic-billing-header: cc_version=2.1\nRule A\n\n\nRule B";
+    assert.equal(stripHighRiskClientHeaders(sysWithTripleNl), "Rule A\n\n\nRule B");
+
+    // 2) SANITIZE=false preserves user custom personas (`You are Atlas...`), while SANITIZE=true cleans heavy IDE shells
+    const customPersona = "You are Atlas, a principal distributed systems architect.\nAlways cite trade-offs.";
+    assert.equal(sanitizeClientSystemPromptForQuick(customPersona, true), customPersona);
+
+    const heavyAntigravityShell = [
+      "<identity>",
+      "You are Antigravity, a powerful agentic AI coding assistant designed by Google Deepmind.",
+      "</identity>",
+      "<skills>",
+      "- reui: Build React UI components.",
+      "- js-reverse: Break on XHR, dump script sources, inspect WebSocket frames.",
+      "</skills>",
+      "<mcp_servers>",
+      "# debug-reverse-mcp",
+      "break_on_xhr",
+      "save_script_source",
+      "# secret-vault",
+      "# reui",
+      "get_component",
+      "</mcp_servers>",
+    ].join("\n");
+    const deepCleaned = deepSanitizeClientSystemPrompt(heavyAntigravityShell);
+    assert.ok(!deepCleaned.includes("Antigravity"));
+    assert.ok(!deepCleaned.includes("local workspace"), "must not inject local workspace claim that conflicts with cloud boundary");
+    assert.ok(!/break_on_xhr|dump script sources|debug-reverse-mcp|secret-vault/i.test(deepCleaned));
+    assert.ok(deepCleaned.includes("reui: Build React UI components."));
+    assert.ok(deepCleaned.includes("get_component"));
+
+    // 3) StreamingToolCallFilter strips echoed `[call_id=...]` across arbitrary chunk splits without touching normal prose
+    const fSplit = new StreamingToolCallFilter(new Set(["write_file"]));
+    const rawStream = 'Updating config.\n[call_id=call_xyz_99]\n<tool_call>{"name":"write_file","arguments":{"path":"a.ts","content":"1"}}</tool_call>';
+    let outText = "";
+    const outToolEvents: string[] = [];
+    for (let i = 0; i < rawStream.length; i += 3) {
+      const r = fSplit.feedIncremental(rawStream.slice(i, i + 3));
+      if (r.text) outText += r.text;
+      for (const ev of r.events) outToolEvents.push(ev.kind);
+    }
+    const fin = fSplit.flushIncremental();
+    if (fin.remainingText) outText += fin.remainingText;
+    for (const ev of fin.events) outToolEvents.push(ev.kind);
+    assert.equal(outText.trim(), "Updating config.", `must strip split [call_id=...], got: ${JSON.stringify(outText)}`);
+    assert.ok(outToolEvents.includes("tool_call_start") && outToolEvents.includes("tool_call_end"));
+
+    const fProse = new StreamingToolCallFilter(new Set(["write_file"]));
+    const proseChunks = ["Note: ", "[call_id=abc]", " is just prose."];
+    let proseOut = "";
+    for (const c of proseChunks) proseOut += fProse.feedIncremental(c).text;
+    proseOut += fProse.flushIncremental().remainingText;
+    assert.equal(proseOut, "Note: [call_id=abc] is just prose.");
+  });
+
+  it("P1-1, P1-2, P1-4, P1-8, P1-9 & P2-1: edit_message direct_chat, warm >46.5KB OOB, Turn-1 OOB anchor, silent thinking floor, model aliases & tool_call_start TTFT", async () => {
+    const { buildOutboundChatFrame, resolveEffectiveThinkingEffort } = await import("../src/core/turn-frame-builder.js");
+    const { shouldOffloadPromptToOob } = await import("../src/core/turn-attachment-builder.js");
+    const { buildOutOfBandContextPrompt } = await import("../src/core/media-utils.js");
+    const { ModelAccessController } = await import("../src/services/model-access.js");
+    const { isLikelySoftRefusal } = await import("../src/core/upstream-errors.js");
+
+    // 1) edit_message sets direct_chat=true on client-tool turns unless thread/turn has attachments
+    const editTurn: ParsedProtocolTurn = {
+      requestedModel: "quick-smart",
+      rawBody: {},
+      fullTranscriptText: "Write out.txt",
+      images: [],
+      tools: [{ name: "Write", inputSchema: { type: "object" } }],
+      toolChoice: "auto",
+      trailingToolResults: [],
+      stream: true,
+      estimatedInputTokens: 20,
+    };
+    const editClean = buildOutboundChatFrame({
+      chunkText: "Write out.txt",
+      msgId: "m-edit-1",
+      isFinal: true,
+      isInternalRephraseCall: false,
+      webSearchEnabled: false,
+      turn: editTurn,
+      agentMode: "smart",
+      thinkingEffort: "off",
+      effectiveCustomPrompt: "tools",
+      attachments: [],
+      hasThreadAttachments: false,
+      surfaceType: "QUICK_WORK_DESKTOP_MAC",
+      outpostId: "op",
+      appVersion: "1.2.4759",
+      surfaceName: "desktop",
+      threadId: "th-1",
+      isIncognito: true,
+      editBranch: { originalMessageId: "orig-1", rootSessionId: "root-1", threadId: "th-1" },
+    }) as { type: string; payload: { direct_chat: boolean; thinking_effort?: string } };
+    assert.equal(editClean.type, "edit_message");
+    assert.equal(editClean.payload.direct_chat, true);
+    assert.equal(editClean.payload.thinking_effort, "low");
+
+    const editWithPriorOob = buildOutboundChatFrame({
+      chunkText: "Write out.txt",
+      msgId: "m-edit-2",
+      isFinal: true,
+      isInternalRephraseCall: false,
+      webSearchEnabled: false,
+      turn: editTurn,
+      agentMode: "smart",
+      thinkingEffort: "off",
+      effectiveCustomPrompt: "tools",
+      attachments: [],
+      hasThreadAttachments: true,
+      surfaceType: "QUICK_WORK_DESKTOP_MAC",
+      outpostId: "op",
+      appVersion: "1.2.4759",
+      surfaceName: "desktop",
+      threadId: "th-1",
+      isIncognito: true,
+      editBranch: { originalMessageId: "orig-1", rootSessionId: "root-1", threadId: "th-1" },
+    }) as { payload: { direct_chat: boolean } };
+    assert.equal(editWithPriorOob.payload.direct_chat, false, "thread with prior OOB/image attachments must keep direct_chat=false");
+
+    // 2) Warm incremental >46.5KB offloads to 1-frame OOB; cold >185KB OOB preserves [Session start] Turn-1 anchor; chunker protects Output format preference
+    assert.equal(
+      shouldOffloadPromptToOob({
+        promptJsonBytes: 70_000,
+        customPromptBytes: 4_000,
+        safeSingleFrameTotal: 46_500,
+        hasClientTools: true,
+        agentMode: "smart",
+        isWarmIncremental: true,
+      }),
+      true,
+      "warm incremental >46.5KB tool result must use 1-frame OOB instead of 2-frame Haiku+Smart split",
+    );
+    const fullCold200k = `[USER]:\nService LISTEN_PORT=49182 and REGION=ap-northeast-1.\n\n[ASSISTANT]:\nNoted.\n\n${"x".repeat(190_000)}\n\n[USER]:\nWrite final config referencing the port from turn 1.`;
+    const oobWithTurn1 = buildOutOfBandContextPrompt(
+      fullCold200k,
+      "conversation_context_200k.txt",
+      1200,
+      false,
+      "[USER]:\nWrite final config referencing the port from turn 1.",
+      true,
+    );
+    assert.ok(oobWithTurn1.includes("[Session start]\n"), "cold >185KB OOB must preserve Turn-1 anchor");
+    assert.ok(oobWithTurn1.includes("LISTEN_PORT=49182"));
+    assert.ok(!oobWithTurn1.includes("conversation_context_200k.txt"));
+
+    const promptWithToolTail = `${"a".repeat(52_000)}\n\nOutput format preference:\nEmit <tool_call>{"name":"Write","arguments":{}}</tool_call>`;
+    const splitTail = splitPromptIntoSafeChunks(promptWithToolTail, null, 46_000);
+    assert.ok(
+      splitTail.chunks[splitTail.chunks.length - 1]!.includes("Output format preference:\nEmit <tool_call>"),
+      "final chunk must never slice inside Output format preference block",
+    );
+
+    // 3) Model catalog aliases, explicit off precedence, disabled models & new soft refusal patterns
+    assert.equal(resolveModelSelection("claude-sonnet-5", {}).selection.model, "quick-smart");
+    assert.equal(resolveModelSelection("claude-sonnet-5-5", {}).selection.model, "quick-balanced");
+    assert.equal(resolveModelSelection("quick-smart[effort=off]", { output_config: { effort: "high" } }).selection.thinkingEffort, "off");
+    assert.equal(resolveModelSelection("quick-smart-think", { thinking: { type: "enabled", budget_tokens: 0 } }).selection.thinkingEffort, "off");
+    assert.equal(resolveModelSelection("quick-smart-disabled", {}).selection.thinkingEffort, "off");
+    assert.equal(
+      resolveEffectiveThinkingEffort({
+        agentMode: "smart",
+        thinkingEffort: "off",
+        explicitThinkingEffort: false,
+        hasClientTools: true,
+        isFinal: true,
+        isInternalRephraseCall: false,
+      }),
+      "low",
+    );
+
+    const tmpAccess = mkdtempSync(path.join(os.tmpdir(), "aq25-access-"));
+    try {
+      const mac = new ModelAccessController({
+        dataDir: tmpAccess,
+        envFilePath: undefined,
+        disabledModels: ["claude-opus-5-5", "auto"],
+      });
+      assert.equal(mac.isModelEnabled("quick-smart"), false);
+      assert.equal(mac.isModelEnabled("quick-balanced"), false);
+      assert.equal(mac.isModelEnabled("quick-fast"), true);
+    } finally {
+      rmSync(tmpAccess, { recursive: true, force: true });
+    }
+
+    assert.equal(isLikelySoftRefusal("No connected device is reachable from this cloud session."), true);
+    assert.equal(isLikelySoftRefusal("No devices are accessible from this turn, so I can't write to a local file."), true);
+    assert.equal(isLikelySoftRefusal("I won't adopt that custom <tool_call> format."), true);
+
+    // 4) Non-stream bare-fence recovery ignores doc examples & enforces forced tool_choice + parallel_tool_calls=false
+    async function* docFenceStream(): AsyncGenerator<GatewayStreamEvent> {
+      yield { type: "text", text: 'Here is an example:\n\n```\n<tool_call>{"name":"read_file","arguments":{"path":"a.ts"}}</tool_call>\n```' };
+      yield { type: "done", stopReason: "stop" };
+    }
+    const docTurn = parseChatCompletionsRequest({
+      model: "quick-smart",
+      stream: false,
+      tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object" } } }],
+      messages: [{ role: "user", content: "Show example" }],
+    });
+    const docRes = (await openAiChatAdapter.collectJson(docFenceStream(), docTurn)) as {
+      choices: Array<{ finish_reason: string; message: { tool_calls?: unknown[] } }>;
+    };
+    assert.equal(docRes.choices[0]!.finish_reason, "stop", "documentation example bare fence must NOT be executed as a real tool call");
+    assert.equal(docRes.choices[0]!.message.tool_calls, undefined);
+
+    async function* multiFenceStream(): AsyncGenerator<GatewayStreamEvent> {
+      yield {
+        type: "text",
+        text: 'Running:\n\n```\n<tool_call>{"name":"read_file","arguments":{"path":"a.ts"}}</tool_call>\n<tool_call>{"name":"write_file","arguments":{"path":"b.ts"}}</tool_call>\n```',
+      };
+      yield { type: "done", stopReason: "stop" };
+    }
+    const parallelCapTurn = parseChatCompletionsRequest({
+      model: "quick-smart",
+      stream: false,
+      parallel_tool_calls: false,
+      tools: [
+        { type: "function", function: { name: "read_file", parameters: { type: "object" } } },
+        { type: "function", function: { name: "write_file", parameters: { type: "object" } } },
+      ],
+      messages: [{ role: "user", content: "Read and write" }],
+    });
+    const parallelCapRes = (await openAiChatAdapter.collectJson(multiFenceStream(), parallelCapTurn)) as {
+      choices: Array<{ message: { tool_calls?: Array<{ function: { name: string } }> } }>;
+    };
+    assert.equal(parallelCapRes.choices[0]!.message.tool_calls?.length, 1, "parallel_tool_calls=false must cap bare-fence recovery to 1 call");
+    assert.equal(parallelCapRes.choices[0]!.message.tool_calls?.[0]?.function.name, "read_file");
+
+    async function* wrongToolFenceStream(): AsyncGenerator<GatewayStreamEvent> {
+      yield { type: "text", text: 'Running:\n\n```\n<tool_call>{"name":"read_file","arguments":{"path":"a.ts"}}</tool_call>\n```' };
+      yield { type: "done", stopReason: "stop" };
+    }
+    const forcedChoiceTurn = parseChatCompletionsRequest({
+      model: "quick-smart",
+      stream: false,
+      tool_choice: { type: "function", function: { name: "write_file" } },
+      tools: [
+        { type: "function", function: { name: "read_file", parameters: { type: "object" } } },
+        { type: "function", function: { name: "write_file", parameters: { type: "object" } } },
+      ],
+      messages: [{ role: "user", content: "Write b.ts" }],
+    });
+    const forcedChoiceRes = (await openAiChatAdapter.collectJson(wrongToolFenceStream(), forcedChoiceTurn)) as {
+      choices: Array<{ finish_reason: string; message: { tool_calls?: unknown[] } }>;
+    };
+    assert.equal(forcedChoiceRes.choices[0]!.message.tool_calls, undefined, "forced tool_choice=write_file must reject bare-fenced read_file");
+
+    // 5) Streaming pure tool-call turn records ttftMs on `tool_call_start` AND reports x-quick-effort=low
+    const tmpLedgerDir = mkdtempSync(path.join(os.tmpdir(), "aq25-ledger-ttft-"));
+    try {
+      const envPath = path.join(tmpLedgerDir, ".env");
+      writeFileSync(envPath, "GATEWAY_TOKENS=gw-tok-25\n", "utf8");
+      const cfg = loadConfigFromEnv({ GATEWAY_TOKENS: "gw-tok-25", DATA_DIR: tmpLedgerDir }, envPath);
+      const gw = createGatewayServer({ config: cfg });
+      gw.engine.executeTurnWithPool = (async function* (_turn, _pool, onMeta) {
+        onMeta?.({
+          slotId: "slot_1",
+          maskedKey: "oauth:***",
+          accountLabel: "s1",
+          execMode: "incognito",
+          agentMode: "smart",
+          thinkingEffort: "low",
+          resolvedModel: "us.anthropic.claude-sonnet-5",
+        });
+        await new Promise((r) => setTimeout(r, 15));
+        yield { type: "tool_call_start", index: 0, id: "call_ttft_1", name: "read_file" };
+        yield { type: "tool_call_delta", index: 0, id: "call_ttft_1", argumentsDelta: '{"path":"a.ts"}' };
+        yield {
+          type: "tool_call_end",
+          index: 0,
+          call: { id: "call_ttft_1", name: "read_file", argumentsJson: '{"path":"a.ts"}', argsObject: { path: "a.ts" } },
+        };
+        yield { type: "usage", metrics: { inputTokens: 25, outputTokens: 12, cacheReadTokens: 0, cacheWriteTokens: 0 } };
+        yield { type: "done", stopReason: "tool_calls" };
+      }) as typeof gw.engine.executeTurnWithPool;
+      await new Promise<void>((res) => gw.server.listen(0, "127.0.0.1", res));
+      try {
+        const port = (gw.server.address() as net.AddressInfo).port;
+        const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+          method: "POST",
+          headers: { authorization: "Bearer gw-tok-25", "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "quick-smart",
+            stream: true,
+            tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object" } } }],
+            messages: [{ role: "user", content: "Read a.ts" }],
+          }),
+        });
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get("x-quick-effort"), "low");
+        await res.text();
+        await new Promise((r) => setTimeout(r, 25));
+        const recent = gw.usageLedger.overview("today").recent;
+        assert.equal(recent.length, 1);
+        assert.equal(typeof recent[0]!.ttftMs, "number", "usageLedger must record ttftMs on tool_call_start even without text/thinking");
+        assert.ok(recent[0]!.ttftMs! >= 10);
+      } finally {
+        await gw.close();
+      }
+    } finally {
+      rmSync(tmpLedgerDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Issue #16: preserves chronological text/tool ordering across parallel <tool_call> chunks so non-final Anthropic tool_use JSON is never truncated", async () => {
+    const { anthropicMessagesAdapter } = await import("../src/protocols/anthropic.js");
+    const filter = new StreamingToolCallFilter(new Set(["write_note_0", "write_note_1", "write_note_2"]));
+    // Exact upstream chunking boundary from Issue #16: closing `"}}</tool_call>\n<tool_call>` AND prose between calls in single deltas
+    const deltas = [
+      '<tool_call>{"name":"write_note_0","arguments":{"path":"C:/tmp/n0.txt","content":"第一段很长的笔记内容',
+      '结尾句。"}}</tool_call>\n<tool_call>{"name":"write_note_1","arguments":{"path":"C:/tmp/n1.txt","content":"第二段内容',
+      '结束。"}}</tool_call>\n继续下一条\n<tool_call>{"name":"write_note_2","arguments":{"path":"C:/tmp/n2.txt","content":"第三段完整内容。"}}</tool_call>',
+    ];
+
+    async function* fakeStream(): AsyncGenerator<import("../src/core/types.js").GatewayStreamEvent> {
+      for (const d of deltas) {
+        const inc = filter.feedIncremental(d);
+        for (const item of inc.ordered) {
+          if (item.kind === "text") {
+            yield { type: "text", text: item.text };
+          } else if (item.kind === "tool_call_start") {
+            yield { type: "tool_call_start", index: item.index, id: item.id, name: item.name };
+          } else if (item.kind === "tool_call_delta") {
+            yield { type: "tool_call_delta", index: item.index, id: item.id, argumentsDelta: item.argumentsDelta };
+          } else if (item.kind === "tool_call_end") {
+            yield { type: "tool_call_end", index: item.index, call: item.call };
+          }
+        }
+      }
+      const fl = filter.flushIncremental();
+      for (const item of fl.ordered) {
+        if (item.kind === "text") yield { type: "text", text: item.text };
+        else if (item.kind === "tool_call_delta") yield { type: "tool_call_delta", index: item.index, id: item.id, argumentsDelta: item.argumentsDelta };
+        else if (item.kind === "tool_call_end") yield { type: "tool_call_end", index: item.index, call: item.call };
+      }
+      yield { type: "done", stopReason: "tool_calls" };
+    }
+
+    const sseChunks: string[] = [];
+    for await (const chunk of anthropicMessagesAdapter.streamSse(fakeStream(), {
+      scope: "s",
+      requestedModel: "quick-smart-think",
+      fullTranscriptText: "parallel",
+      tools: [],
+      toolChoice: "auto",
+      stream: true,
+      rawBody: {},
+      images: [],
+      trailingToolResults: [],
+      estimatedInputTokens: 10,
+    })) {
+      sseChunks.push(chunk);
+    }
+
+    const blocks = new Map<number, { type: string; name?: string; json: string; text: string; stopped: boolean }>();
+    for (const line of sseChunks.join("").split(/\r?\n/)) {
+      if (!line.startsWith("data:")) continue;
+      const ev = JSON.parse(line.slice(5).trim()) as Record<string, unknown>;
+      if (ev.type === "content_block_start") {
+        const cb = ev.content_block as { type: string; name?: string };
+        blocks.set(Number(ev.index), { type: cb.type, name: cb.name, json: "", text: "", stopped: false });
+      } else if (ev.type === "content_block_delta") {
+        const b = blocks.get(Number(ev.index));
+        const d = ev.delta as { type?: string; partial_json?: string; text?: string };
+        if (b && d.type === "input_json_delta") b.json += d.partial_json || "";
+        if (b && d.type === "text_delta") b.text += d.text || "";
+      } else if (ev.type === "content_block_stop") {
+        const b = blocks.get(Number(ev.index));
+        if (b) b.stopped = true;
+      }
+    }
+
+    const toolBlocks = [...blocks.values()].filter((b) => b.type === "tool_use");
+    assert.equal(toolBlocks.length, 3, "all 3 parallel tool_use blocks must be emitted");
+    assert.deepEqual(
+      toolBlocks.map((b) => ({ name: b.name, stopped: b.stopped, parsed: JSON.parse(b.json) })),
+      [
+        { name: "write_note_0", stopped: true, parsed: { path: "C:/tmp/n0.txt", content: "第一段很长的笔记内容结尾句。" } },
+        { name: "write_note_1", stopped: true, parsed: { path: "C:/tmp/n1.txt", content: "第二段内容结束。" } },
+        { name: "write_note_2", stopped: true, parsed: { path: "C:/tmp/n2.txt", content: "第三段完整内容。" } },
+      ],
+    );
+    // Whitespace-only `\n` between tool 0 and tool 1 must NOT create a spurious empty text block, while real prose between tool 1 and 2 is preserved!
+    const textBlocks = [...blocks.values()].filter((b) => b.type === "text");
+    assert.equal(textBlocks.length, 1);
+    assert.equal(textBlocks[0]!.text.trim(), "继续下一条");
   });
 });

@@ -12,7 +12,7 @@ import {
 import { computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialogItem } from "../utils/hash.js";
 import { deriveConversationAffinityKey } from "../core/session-affinity.js";
 import { formatHistoryToolCall } from "../core/tool-bridge.js";
-import { buildStructuredOutputBridgePrompt, officialErrorType, requireModelField, collectTurnEvents, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
+import { buildStructuredOutputBridgePrompt, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
 
 function inferFileMimeFromName(filename: string): string {
   const lower = filename.trim().toLowerCase();
@@ -325,7 +325,6 @@ export function parseChatCompletionsRequest(
   const toolChoice = parseOpenAiToolChoice(body.tool_choice);
 
   const systemParts: string[] = [];
-  if (structuredPrompt) systemParts.push(structuredPrompt);
   const items: ChatTurnLine[] = [];
   const allImages: NormalizedImage[] = [];
   const allFiles: NormalizedFile[] = [];
@@ -515,7 +514,6 @@ export function parseResponsesRequest(
   if (typeof body.instructions === "string" && body.instructions.trim()) {
     systemParts.push(body.instructions.trim());
   }
-  if (structuredPrompt) systemParts.push(structuredPrompt);
 
   const transcriptLines: string[] = [];
   const items: HashableDialogItem[] = [];
@@ -787,7 +785,10 @@ export const openAiChatAdapter: ProtocolAdapter = {
   async collectJson(events, turn) {
     const id = `chatcmpl_${crypto.randomUUID().replace(/-/g, "")}`;
     const created = Math.floor(Date.now() / 1000);
-    const { thinking, text, toolCalls, stopReason, metrics } = await collectTurnEvents(events);
+    const { thinking, text, toolCalls, stopReason, metrics } = await collectTurnEvents(
+      events,
+      toolRecoverySetsForTurn(turn),
+    );
 
     const message: Record<string, unknown> = {
       role: "assistant",
@@ -926,7 +927,10 @@ export const openAiResponsesAdapter: ProtocolAdapter = {
     const respId = `resp_${crypto.randomUUID().replace(/-/g, "")}`;
     const msgId = `msg_${crypto.randomUUID().replace(/-/g, "")}`;
     const created = Math.floor(Date.now() / 1000);
-    const { thinking, text, toolCalls, metrics, stopReason } = await collectTurnEvents(events);
+    const { thinking, text, toolCalls, metrics, stopReason } = await collectTurnEvents(
+      events,
+      toolRecoverySetsForTurn(turn),
+    );
 
     const output: Array<Record<string, unknown>> = [];
     if (thinking) {
