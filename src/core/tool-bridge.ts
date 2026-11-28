@@ -743,11 +743,166 @@ function findToolCallCloseOutsideJsonStrings(text: string, contentStart: number)
   return fallback >= 0 && fallback + closeLen <= text.length ? fallback : -1;
 }
 
+const XML_STRING_ONLY_PARAMS = new Set([
+  "content",
+  "text",
+  "code",
+  "patch",
+  "input",
+  "command",
+  "cmd",
+  "file_path",
+  "filepath",
+  "path",
+  "old_string",
+  "new_string",
+  "pattern",
+  "query",
+  "message",
+  "body",
+  "source",
+  "target",
+]);
+
+const XML_TRIM_STRING_PARAMS = new Set(["file_path", "filepath", "path"]);
+
+const XML_INVOKE_OPEN_RE = /<(?:antml:)?invoke\s+name\s*=\s*(?:"([^"]+)"|'([^']+)')(?:\s+[^>]*)?>/i;
+const XML_INVOKE_CLOSE_RE = /<\/(?:antml:)?invoke\s*>/i;
+const XML_PARAM_RE = /<(?:antml:)?parameter\s+name\s*=\s*(?:"([^"]+)"|'([^']+)')(?:\s+[^>]*)?>([\s\S]*?)<\/(?:antml:)?parameter\s*>/gi;
+const XML_PARAM_UNCLOSED_TAIL_RE = /<(?:antml:)?parameter\s+name\s*=\s*(?:"([^"]+)"|'([^']+)')(?:\s+[^>]*)?>([\s\S]*)$/i;
+const XML_STRAY_CLOSING_PREFIX_RE = /^\s*(?:<\/(?:antml:)?(?:parameter|invoke|function_calls)\s*>\s*)+/i;
+const XML_FUNC_CALLS_OPEN_PREFIX_RE = /(?:^|\n)[ \t]*<(?:antml:)?function_calls\s*>[ \t]*\r?\n?$/i;
+const XML_FUNC_CALLS_CLOSE_PREFIX_RE = /^\s*<\/(?:antml:)?function_calls\s*>/i;
+const XML_VALID_TOOL_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.:-]*$/;
+
+function coerceXmlParameterValue(paramName: string, rawValue: string): unknown {
+  const lowerName = paramName.toLowerCase();
+  if (XML_TRIM_STRING_PARAMS.has(lowerName)) {
+    return rawValue.trim();
+  }
+  if (!XML_STRING_ONLY_PARAMS.has(lowerName)) {
+    const trimmed = rawValue.trim();
+    if (trimmed === "true") return true;
+    if (trimmed === "false") return false;
+    if (trimmed === "null") return null;
+    if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isFinite(n)) return n;
+    }
+    if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+      try {
+        return JSON.parse(trimmed);
+      } catch {
+        // Keep verbatim string when not valid JSON
+      }
+    }
+  }
+  return rawValue;
+}
+
+function parseXmlInvokeBlock(
+  nameRaw: string,
+  innerBody: string,
+  allowedToolNames?: ReadonlySet<string>,
+  customToolNames?: ReadonlySet<string>,
+  allowTruncatedTail = false,
+): NormalizedToolCall | null {
+  const name = nameRaw.trim();
+  if (!name || !XML_VALID_TOOL_NAME_RE.test(name)) return null;
+  if (allowedToolNames && allowedToolNames.size > 0 && !allowedToolNames.has(name)) {
+    return null;
+  }
+
+  const argsObject: Record<string, unknown> = {};
+  let paramCount = 0;
+  let lastParamEnd = 0;
+  XML_PARAM_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = XML_PARAM_RE.exec(innerBody)) !== null) {
+    const paramName = (m[1] ?? m[2] ?? "").trim();
+    if (paramName) {
+      argsObject[paramName] = coerceXmlParameterValue(paramName, m[3] ?? "");
+      paramCount += 1;
+    }
+    lastParamEnd = m.index + m[0].length;
+  }
+
+  if (allowTruncatedTail && lastParamEnd < innerBody.length) {
+    const tail = innerBody.slice(lastParamEnd);
+    const tailMatch = XML_PARAM_UNCLOSED_TAIL_RE.exec(tail);
+    if (tailMatch) {
+      const paramName = (tailMatch[1] ?? tailMatch[2] ?? "").trim();
+      if (paramName) {
+        argsObject[paramName] = coerceXmlParameterValue(paramName, tailMatch[3] ?? "");
+        paramCount += 1;
+      }
+    }
+  }
+
+  if (paramCount === 0) {
+    const leftover = innerBody.trim();
+    if (leftover) {
+      if (customToolNames?.has(name)) {
+        argsObject.input = leftover;
+      } else {
+        return null;
+      }
+    } else if (!allowedToolNames || allowedToolNames.size === 0) {
+      // Without an explicit whitelist, require at least one `<parameter>` so empty XML tags are never hijacked.
+      return null;
+    }
+  }
+
+  return buildNormalizedToolCall({ name, arguments: argsObject }, allowedToolNames, customToolNames);
+}
+
 /**
- * Parse `<tool_call>{...}</tool_call>` blocks from model output text,
+ * Finds the exclusive end index of the first balanced JSON object `{...}` starting at or after `from`,
+ * respecting JSON double-quoted strings and escapes. Returns `-1` if no complete object is found.
+ */
+function findBalancedJsonObjectEnd(text: string, from: number): number {
+  const start = text.indexOf("{", from);
+  if (start === -1) return -1;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === "\"") inString = false;
+      continue;
+    }
+    if (ch === "\"") {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+function findNextXmlInvokeStart(text: string, from: number): { index: number; length: number; name: string } | null {
+  const slice = text.slice(from);
+  const m = XML_INVOKE_OPEN_RE.exec(slice);
+  if (!m) return null;
+  return {
+    index: from + m.index,
+    length: m[0].length,
+    name: (m[1] ?? m[2] ?? "").trim(),
+  };
+}
+
+/**
+ * Parse `<tool_call>{...}</tool_call>` blocks (and hybrid/drifted Anthropic XML `<invoke name="..."><parameter ...>`
+ * blocks emitted by Claude models during long multi-turn parallel tool sessions) from model output text,
  * respecting Markdown fenced code blocks, inline backticks, and JSON string literals
  * (so `</tool_call>` inside a tool argument string never truncates the call),
- * with automatic recovery for minor JSON malformations and unclosed trailing `<tool_call>` tags.
+ * with automatic recovery for minor JSON malformations and unclosed trailing tags.
  * When `allowedToolNames` is provided, undeclared tool names (e.g. documentation examples)
  * are preserved as plain text instead of being emitted as real tool calls.
  */
@@ -770,15 +925,45 @@ export function parseToolCallsFromText(
   let scanFrom = 0;
 
   while (scanFrom < text.length) {
-    const idx = lower.indexOf(openLower, scanFrom);
-    if (idx === -1) break;
+    const tcIdx = lower.indexOf(openLower, scanFrom);
+    const xmlMatch = findNextXmlInvokeStart(text, scanFrom);
+    const xmlIdx = xmlMatch ? xmlMatch.index : -1;
+
+    if (tcIdx === -1 && xmlIdx === -1) break;
+    const isXmlNext = xmlIdx !== -1 && (tcIdx === -1 || xmlIdx < tcIdx);
+    const idx = isXmlNext ? xmlIdx : tcIdx;
 
     updateFenceStateForSegment(fence, text.slice(scanFrom, idx));
-    // Also check if the current incomplete line itself opens a fence right before `<tool_call>` (e.g. ```` ```xml<tool_call> ````)
+    // Also check if the current incomplete line itself opens a fence right before the tag (e.g. ```` ```xml<tool_call> ````)
     const inlineFenceCheck = /^\s*(`{3,}|~{3,})/.test(fence.linePrefix);
     const isInlineCode = idx > 0 && text[idx - 1] === "`";
     if (isInsideOpenFence(fence) || inlineFenceCheck || isInlineCode) {
-      scanFrom = idx + openLower.length;
+      scanFrom = idx + (isXmlNext ? xmlMatch!.length : openLower.length);
+      continue;
+    }
+
+    if (isXmlNext) {
+      const bodyStart = idx + xmlMatch!.length;
+      const closeMatch = XML_INVOKE_CLOSE_RE.exec(text.slice(bodyStart));
+      const innerBody = closeMatch ? text.slice(bodyStart, bodyStart + closeMatch.index) : text.slice(bodyStart);
+      const tc = parseXmlInvokeBlock(xmlMatch!.name, innerBody, allowedToolNames, customToolNames, !closeMatch);
+      const blockEnd = closeMatch ? bodyStart + closeMatch.index + closeMatch[0].length : text.length;
+      if (tc) {
+        let beforeBlock = text.slice(cursor, idx);
+        beforeBlock = beforeBlock
+          .replace(XML_FUNC_CALLS_OPEN_PREFIX_RE, "")
+          .replace(/(^|\n)[ \t]*\[call_id=[^\]\r\n]+\][ \t]*\r?\n?$/, "$1");
+        textParts.push(beforeBlock);
+        toolCalls.push(tc);
+        let nextPos = blockEnd;
+        const closeWrapper = XML_FUNC_CALLS_CLOSE_PREFIX_RE.exec(text.slice(nextPos));
+        if (closeWrapper) nextPos += closeWrapper[0].length;
+        cursor = nextPos;
+        scanFrom = nextPos;
+        fence.linePrefix = "";
+      } else {
+        scanFrom = bodyStart;
+      }
       continue;
     }
 
@@ -803,7 +988,32 @@ export function parseToolCallsFromText(
       scanFrom = blockEnd;
       fence.linePrefix = "";
     } else {
-      // Unclosed trailing `<tool_call>...`
+      // Unclosed `<tool_call>...`: first check if a complete JSON object ended before drifted XML
+      // (e.g. `<tool_call>{"name":"Write","arguments":{...}}</parameter></invoke><invoke name="Write">...`)
+      // or before a second `<tool_call>`.
+      const balancedEnd = findBalancedJsonObjectEnd(text, contentStart);
+      if (balancedEnd !== -1 && balancedEnd < text.length) {
+        const balancedSlice = text.slice(contentStart, balancedEnd).trim();
+        const parsedBalanced = tryParseJsonObject(balancedSlice);
+        const tcBalanced = parsedBalanced
+          ? buildNormalizedToolCall(parsedBalanced, allowedToolNames, customToolNames)
+          : null;
+        if (tcBalanced) {
+          textParts.push(
+            text.slice(cursor, idx).replace(/(^|\n)[ \t]*\[call_id=[^\]\r\n]+\][ \t]*\r?\n?$/, "$1"),
+          );
+          toolCalls.push(tcBalanced);
+          let nextPos = balancedEnd;
+          const strayClose = XML_STRAY_CLOSING_PREFIX_RE.exec(text.slice(nextPos));
+          if (strayClose) nextPos += strayClose[0].length;
+          cursor = nextPos;
+          scanFrom = nextPos;
+          fence.linePrefix = "";
+          continue;
+        }
+      }
+
+      // Otherwise attempt whole-tail recovery for truncated final `<tool_call>`.
       const rawTail = text.slice(contentStart);
       const parsed = tryParseJsonObject(rawTail);
       const tc = parsed ? buildNormalizedToolCall(parsed, allowedToolNames, customToolNames) : null;
@@ -875,10 +1085,46 @@ interface ActiveStreamingCall {
 const STREAM_HEADER_RE = /^\s*\{\s*"name"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"(?:arguments|input)"\s*:\s*(\S)/s;
 const ECHOED_CALL_ID_PREFIX_RE = /(^|\n)[ \t]*\[call_id=[^\]\r\n]{1,96}\][ \t]*\r?\n?$/;
 const PARTIAL_CALL_ID_HOLD_RE = /(?:^|\n)([ \t]*\[(?:c(?:a(?:l(?:l(?:_(?:i(?:d(?:=[^\]\r\n]{0,96}(?:\][ \t]*\r?\n?)?)?)?)?)?)?)?)?)?)$/i;
+const STREAM_TRIGGER_PREFIXES = [
+  "<tool_call>",
+  "<invoke",
+  "<antml:invoke",
+  "<function_calls>",
+  "<antml:function_calls>",
+] as const;
+const XML_FUNC_CALLS_CLOSE_TAGS = ["</function_calls>", "</antml:function_calls>"] as const;
+const XML_FUNC_CALLS_OPEN_TAG_RE = /^<(?:antml:)?function_calls\s*>/i;
+
+function computeStreamingTagHoldLen(lower: string, allowXmlCloseTag: boolean): number {
+  let holdLen = 0;
+  for (const tag of STREAM_TRIGGER_PREFIXES) {
+    const maxCheck = Math.min(lower.length, tag.length - 1);
+    for (let len = maxCheck; len > holdLen; len -= 1) {
+      if (tag.startsWith(lower.slice(lower.length - len))) {
+        holdLen = len;
+        break;
+      }
+    }
+  }
+  if (allowXmlCloseTag) {
+    for (const tag of XML_FUNC_CALLS_CLOSE_TAGS) {
+      const maxCheck = Math.min(lower.length, tag.length - 1);
+      for (let len = maxCheck; len > holdLen; len -= 1) {
+        if (tag.startsWith(lower.slice(lower.length - len))) {
+          holdLen = len;
+          break;
+        }
+      }
+    }
+  }
+  return holdLen;
+}
 
 /**
  * Streaming helper that emits normal text immediately AND streams `<tool_call>` JSON arguments
  * incrementally as tokens arrive (eliminating 5-60s blank-screen stalls on large write/edit calls).
+ * Also recovers Claude's hybrid/drifted Anthropic XML `<invoke name="..."><parameter ...>` blocks
+ * and strips stray `</parameter></invoke>` closing tags after closed `<tool_call>` blocks.
  * Keeps legacy `feed()` / `flush()` intact for backward compatibility alongside `feedIncremental()` / `flushIncremental()`.
  */
 export class StreamingToolCallFilter {
@@ -891,10 +1137,11 @@ export class StreamingToolCallFilter {
   private lastEmittedChar = "";
 
   // Incremental streaming state machine fields
-  private mode: "text" | "header" | "stream_args" | "post_args" | "buffered_block" = "text";
+  private mode: "text" | "header" | "stream_args" | "post_args" | "buffered_block" | "xml_invoke" = "text";
   private blockBuf = "";
   private nextToolIndex = 0;
   private activeCall: ActiveStreamingCall | null = null;
+  private justParsedXmlInvoke = false;
 
   constructor(allowedToolNames?: ReadonlySet<string>, customToolNames?: ReadonlySet<string>) {
     this.allowedToolNames = allowedToolNames;
@@ -946,8 +1193,27 @@ export class StreamingToolCallFilter {
 
     while (input.length > 0) {
       if (this.mode === "text") {
-        const combined = this.pending + input;
+        let combined = this.pending + input;
         input = "";
+        if (this.justParsedXmlInvoke) {
+          const closeWrap = XML_FUNC_CALLS_CLOSE_PREFIX_RE.exec(combined);
+          if (closeWrap) {
+            combined = combined.slice(closeWrap[0].length);
+            this.justParsedXmlInvoke = false;
+            if (!combined) {
+              this.pending = "";
+              break;
+            }
+          } else {
+            const trimmedLower = combined.trimStart().toLowerCase();
+            if (
+              trimmedLower.length > 0 &&
+              !XML_FUNC_CALLS_CLOSE_TAGS.some((tag) => tag.startsWith(trimmedLower))
+            ) {
+              this.justParsedXmlInvoke = false;
+            }
+          }
+        }
         if (!combined.includes("<")) {
           const callIdHold = !isInsideOpenFence(this.fence) ? PARTIAL_CALL_ID_HOLD_RE.exec(combined) : null;
           if (callIdHold && callIdHold[1]) {
@@ -973,8 +1239,42 @@ export class StreamingToolCallFilter {
         let searchFrom = 0;
         let enteredTool = false;
         while (searchFrom < combined.length) {
-          const idx = lower.indexOf(openLower, searchFrom);
+          const tcIdx = lower.indexOf(openLower, searchFrom);
+          const invIdxA = lower.indexOf("<invoke", searchFrom);
+          const invIdxB = lower.indexOf("<antml:invoke", searchFrom);
+          const fcIdxA = lower.indexOf("<function_calls>", searchFrom);
+          const fcIdxB = lower.indexOf("<antml:function_calls>", searchFrom);
+
+          let idx = -1;
+          let kind: "tool_call" | "xml_invoke" = "tool_call";
+          for (const [candIdx, candKind] of [
+            [tcIdx, "tool_call"],
+            [invIdxA, "xml_invoke"],
+            [invIdxB, "xml_invoke"],
+            [fcIdxA, "xml_invoke"],
+            [fcIdxB, "xml_invoke"],
+          ] as const) {
+            if (candIdx !== -1 && (idx === -1 || candIdx < idx)) {
+              idx = candIdx;
+              kind = candKind;
+            }
+          }
           if (idx === -1) break;
+
+          // Ensure `<invoke` is followed by whitespace or `>` (not e.g. `<invoker>`), or still incomplete at chunk end.
+          if (kind === "xml_invoke" && (idx === invIdxA || idx === invIdxB)) {
+            const tagLen = idx === invIdxB ? "<antml:invoke".length : "<invoke".length;
+            const afterChar = combined[idx + tagLen];
+            if (afterChar === undefined) {
+              // Incomplete at tail: let hold-back buffer it for next chunk
+              break;
+            }
+            if (!/\s/.test(afterChar) && afterChar !== ">") {
+              searchFrom = idx + tagLen;
+              continue;
+            }
+          }
+
           const prefix = combined.slice(searchFrom, idx);
           updateFenceStateForSegment(this.fence, prefix);
           const prevChar = idx > 0 ? combined[idx - 1] : this.lastEmittedChar;
@@ -982,7 +1282,7 @@ export class StreamingToolCallFilter {
           const inlineFenceLine = /^\s*(`{3,}|~{3,})/.test(this.fence.linePrefix);
           if (!isInsideOpenFence(this.fence) && !inlineFenceLine && !isInlineCode) {
             const before = combined.slice(0, idx).replace(ECHOED_CALL_ID_PREFIX_RE, "$1");
-            // Suppress pure-whitespace separator (e.g. `\n`) strictly between parallel `<tool_call>` blocks
+            // Suppress pure-whitespace separator (e.g. `\n`) strictly between parallel tool blocks
             // so downstream Anthropic/OpenAI streams do not emit spurious empty text blocks between tool_use blocks.
             const suppressInterToolWs = this.nextToolIndex > 0 && !/\S/.test(before);
             if (before.length > 0 && !suppressInterToolWs) {
@@ -990,24 +1290,22 @@ export class StreamingToolCallFilter {
               pushText(before);
             }
             this.pending = "";
-            this.mode = "header";
             this.blockBuf = "";
-            input = combined.slice(idx + TOOL_CALL_OPEN.length);
+            if (kind === "tool_call") {
+              this.mode = "header";
+              input = combined.slice(idx + TOOL_CALL_OPEN.length);
+            } else {
+              this.mode = "xml_invoke";
+              input = combined.slice(idx);
+            }
             enteredTool = true;
             break;
           }
-          searchFrom = idx + openLower.length;
+          searchFrom = idx + (kind === "tool_call" ? openLower.length : 7);
         }
         if (enteredTool) continue;
 
-        let holdLen = 0;
-        const maxCheck = Math.min(combined.length, openLower.length - 1);
-        for (let len = maxCheck; len >= 1; len--) {
-          if (openLower.startsWith(lower.slice(lower.length - len))) {
-            holdLen = len;
-            break;
-          }
-        }
+        const holdLen = computeStreamingTagHoldLen(lower, this.justParsedXmlInvoke);
         let emitEnd = holdLen > 0 ? combined.length - holdLen : combined.length;
         if (!isInsideOpenFence(this.fence)) {
           const preHold = combined.slice(0, emitEnd);
@@ -1222,7 +1520,20 @@ export class StreamingToolCallFilter {
         const lowerBuf = this.blockBuf.toLowerCase();
         const closeIdx = lowerBuf.indexOf(closeLower);
         const nextOpenIdx = lowerBuf.indexOf(openLower);
-        if (closeIdx !== -1 && (nextOpenIdx === -1 || closeIdx < nextOpenIdx)) {
+        const nextXmlMatch = findNextXmlInvokeStart(this.blockBuf, 0);
+        const nextXmlIdx = nextXmlMatch ? nextXmlMatch.index : -1;
+        const nextFcIdxA = lowerBuf.indexOf("<function_calls>");
+        const nextFcIdxB = lowerBuf.indexOf("<antml:function_calls>");
+        let earliestXmlIdx = nextXmlIdx;
+        for (const cand of [nextFcIdxA, nextFcIdxB]) {
+          if (cand !== -1 && (earliestXmlIdx === -1 || cand < earliestXmlIdx)) earliestXmlIdx = cand;
+        }
+
+        if (
+          closeIdx !== -1 &&
+          (nextOpenIdx === -1 || closeIdx < nextOpenIdx) &&
+          (earliestXmlIdx === -1 || closeIdx < earliestXmlIdx)
+        ) {
           const after = this.blockBuf.slice(closeIdx + TOOL_CALL_CLOSE.length);
           this.blockBuf = "";
           this.fence.linePrefix = "";
@@ -1230,7 +1541,7 @@ export class StreamingToolCallFilter {
           input = after;
           continue;
         }
-        if (nextOpenIdx !== -1) {
+        if (nextOpenIdx !== -1 && (earliestXmlIdx === -1 || nextOpenIdx < earliestXmlIdx)) {
           // Model omitted `</tool_call>` before starting a second `<tool_call>`: recover cleanly without swallowing it.
           const after = this.blockBuf.slice(nextOpenIdx);
           this.blockBuf = "";
@@ -1239,7 +1550,110 @@ export class StreamingToolCallFilter {
           input = after;
           continue;
         }
+        if (earliestXmlIdx !== -1) {
+          // Model closed `<tool_call>{...}` and drifted into Claude XML (`</parameter></invoke><invoke name="...">...`).
+          const after = this.blockBuf.slice(earliestXmlIdx);
+          this.blockBuf = "";
+          this.fence.linePrefix = "";
+          this.mode = "xml_invoke";
+          input = after;
+          continue;
+        }
         break;
+      }
+
+      if (this.mode === "xml_invoke") {
+        this.blockBuf += input;
+        input = "";
+
+        // Optional `<function_calls>` wrapper: wait until `<invoke>` arrives, or bail out to plain text on unexpected prose.
+        let bodyWork = this.blockBuf;
+        const fcWrap = XML_FUNC_CALLS_OPEN_TAG_RE.exec(bodyWork);
+        if (fcWrap) {
+          const afterWrap = bodyWork.slice(fcWrap[0].length);
+          const trimmedAfter = afterWrap.trimStart();
+          if (!trimmedAfter) break;
+          const lowerAfter = trimmedAfter.toLowerCase();
+          if (
+            !lowerAfter.startsWith("<invoke") &&
+            !lowerAfter.startsWith("<antml:invoke") &&
+            !"<invoke".startsWith(lowerAfter) &&
+            !"<antml:invoke".startsWith(lowerAfter)
+          ) {
+            // Not an XML tool invocation block: flush verbatim as plain text.
+            const rawText = this.blockBuf;
+            this.blockBuf = "";
+            this.mode = "text";
+            updateFenceStateForSegment(this.fence, rawText);
+            if (rawText.length > 0) {
+              this.lastEmittedChar = rawText[rawText.length - 1]!;
+              pushText(rawText);
+            }
+            break;
+          }
+          bodyWork = trimmedAfter;
+        }
+
+        const openMatch = XML_INVOKE_OPEN_RE.exec(bodyWork);
+        if (!openMatch) {
+          // If the opening tag closed (`>`) without matching `name="..."`, or grew unreasonably long, release as text.
+          const gtIdx = bodyWork.indexOf(">");
+          if (gtIdx !== -1 || bodyWork.length > 256) {
+            const rawText = this.blockBuf;
+            this.blockBuf = "";
+            this.mode = "text";
+            updateFenceStateForSegment(this.fence, rawText);
+            if (rawText.length > 0) {
+              this.lastEmittedChar = rawText[rawText.length - 1]!;
+              pushText(rawText);
+            }
+          }
+          break;
+        }
+
+        const invokeName = (openMatch[1] ?? openMatch[2] ?? "").trim();
+        const isAllowedXml =
+          Boolean(invokeName) &&
+          XML_VALID_TOOL_NAME_RE.test(invokeName) &&
+          (!this.allowedToolNames || this.allowedToolNames.size === 0 || this.allowedToolNames.has(invokeName));
+        if (!isAllowedXml) {
+          // Undeclared XML `<invoke name="...">` tag: flush verbatim as plain text immediately.
+          const rawText = this.blockBuf;
+          this.blockBuf = "";
+          this.mode = "text";
+          updateFenceStateForSegment(this.fence, rawText);
+          if (rawText.length > 0) {
+            this.lastEmittedChar = rawText[rawText.length - 1]!;
+            pushText(rawText);
+          }
+          break;
+        }
+
+        const bodyStart = openMatch.index + openMatch[0].length;
+        const closeMatch = XML_INVOKE_CLOSE_RE.exec(bodyWork.slice(bodyStart));
+        if (!closeMatch) {
+          break;
+        }
+
+        const innerBody = bodyWork.slice(bodyStart, bodyStart + closeMatch.index);
+        const tc = parseXmlInvokeBlock(invokeName, innerBody, this.allowedToolNames, this.customToolNames, false);
+        const afterInvoke = bodyWork.slice(bodyStart + closeMatch.index + closeMatch[0].length);
+        if (tc) {
+          this.emitBufferedToolCall(tc, events, ordered);
+          this.justParsedXmlInvoke = true;
+        } else {
+          const rawText = this.blockBuf.slice(0, this.blockBuf.length - afterInvoke.length);
+          updateFenceStateForSegment(this.fence, rawText);
+          if (rawText.length > 0) {
+            this.lastEmittedChar = rawText[rawText.length - 1]!;
+            pushText(rawText);
+          }
+        }
+        this.blockBuf = "";
+        this.fence.linePrefix = "";
+        this.mode = "text";
+        input = afterInvoke;
+        continue;
       }
 
       if (this.mode === "buffered_block") {
@@ -1332,12 +1746,34 @@ export class StreamingToolCallFilter {
       return { remainingText: "", events, ordered };
     }
     if (this.mode === "post_args") {
-      // Ignore trailing outer `}` + whitespace from the already-closed tool call; keep any unexpected prose.
-      const rem = this.blockBuf.replace(/^\s*\}\s*/, "").trim();
+      // Ignore trailing outer `}` + stray Claude XML closing tags (`</parameter></invoke></function_calls>`)
+      // from the already-closed tool call; recover any trailing tool calls and keep genuine prose.
+      const rem = this.blockBuf
+        .replace(/^\s*\}\s*/, "")
+        .replace(XML_STRAY_CLOSING_PREFIX_RE, "")
+        .trim();
       this.blockBuf = "";
       this.mode = "text";
-      if (rem) ordered.push({ kind: "text", text: rem });
-      return { remainingText: rem, events, ordered };
+      if (rem) {
+        const parsedTail = parseToolCallsFromText(rem, this.allowedToolNames, this.customToolNames);
+        if (parsedTail.cleanText) ordered.push({ kind: "text", text: parsedTail.cleanText });
+        for (const tc of parsedTail.toolCalls) {
+          this.emitBufferedToolCall(tc, events, ordered);
+        }
+        return { remainingText: parsedTail.cleanText, events, ordered };
+      }
+      return { remainingText: "", events, ordered };
+    }
+    if (this.mode === "xml_invoke") {
+      const rawXml = this.blockBuf;
+      this.blockBuf = "";
+      this.mode = "text";
+      const parsedXml = parseToolCallsFromText(rawXml, this.allowedToolNames, this.customToolNames);
+      if (parsedXml.cleanText) ordered.push({ kind: "text", text: parsedXml.cleanText });
+      for (const tc of parsedXml.toolCalls) {
+        this.emitBufferedToolCall(tc, events, ordered);
+      }
+      return { remainingText: parsedXml.cleanText, events, ordered };
     }
     // `header` or `buffered_block` truncated without `</tool_call>`
     const { cleanText, toolCalls } = parseToolCallsFromText(

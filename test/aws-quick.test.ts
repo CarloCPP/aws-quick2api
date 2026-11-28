@@ -900,7 +900,7 @@ describe("Credential parser & ClientKeyStore", () => {
     });
     assert.equal(r2.conversationKey, r1.conversationKey);
     assert.equal(r2.priorPrefixHash, expectedAfterR1);
-    assert.equal(r2.incrementalUserText, "[TOOL_RESULT id=call_c1]:\nPatched src/app.ts");
+    assert.equal(r2.incrementalUserText, "[TOOL_RESULT id=call_c1]:\nPatched src/app.ts\n[/TOOL_RESULT]");
   });
 
   it("recovers malformed JSON (trailing commas, literal newlines) and missing </tool_call> closing tags without mutating user code", () => {
@@ -11727,5 +11727,81 @@ describe("v0.1.25 P0 & P1 audit regression suite", () => {
     const textBlocks = [...blocks.values()].filter((b) => b.type === "text");
     assert.equal(textBlocks.length, 1);
     assert.equal(textBlocks[0]!.text.trim(), "继续下一条");
+  });
+
+  it("recovers Claude hybrid <tool_call> + </parameter></invoke><invoke> parallel tool drift in streaming and non-streaming modes without leaking XML", () => {
+    const allowed = new Set(["Write", "Read", "Bash", "LintCheck"]);
+
+    // 1. Exact T06 multi-turn drift: tool #1 uses `<tool_call>{...}`, then model slips into `</parameter></invoke><invoke name="Write">...`
+    const hybridChunks = [
+      '<tool_call>{"name":"Write","arguments":{"file_path":"docs/arch.md","content":"# 架构\\n第一篇"}}</para',
+      'meter>\n</inv',
+      'oke>\n<inv',
+      'oke name="Write">\n<parameter name="file_path">docs/cache.md</parameter>\n<parameter name="content">{"cache":true}</parameter>\n</invoke>\n',
+      '<antml:invoke name="Write">\n<antml:parameter name="file_path">docs/concurrency.md</antml:parameter>\n<antml:parameter name="content">第三篇正文</antml:parameter>\n</antml:invoke>\n</function_calls>',
+    ];
+
+    const filter = new StreamingToolCallFilter(allowed);
+    const streamedCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    let leakedText = "";
+    for (const chunk of hybridChunks) {
+      const inc = filter.feedIncremental(chunk);
+      for (const item of inc.ordered) {
+        if (item.kind === "text") leakedText += item.text;
+        if (item.kind === "tool_call_end") streamedCalls.push({ name: item.call.name, args: item.call.argsObject });
+      }
+    }
+    const fl = filter.flushIncremental();
+    for (const item of fl.ordered) {
+      if (item.kind === "text") leakedText += item.text;
+      if (item.kind === "tool_call_end") streamedCalls.push({ name: item.call.name, args: item.call.argsObject });
+    }
+    assert.equal(leakedText.trim(), "", "stray </parameter></invoke></function_calls> XML must not leak into prose");
+    assert.deepEqual(streamedCalls, [
+      { name: "Write", args: { file_path: "docs/arch.md", content: "# 架构\n第一篇" } },
+      // `content` must remain a string even when the file contents are valid JSON!
+      { name: "Write", args: { file_path: "docs/cache.md", content: '{"cache":true}' } },
+      { name: "Write", args: { file_path: "docs/concurrency.md", content: "第三篇正文" } },
+    ]);
+
+    // Non-streaming parity on the exact same hybrid payload
+    const nonStream = parseToolCallsFromText(hybridChunks.join(""), allowed);
+    assert.equal(nonStream.cleanText, "");
+    assert.deepEqual(
+      nonStream.toolCalls.map((c) => ({ name: c.name, args: c.argsObject })),
+      streamedCalls,
+    );
+
+    // 2. Exact O05 drift: `<tool_call>{...}</parameter>\n</invoke>` with no second call
+    const o05Filter = new StreamingToolCallFilter(allowed);
+    const o05Out = o05Filter.feedIncremental('<tool_call>{"name":"Write","arguments":{"file_path":"waf/r.ts","content":"ok"}}</parameter>\n</invoke>');
+    const o05Flush = o05Filter.flushIncremental();
+    const o05Text = o05Out.text + o05Flush.remainingText;
+    const o05Ends = [...o05Out.events, ...o05Flush.events].filter((e) => e.kind === "tool_call_end");
+    assert.equal(o05Text.trim(), "");
+    assert.equal(o05Ends.length, 1);
+    assert.equal(o05Ends[0]!.call.name, "Write");
+
+    // 3. Standalone `<function_calls><invoke>` with non-string JSON array parameter coercion
+    const standaloneFilter = new StreamingToolCallFilter(allowed);
+    const st1 = standaloneFilter.feedIncremental(
+      '<function_calls>\n<invoke name="LintCheck">\n<parameter name="paths">["src/a.ts","src/b.ts"]</parameter>\n</invoke>\n</function_calls>',
+    );
+    const stFl = standaloneFilter.flushIncremental();
+    const stEnds = [...st1.events, ...stFl.events].filter((e) => e.kind === "tool_call_end");
+    assert.equal((st1.text + stFl.remainingText).trim(), "");
+    assert.equal(stEnds.length, 1);
+    assert.deepEqual(stEnds[0]!.call.argsObject, { paths: ["src/a.ts", "src/b.ts"] });
+
+    // 4. Safety: Markdown fenced `<invoke>` and undeclared tool names MUST remain untouched prose
+    const docText = '示例：\n```xml\n<invoke name="Write"><parameter name="file_path">a.ts</parameter></invoke>\n```\n以及未知标签 <invoke name="UnknownTag"><parameter name="x">1</parameter></invoke>';
+    const docParsed = parseToolCallsFromText(docText, allowed);
+    assert.equal(docParsed.toolCalls.length, 0);
+    assert.equal(docParsed.cleanText, docText);
+    const docFilter = new StreamingToolCallFilter(allowed);
+    const df1 = docFilter.feedIncremental(docText);
+    const df2 = docFilter.flushIncremental();
+    assert.equal(df1.events.length + df2.events.length, 0);
+    assert.equal(df1.text + df2.remainingText, docText);
   });
 });

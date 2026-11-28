@@ -352,7 +352,7 @@ export function parseChatCompletionsRequest(
         images,
         ...(files.length > 0 ? { files } : {}),
         hasTools: true,
-        formattedLine: `[TOOL_RESULT${meta ? ` ${meta}` : ""}]:\n${text || toolFallback}`
+        formattedLine: `[TOOL_RESULT${meta ? ` ${meta}` : ""}]:\n${text || toolFallback}\n[/TOOL_RESULT]`
       });
       continue;
     }
@@ -574,7 +574,7 @@ export function parseResponsesRequest(
           outStr = JSON.stringify(item.output ?? "");
         }
         const toolFallback = outImages.length ? "[Image]" : outFiles.length ? `[File: ${outFiles.map((f) => f.filename).join(", ")}]` : "";
-        const toolResLine = `[TOOL_RESULT id=${callId}]:\n${outStr || toolFallback}`;
+        const toolResLine = `[TOOL_RESULT id=${callId}]:\n${outStr || toolFallback}\n[/TOOL_RESULT]`;
         transcriptLines.push(toolResLine);
         if (callId) {
           trailingToolResults.push({

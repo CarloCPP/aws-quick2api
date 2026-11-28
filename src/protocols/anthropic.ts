@@ -432,7 +432,7 @@ export function parseAnthropicMessagesRequest(
             : files.length > 0
               ? `[File attached: ${files.map((f) => f.filename).join(", ")}]`
               : "[empty]";
-        toolResultLines.push(`[TOOL_RESULT id=${toolUseId}${isError ? " error=true" : ""}]:\n${text || toolFallback}`);
+        toolResultLines.push(`[TOOL_RESULT id=${toolUseId}${isError ? " error=true" : ""}]:\n${text || toolFallback}\n[/TOOL_RESULT]`);
         if (toolUseId) {
           msgToolResults.push({ toolCallId: toolUseId, content: text, isError, ...(images.length ? { images } : {}) });
         }
