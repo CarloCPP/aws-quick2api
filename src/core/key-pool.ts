@@ -2,14 +2,20 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  evictOAuthTokenCache,
+  isAccountSuspendedError,
+  isPermanentOAuthRevocationError,
   onOAuthRefreshTokenRotated,
   parseOAuthCredential,
   serializeOAuthCredential,
+  syncOAuthTokenCacheFromCredential,
+  type QuickAccountCapabilities,
 } from "../aws-quick/oauth-client.js";
 import { parseWebCurlOrCredential, serializeWebCredential } from "../aws-quick/web-client.js";
+import { resolveKnownModelId } from "../services/model-catalog.js";
 import type { BotQuotaView, QuickPlanQuotaView } from "../services/quota-service.js";
-import { evictQuotaCachesForKey } from "../services/quota-service.js";
-import { normalizeBaseModelId, redactSecrets } from "../utils/hash.js";
+import { evictQuotaCachesForKey, FORCE_REFRESH_MIN_INTERVAL_MS } from "../services/quota-service.js";
+import { maskEmailAddress, normalizeBaseModelId, redactSecrets } from "../utils/hash.js";
 import { maskProxyUrl, validateProxyUrl } from "../utils/proxy-agent.js";
 import { persistPoolConfigToEnvFile } from "./config.js";
 import {
@@ -25,6 +31,7 @@ import {
   GatewayError,
   parseRoutedModelThinkingMode,
   parseSanitizeClientSystemPromptMode,
+  type AuthFailureCategory,
   type AutoDisabledState,
   type GatewayConfig,
   type LbStrategy,
@@ -36,6 +43,7 @@ export interface KeyIdentitySummary {
   apiKeyName: string;
   userEmail?: string;
   displayName?: string;
+  region?: string;
   userId?: number;
   createdAt: string;
 }
@@ -62,6 +70,8 @@ export interface KeySlotStatus {
   healthy: boolean;
   autoDisabledReason?: string;
   autoDisabledKind?: "quota" | "auth";
+  /** Distinguishes an AWS-suspended account (`403 sso-oauth:CreateToken`, unrecoverable) from a revocable/re-authable token error (`400 invalid_grant`). */
+  authFailureCategory?: AuthFailureCategory;
   /** ISO time the gateway expects to re-enable this key by itself (quota trips only). */
   autoRecoverAt?: string;
   apiPoolExhausted: boolean;
@@ -75,6 +85,8 @@ export interface KeySlotStatus {
   quotaExhaustedHits: number;
   authErrors: number;
   identity?: KeyIdentitySummary;
+  region?: string;
+  capabilities?: QuickAccountCapabilities;
   quota?: QuickPlanQuotaView;
   bot?: BotQuotaView;
   cloudSessionCount?: number | null;
@@ -109,7 +121,13 @@ interface InternalKeySlot {
   rateLimits: number;
   quotaExhaustedHits: number;
   authErrors: number;
+  consecutiveAuthErrors: number;
+  /** True only when OIDC explicitly reported permanent revocation (e.g. `invalid_grant`) or account suspension (`403 sso-oauth:CreateToken`). */
+  authPermanentlyRevoked?: boolean;
+  authFailureCategory?: AuthFailureCategory;
   identity?: KeyIdentitySummary;
+  region?: string;
+  capabilities?: QuickAccountCapabilities;
   quota?: QuickPlanQuotaView;
   bot?: BotQuotaView;
   cloudSessionCount?: number | null;
@@ -202,7 +220,8 @@ export function computeKeySlotId(key: string): string {
 }
 
 export function classifyModelQuotaPool(requestedModel: string): "auto" | "api" {
-  const base = normalizeBaseModelId(requestedModel || "auto");
+  const canonical = requestedModel ? resolveKnownModelId(requestedModel) : null;
+  const base = canonical ?? normalizeBaseModelId(requestedModel || "auto");
   if (!base || base === "auto" || base === "default" || base.startsWith("quick-")) {
     return "auto";
   }
@@ -439,6 +458,18 @@ export class UpstreamKeyPool {
             s.autoDisabledKind = saved.kind;
             s.autoDisabledReason = saved.reason || undefined;
             if (saved.resetAtMs) s.autoResetAtMs = saved.resetAtMs;
+            const inferredSuspended = isAccountSuspendedError(saved.reason);
+            const inferredRevoked = isPermanentOAuthRevocationError(saved.reason);
+            if (saved.authFailureCategory) {
+              s.authFailureCategory = saved.authFailureCategory;
+            } else if (inferredSuspended) {
+              s.authFailureCategory = "account_suspended";
+            } else if (inferredRevoked) {
+              s.authFailureCategory = "token_revoked";
+            }
+            if (saved.kind === "auth" && Boolean(saved.permanent || inferredSuspended || inferredRevoked)) {
+              s.authPermanentlyRevoked = true;
+            }
           }
         }
       }
@@ -464,6 +495,9 @@ export class UpstreamKeyPool {
               s.autoDisabledKind = saved.kind;
               s.autoDisabledReason = saved.reason || undefined;
               if (saved.resetAtMs) s.autoResetAtMs = saved.resetAtMs;
+              if (saved.kind === "auth" && Boolean(saved.permanent || isPermanentOAuthRevocationError(saved.reason))) {
+                s.authPermanentlyRevoked = true;
+              }
             }
           }
           mergedNewEnvKeys = true;
@@ -501,6 +535,9 @@ export class UpstreamKeyPool {
             s.autoDisabledKind = saved.kind;
             s.autoDisabledReason = saved.reason || undefined;
             if (saved.resetAtMs) s.autoResetAtMs = saved.resetAtMs;
+            if (saved.kind === "auth" && Boolean(saved.permanent || isPermanentOAuthRevocationError(saved.reason))) {
+              s.authPermanentlyRevoked = true;
+            }
           }
         }
       }
@@ -645,6 +682,16 @@ export class UpstreamKeyPool {
         this.quotaProbeCooldownBySlot.delete(oldSlotId);
         this.quotaProbeCooldownBySlot.set(newSlotId, prevProbeAt);
       }
+      const prevRateEscAt = this.lastRateLimitEscalatedBySlot.get(oldSlotId);
+      if (prevRateEscAt !== undefined) {
+        this.lastRateLimitEscalatedBySlot.delete(oldSlotId);
+        this.lastRateLimitEscalatedBySlot.set(newSlotId, prevRateEscAt);
+      }
+      const prevAuthFailAt = this.lastAuthFailureBySlot.get(oldSlotId);
+      if (prevAuthFailAt !== undefined) {
+        this.lastAuthFailureBySlot.delete(oldSlotId);
+        this.lastAuthFailureBySlot.set(newSlotId, prevAuthFailAt);
+      }
       if (preserveWarmSessions) {
         this.emitSlotRekeyed(oldSlotId, newSlotId, newRawKey);
       } else {
@@ -737,6 +784,7 @@ export class UpstreamKeyPool {
       rateLimits: 0,
       quotaExhaustedHits: 0,
       authErrors: 0,
+      consecutiveAuthErrors: 0,
       ...(initialIdentity ? { identity: initialIdentity } : {}),
     };
     this.slots.push(slot);
@@ -801,7 +849,9 @@ export class UpstreamKeyPool {
         keyAutoDisabled[s.slotId] = {
           kind: s.autoDisabledKind,
           reason: s.autoDisabledReason,
-          ...(s.autoResetAtMs ? { resetAtMs: s.autoResetAtMs } : {})
+          ...(s.autoResetAtMs ? { resetAtMs: s.autoResetAtMs } : {}),
+          ...(s.authPermanentlyRevoked ? { permanent: true } : {}),
+          ...(s.authFailureCategory ? { authFailureCategory: s.authFailureCategory } : {}),
         };
       }
     }
@@ -1156,7 +1206,12 @@ export class UpstreamKeyPool {
       },
       viaAffinity,
       markSuccess: () => {
-        if (slot) slot.consecutiveRateLimits = 0;
+        if (slot) {
+          slot.consecutiveRateLimits = 0;
+          slot.consecutiveAuthErrors = 0;
+          slot.authPermanentlyRevoked = false;
+          this.lastAuthFailureBySlot.delete(slot.slotId);
+        }
       },
       release: () => {
         if (released) return;
@@ -1204,11 +1259,18 @@ export class UpstreamKeyPool {
    * Unlike `leaseKey` it does not count as a selection, bind affinity, occupy a concurrency slot,
    * or fail with a quota error just because the pool is busy.
    */
-  peekKeyForCatalog(): string {
+  peekKeyForCatalog(accountGroup?: string | null): string {
     this.reviveCycleResetAccounts();
-    const slot = this.slots.find((x) => x.enabled);
+    const requiredGroup = accountGroup ? accountGroup.trim() || undefined : undefined;
+    const slot = this.slots.find((x) => x.enabled && (!requiredGroup || x.group === requiredGroup));
     if (!slot) {
-      throw new GatewayError("No enabled upstream AWS Quick credentials available.", 503, "no_enabled_keys");
+      throw new GatewayError(
+        requiredGroup
+          ? `No enabled upstream AWS Quick credentials available in group '${requiredGroup}'.`
+          : "No enabled upstream AWS Quick credentials available.",
+        503,
+        requiredGroup ? "group_no_enabled_keys" : "no_enabled_keys",
+      );
     }
     return slot.rawKey;
   }
@@ -1650,6 +1712,7 @@ export class UpstreamKeyPool {
   }
 
   private readonly lastRateLimitEscalatedBySlot = new Map<string, number>();
+  private readonly lastAuthFailureBySlot = new Map<string, number>();
 
   /**
    * Exponential backoff cooldown with ±15% jitter for transient 429 burst errors
@@ -1676,7 +1739,7 @@ export class UpstreamKeyPool {
         : Math.min(300_000, Math.max(1_000, jittered));
     const until = now + effectiveBackoff;
     if (until > slot.cooldownUntil) slot.cooldownUntil = until;
-    this.affinityTable.evictAllForKey(rawKey);
+    this.affinityTable.evictAllForKey(slot.rawKey);
   }
 
   /**
@@ -1688,7 +1751,7 @@ export class UpstreamKeyPool {
     const slot = this.findSlotByRawKeyOrClientId(rawKey);
     if (!slot) return;
     slot.quotaExhaustedHits += 1;
-    this.affinityTable.evictAllForKey(rawKey);
+    this.affinityTable.evictAllForKey(slot.rawKey);
 
     // On AWS Quick, hitting the 5h burst window or monthly 10h pool blocks ALL models on the account.
     // Mark both pools exhausted and set a provisional 5h recovery window unless monthly is already known 0%,
@@ -1729,18 +1792,107 @@ export class UpstreamKeyPool {
     }
   }
 
-  reportAuthFailure(rawKey: string, reasonDetail?: string): void {
+  reportAuthFailure(
+    rawKey: string,
+    reasonDetail?: string,
+    opts?: { softCooldownFirst?: boolean; permanent?: boolean; fromQuotaSync?: boolean; bypassBurstDedup?: boolean },
+  ): void {
     const slot = this.findSlotByRawKeyOrClientId(rawKey);
     if (!slot) return;
+
+    const now = Date.now();
+    const isAccountSuspended = isAccountSuspendedError(reasonDetail);
+    const isTokenRevoked = !isAccountSuspended && isPermanentOAuthRevocationError(reasonDetail);
+    const isPermanentRevocation =
+      opts?.permanent === true || isAccountSuspended || isTokenRevoked;
+    const is403Forbidden = isAccountSuspended || /\b403\b|forbidden|access_denied/i.test(reasonDetail || "");
+
+    // Never mutate `autoDisabledKind` on an operator manually-disabled slot (`!slot.enabled && !slot.autoDisabledKind`),
+    // otherwise a subsequent healthy quota sync could auto-enable a slot the admin intentionally turned off.
+    if (!slot.enabled && !slot.autoDisabledKind) {
+      slot.authErrors += 1;
+      if (isAccountSuspended) {
+        slot.authFailureCategory = "account_suspended";
+        slot.authPermanentlyRevoked = true;
+      } else if (isTokenRevoked) {
+        slot.authFailureCategory = "token_revoked";
+        slot.authPermanentlyRevoked = true;
+      } else if (isPermanentRevocation) {
+        slot.authPermanentlyRevoked = true;
+      }
+      this.affinityTable.evictAllForKey(slot.rawKey);
+      evictQuotaCachesForKey(slot.rawKey, { preserveRecentErrorMs: FORCE_REFRESH_MIN_INTERVAL_MS });
+      return;
+    }
+
+    // Deduplicate concurrent in-flight 401 bursts on the same slot (<5s window while already in 60s soft cooldown)
+    // so parallel requests hitting a single transient QBS edge blip do not immediately jump to permanent disable.
+    if (
+      opts?.softCooldownFirst === true &&
+      opts?.bypassBurstDedup !== true &&
+      slot.authType === "oauth" &&
+      !isPermanentRevocation &&
+      !is403Forbidden &&
+      slot.enabled &&
+      slot.consecutiveAuthErrors === 1 &&
+      slot.cooldownUntil > now
+    ) {
+      const lastSoftAt = this.lastAuthFailureBySlot.get(slot.slotId) || 0;
+      if (now - lastSoftAt < 5_000) {
+        return;
+      }
+    }
+
     slot.authErrors += 1;
-    this.affinityTable.evictAllForKey(rawKey);
+    this.affinityTable.evictAllForKey(slot.rawKey);
+
+    // Tiered auth circuit-breaker: for OAuth accounts where OIDC refresh still works (not a
+    // permanent `invalid_grant` revocation and not an explicit 403 account ban), absorb a single
+    // transient QBS edge 401 via a 60s soft cooldown + warm WS eviction before escalating to
+    // permanent auto-disable on the 2nd consecutive auth error.
+    if (
+      opts?.softCooldownFirst === true &&
+      slot.authType === "oauth" &&
+      !isPermanentRevocation &&
+      !is403Forbidden &&
+      slot.consecutiveAuthErrors === 0
+    ) {
+      slot.consecutiveAuthErrors = 1;
+      slot.cooldownUntil = Math.max(slot.cooldownUntil, now + 60_000);
+      this.lastAuthFailureBySlot.set(slot.slotId, now);
+      this.emitSlotInvalidated(slot.slotId);
+      console.warn(
+        JSON.stringify({
+          event: "oauth_auth_soft_cooldown",
+          slotId: slot.slotId,
+          cooldownSec: 60,
+        }),
+      );
+      return;
+    }
+
+    slot.consecutiveAuthErrors += 1;
+    if (isAccountSuspended) {
+      slot.authFailureCategory = "account_suspended";
+      slot.authPermanentlyRevoked = true;
+    } else if (isTokenRevoked) {
+      slot.authFailureCategory = "token_revoked";
+      slot.authPermanentlyRevoked = true;
+    } else if (isPermanentRevocation) {
+      slot.authPermanentlyRevoked = true;
+    }
+    // Clear any stale pre-failure `ok` quota cache so an immediate admin rescue click probes
+    // upstream once, while preserving a fresh `error` cooldown cache to prevent spam loops.
+    evictQuotaCachesForKey(slot.rawKey, { preserveRecentErrorMs: FORCE_REFRESH_MIN_INTERVAL_MS });
 
     if (this.autoDisableExhaustedKeys) {
       slot.enabled = false;
       slot.autoDisabledKind = "auth";
-      slot.autoDisabledReason = reasonDetail
-        ? `Auto-disabled (auth failed): ${redactSecrets(reasonDetail).slice(0, 60)}`
-        : "Auto-disabled: authentication failed (401 Unauthorized)";
+      slot.autoDisabledReason = isAccountSuspended
+        ? `Auto-disabled (account suspended / on hold): ${redactSecrets(reasonDetail || "403 sso-oauth:CreateToken").slice(0, 80)}`
+        : reasonDetail
+          ? `Auto-disabled (auth failed): ${redactSecrets(reasonDetail).slice(0, 80)}`
+          : "Auto-disabled: authentication failed (401 Unauthorized)";
       this.persist({ mirrorToEnv: false });
       this.emitSlotInvalidated(slot.slotId);
     } else {
@@ -1757,15 +1909,30 @@ export class UpstreamKeyPool {
     identity?: KeyIdentitySummary,
     quota?: QuickPlanQuotaView,
     bot?: BotQuotaView,
-    extra?: { cloudSessionCount?: number | null; tokenRemainingSec?: number | null; syncError?: string | null },
+    extra?: {
+      cloudSessionCount?: number | null;
+      tokenRemainingSec?: number | null;
+      capabilities?: QuickAccountCapabilities;
+      syncError?: string | null;
+    },
   ): void {
     const slot = this.findSlotByRawKeyOrClientId(rawKey);
     if (!slot) return;
     if (extra?.syncError !== undefined) {
       slot.lastSyncError = extra.syncError ? extra.syncError.slice(0, 220) : undefined;
+      if (extra.syncError) {
+        if (isAccountSuspendedError(extra.syncError)) {
+          slot.authFailureCategory = "account_suspended";
+        } else if (isPermanentOAuthRevocationError(extra.syncError)) {
+          slot.authFailureCategory = "token_revoked";
+        }
+      } else {
+        slot.authFailureCategory = undefined;
+      }
     }
     if (identity) {
       slot.identity = identity;
+      if (identity.region) slot.region = identity.region;
       const email = identity.userEmail && identity.userEmail.includes("@") ? identity.userEmail : undefined;
       const dname = identity.displayName || undefined;
       const prev = this.savedIdentities[slot.slotId];
@@ -1779,6 +1946,7 @@ export class UpstreamKeyPool {
     }
     if (extra?.cloudSessionCount !== undefined) slot.cloudSessionCount = extra.cloudSessionCount;
     if (extra?.tokenRemainingSec !== undefined) slot.tokenRemainingSec = extra.tokenRemainingSec;
+    if (extra?.capabilities !== undefined) slot.capabilities = extra.capabilities;
     if (bot) slot.bot = bot;
     if (!quota) return;
 
@@ -1840,16 +2008,26 @@ export class UpstreamKeyPool {
       slot.autoDisabledReason = slot.apiPoolExhausted
         ? "Auto-disabled: Monthly 10h pool reached 0%"
         : "Auto-disabled: Session burst pool reached 0%";
-      this.affinityTable.evictAllForKey(rawKey);
+      this.affinityTable.evictAllForKey(slot.rawKey);
       this.emitSlotInvalidated(slot.slotId);
       this.persist({ mirrorToEnv: false });
       this.wakeWaitersIfPoolDepleted();
       return;
     }
 
-    // Recovery: a quota-tripped key that fresh telemetry shows has quota again is re-enabled.
-    if (!slot.enabled && slot.autoDisabledKind === "quota") {
+    // Healthy quota sync proves credentials are valid right now; clear transient auth streak.
+    if (!extra?.syncError) {
+      slot.consecutiveAuthErrors = 0;
+      slot.authPermanentlyRevoked = false;
+      slot.authFailureCategory = undefined;
+      this.lastAuthFailureBySlot.delete(slot.slotId);
+    }
+
+    // Recovery: a gateway-disabled key (`quota` or `auth`, NEVER a manually disabled key whose
+    // `autoDisabledKind` is undefined) that fresh telemetry proves healthy & non-exhausted is re-enabled.
+    if (!slot.enabled && (slot.autoDisabledKind === "quota" || slot.autoDisabledKind === "auth")) {
       if (!exhausted) {
+        const wasAuthDisabled = slot.autoDisabledKind === "auth";
         slot.enabled = true;
         slot.autoDisabledReason = undefined;
         slot.autoDisabledKind = undefined;
@@ -1857,6 +2035,10 @@ export class UpstreamKeyPool {
         slot.cooldownUntil = 0;
         slot.connLimitCooldownUntil = 0;
         slot.consecutiveRateLimits = 0;
+        slot.consecutiveAuthErrors = 0;
+        slot.authPermanentlyRevoked = false;
+        this.lastAuthFailureBySlot.delete(slot.slotId);
+        if (wasAuthDisabled) slot.authErrors = 0;
         this.persist({ mirrorToEnv: false });
         this.notifySlotAvailable(slot, this.maxInflightPerSlot);
         return;
@@ -1865,9 +2047,24 @@ export class UpstreamKeyPool {
     }
   }
 
-  /** Quota-tripped keys that should be probed for recovery (disabled by the gateway, not by a person). */
-  recoveryProbeKeys(): string[] {
-    return this.slots.filter((s) => !s.enabled && s.autoDisabledKind === "quota").map((s) => s.rawKey);
+  /**
+   * Gateway-tripped keys eligible for recovery probing (never manually disabled keys).
+   * When `includeRescuableAuth` is true (explicit admin Refresh Quota), also includes non-revoked
+   * OAuth `auth`-tripped slots so mis-disabled accounts can self-heal without spamming permanently
+   * revoked (`invalid_grant`) accounts.
+   */
+  recoveryProbeKeys(opts?: { includeRescuableAuth?: boolean }): string[] {
+    return this.slots
+      .filter(
+        (s) =>
+          !s.enabled &&
+          (s.autoDisabledKind === "quota" ||
+            (opts?.includeRescuableAuth === true &&
+              s.autoDisabledKind === "auth" &&
+              s.authType === "oauth" &&
+              !s.authPermanentlyRevoked)),
+      )
+      .map((s) => s.rawKey);
   }
 
   /** Clear an automatic trip so the key is used again; the next request or sync re-trips it if still bad. */
@@ -1876,6 +2073,7 @@ export class UpstreamKeyPool {
     const slot = this.slots.find((s) => s.slotId === resolvedId);
     if (!slot) throw new GatewayError(`Key slot '${rawSlotId}' not found.`, 404, "not_found");
     if (!slot.enabled && slot.autoDisabledKind) {
+      const wasAuthDisabled = slot.autoDisabledKind === "auth";
       slot.enabled = true;
       slot.autoDisabledReason = undefined;
       slot.autoDisabledKind = undefined;
@@ -1885,6 +2083,11 @@ export class UpstreamKeyPool {
       slot.cooldownUntil = 0;
       slot.connLimitCooldownUntil = 0;
       slot.consecutiveRateLimits = 0;
+      slot.consecutiveAuthErrors = 0;
+      slot.authPermanentlyRevoked = false;
+      slot.authFailureCategory = undefined;
+      this.lastAuthFailureBySlot.delete(slot.slotId);
+      if (wasAuthDisabled) slot.authErrors = 0;
       this.persist();
       this.notifySlotAvailable(slot, this.maxInflightPerSlot);
     }
@@ -1954,6 +2157,8 @@ export class UpstreamKeyPool {
     } else if (normalized.startsWith("oauth:")) {
       const oauthCred = parseOAuthCredential(normalized);
       if (oauthCred) {
+        evictOAuthTokenCache(oauthCred.clientId);
+        syncOAuthTokenCacheFromCredential(oauthCred);
         // Manual renewal: if an OAuth credential with the same clientId already exists, refresh in place.
         const existing = this.slots.find(
           (s) => s.authType === "oauth" && parseOAuthCredential(s.rawKey)?.clientId === oauthCred.clientId,
@@ -1968,6 +2173,10 @@ export class UpstreamKeyPool {
           existing.autoDisabledReason = undefined;
           existing.cooldownUntil = 0;
           existing.connLimitCooldownUntil = 0;
+          existing.consecutiveAuthErrors = 0;
+          existing.authPermanentlyRevoked = false;
+          existing.authFailureCategory = undefined;
+          this.lastAuthFailureBySlot.delete(existing.slotId);
           if (label?.trim()) existing.label = label.trim();
           if (proxyUrl !== undefined) existing.proxyUrl = validProxy;
           if (chatAgentId !== undefined) existing.chatAgentId = validChatAgentId;
@@ -1993,7 +2202,9 @@ export class UpstreamKeyPool {
     const prevProxy = existingDirect?.proxyUrl || "";
     const prevAgent = existingDirect?.chatAgentId || "";
     const prevGroup = existingDirect?.group || "";
-    const autoWebLabel = webCred ? (webCred.email || `AWS #${webCred.accountId.slice(-4)}`) : undefined;
+    const autoWebLabel = webCred
+      ? ((webCred.email ? maskEmailAddress(webCred.email) : undefined) || `AWS #${webCred.accountId.slice(-4)}`)
+      : undefined;
     const slot = this.upsertInternal(normalized, enabled, label || autoWebLabel);
     if (proxyUrl !== undefined) slot.proxyUrl = validProxy;
     if (chatAgentId !== undefined) slot.chatAgentId = validChatAgentId;
@@ -2040,6 +2251,9 @@ export class UpstreamKeyPool {
       slot.cooldownUntil = 0;
       slot.connLimitCooldownUntil = 0;
       slot.consecutiveRateLimits = 0;
+      slot.consecutiveAuthErrors = 0;
+      this.lastAuthFailureBySlot.delete(slot.slotId);
+      this.lastRateLimitEscalatedBySlot.delete(slot.slotId);
     }
     if (patch.label !== undefined) {
       slot.label = patch.label.trim() || undefined;
@@ -2058,6 +2272,7 @@ export class UpstreamKeyPool {
     }
     if (patch.proxyUrl !== undefined && (slot.proxyUrl || "") !== (nextProxy || "")) {
       slot.proxyUrl = nextProxy;
+      evictQuotaCachesForKey(slot.rawKey);
       shouldInvalidateSlot = true;
       mustDropStandby = true;
     }
@@ -2071,10 +2286,15 @@ export class UpstreamKeyPool {
         slot.cooldownUntil = 0;
         slot.connLimitCooldownUntil = 0;
         slot.consecutiveRateLimits = 0;
+        slot.consecutiveAuthErrors = 0;
+        slot.authPermanentlyRevoked = false;
+        this.lastAuthFailureBySlot.delete(slot.slotId);
+        this.lastRateLimitEscalatedBySlot.delete(slot.slotId);
         slot.apiPoolExhausted = false;
         slot.autoPoolExhausted = false;
         slot.autoDisabledReason = undefined;
         slot.autoDisabledKind = undefined;
+        evictQuotaCachesForKey(slot.rawKey);
       } else {
         slot.autoDisabledReason = undefined;
         slot.autoDisabledKind = undefined;
@@ -2104,8 +2324,14 @@ export class UpstreamKeyPool {
     if (removed) {
       removed.enabled = false;
       this.seenEnvKeyHashes.add(hashEnvKeyForSeedTracking(removed.rawKey));
+      if (removed.authType === "oauth") {
+        const cid = parseOAuthCredential(removed.rawKey)?.clientId;
+        if (cid) evictOAuthTokenCache(cid);
+      }
       this.affinityTable.evictAllForKey(removed.rawKey);
       this.quotaProbeCooldownBySlot.delete(removed.slotId);
+      this.lastAuthFailureBySlot.delete(removed.slotId);
+      this.lastRateLimitEscalatedBySlot.delete(removed.slotId);
       delete this.savedIdentities[removed.slotId];
       evictQuotaCachesForKey(removed.rawKey);
       this.emitSlotInvalidated(removed.slotId);
@@ -2124,6 +2350,18 @@ export class UpstreamKeyPool {
 
   private toSlotStatus(slot: InternalKeySlot, stickyCounts: Map<string, number>): KeySlotStatus {
     const rem = Math.max(0, slot.cooldownUntil - Date.now());
+    const resolvedRegion =
+      slot.region ||
+      slot.identity?.region ||
+      (slot.authType === "oauth" ? parseOAuthCredential(slot.rawKey)?.region : undefined);
+    const errProbeText = `${slot.lastSyncError || ""} ${slot.autoDisabledReason || ""}`;
+    const resolvedAuthFailureCategory: AuthFailureCategory | undefined =
+      slot.authFailureCategory ||
+      (isAccountSuspendedError(errProbeText)
+        ? "account_suspended"
+        : isPermanentOAuthRevocationError(errProbeText)
+          ? "token_revoked"
+          : undefined);
     return {
       slotId: slot.slotId,
       ...(slot.label ? { label: slot.label } : {}),
@@ -2137,6 +2375,7 @@ export class UpstreamKeyPool {
       healthy: slot.enabled && rem === 0 && !slot.autoPoolExhausted && !slot.apiPoolExhausted,
       ...(slot.autoDisabledReason ? { autoDisabledReason: slot.autoDisabledReason } : {}),
       ...(slot.autoDisabledKind && !slot.enabled ? { autoDisabledKind: slot.autoDisabledKind } : {}),
+      ...(resolvedAuthFailureCategory ? { authFailureCategory: resolvedAuthFailureCategory } : {}),
       ...(slot.autoDisabledKind === "quota" && !slot.enabled && slot.autoResetAtMs ? { autoRecoverAt: new Date(slot.autoResetAtMs).toISOString() } : {}),
       apiPoolExhausted: slot.apiPoolExhausted,
       autoPoolExhausted: slot.autoPoolExhausted,
@@ -2149,6 +2388,8 @@ export class UpstreamKeyPool {
       quotaExhaustedHits: slot.quotaExhaustedHits,
       authErrors: slot.authErrors,
       ...(slot.identity ? { identity: slot.identity } : {}),
+      ...(resolvedRegion ? { region: resolvedRegion } : {}),
+      ...(slot.capabilities ? { capabilities: slot.capabilities } : {}),
       ...(slot.quota ? { quota: slot.quota } : {}),
       ...(slot.bot ? { bot: slot.bot } : {}),
       ...(slot.cloudSessionCount !== undefined ? { cloudSessionCount: slot.cloudSessionCount } : {}),

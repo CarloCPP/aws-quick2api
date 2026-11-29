@@ -435,29 +435,29 @@ describe("Credential parser & ClientKeyStore", () => {
     assert.equal(small.chunks.length, 1);
     assert.equal(small.effectiveCustomPrompt, "sys");
 
-    // 40,000 Chinese chars = 120,000 UTF-8 bytes -> must split into 3 safe chunks
+    // 40,000 Chinese chars = 120,000 UTF-8 bytes -> must split into >= 3 safe chunks under 62KB ceiling
     const zh40k = "中".repeat(40_000);
     const res = splitPromptIntoSafeChunks(zh40k, "You are helpful.");
     assert.ok(res.chunks.length >= 3);
     assert.equal(res.chunks.join(""), zh40k);
     for (const c of res.chunks) {
-      assert.ok(Buffer.byteLength(c, "utf8") <= 50_000);
+      assert.ok(Buffer.byteLength(c, "utf8") <= 62_000);
     }
 
-    // Oversized customPrompt (>36KB) keeps tail/tool-bridge in native custom_prompt instead of dumping [System Instructions]
-    const bigSys = "Background guidelines.\n".repeat(2200) + "\n## Client Tool Action Format\n<tool_call>";
+    // Oversized customPrompt (>44KB) keeps tail/tool-bridge in native custom_prompt instead of dumping [System Instructions]
+    const bigSys = "Background guidelines.\n".repeat(2600) + "\n## Client Tool Action Format\n<tool_call>";
     const splitBig = splitPromptIntoSafeChunks("Run tests", bigSys);
     assert.ok(splitBig.effectiveCustomPrompt && splitBig.effectiveCustomPrompt.includes("## Client Tool Action Format"));
-    assert.ok(Buffer.byteLength(splitBig.effectiveCustomPrompt, "utf8") <= 36_000);
+    assert.ok(Buffer.byteLength(splitBig.effectiveCustomPrompt, "utf8") <= 44_000);
     assert.ok(!splitBig.chunks.join("").includes("[System Instructions]"));
 
-    // Intermediate chunks use full ~46.5KB budget instead of subtracting customPrompt (halves chunk count on long sessions)
+    // Intermediate chunks use full ~59.6KB budget instead of subtracting customPrompt (minimizes chunk count on long sessions)
     const sys30k = "S".repeat(30_000);
     const hist150k = "Line of long coding conversation history 0123456789.\n".repeat(2900); // ~153KB
     const fastSplit = splitPromptIntoSafeChunks(hist150k, sys30k);
-    assert.ok(fastSplit.chunks.length <= 5, `Expected <=5 chunks for 153KB + 30KB sys, got ${fastSplit.chunks.length}`);
+    assert.ok(fastSplit.chunks.length <= 4, `Expected <=4 chunks for 153KB + 30KB sys, got ${fastSplit.chunks.length}`);
     assert.equal(fastSplit.chunks.join(""), hist150k);
-    assert.ok(Buffer.byteLength(fastSplit.chunks[fastSplit.chunks.length - 1]!, "utf8") + 30_000 <= 46_500);
+    assert.ok(Buffer.byteLength(fastSplit.chunks[fastSplit.chunks.length - 1]!, "utf8") + 30_000 <= 59_600);
   });
 
   it("blocks private, loopback, and cloud-metadata image URLs against SSRF", async () => {
@@ -931,12 +931,12 @@ describe("Credential parser & ClientKeyStore", () => {
     assert.equal(fl.toolCalls.length, 1);
     assert.equal(fl.toolCalls[0]!.name, "read_file");
 
-    // 4. Heavy JSON-escaped code payload stays strictly <= 50KB AFTER JSON.stringify encoding
-    const heavyCode = `const s = "quoted \\\\ \\n line";\n`.repeat(1600); // ~51KB raw, ~64KB JSON-escaped
+    // 4. Heavy JSON-escaped code payload stays strictly <= 59.6KB AFTER JSON.stringify encoding
+    const heavyCode = `const s = "quoted \\\\ \\n line";\n`.repeat(1800); // ~58KB raw, ~72KB JSON-escaped
     const escapedSplit = splitPromptIntoSafeChunks(heavyCode, "sys");
     assert.equal(escapedSplit.chunks.join(""), heavyCode);
     for (const c of escapedSplit.chunks) {
-      assert.ok(Buffer.byteLength(JSON.stringify(c), "utf8") <= 46_500);
+      assert.ok(Buffer.byteLength(JSON.stringify(c), "utf8") <= 59_600);
     }
   });
 
@@ -9726,19 +9726,20 @@ setInterval(() => {}, 10_000);
       },
     ];
     const fastBridge = buildToolBridgePrompt(sampleTools, "auto", { preferLocalToolsStrictly: true });
-    assert.ok(fastBridge.includes("qw-file://workspace"), "quick-fast bridge must explicitly override cloud workspace artifacts");
-    assert.ok(fastBridge.includes("NEVER use built-in cloud workspace/sandbox"), "quick-fast bridge must boost local <tool_call> priority");
+    assert.ok(fastBridge.includes("Local scope note:"), "quick-fast bridge must include pure-positive local scope routing");
+    assert.ok(!fastBridge.includes("NEVER use built-in cloud workspace/sandbox"), "quick-fast bridge must stay pure-positive without harsh negative prohibitions");
+    assert.ok(!fastBridge.includes("qw-file://workspace"), "quick-fast bridge must not echo internal AWS workspace URLs");
 
     const smartBridge = buildToolBridgePrompt(sampleTools, "auto", { preferLocalToolsStrictly: false });
-    assert.ok(!smartBridge.includes("qw-file://workspace"), "quick-smart/balanced bridge must stay pure-positive without negative rules");
+    assert.ok(!smartBridge.includes("Local scope note:"), "quick-smart/balanced bridge stays minimal without extra scope line");
     assert.ok(!smartBridge.includes("NEVER use built-in cloud workspace/sandbox"));
 
-    // 3) /v1/models accurate context window metadata (200K for quick-fast / Haiku, 1M for Sonnet/Opus/auto/advanced)
+    // 3) /v1/models accurate context window metadata (1M across Haiku 5.5 / Sonnet / Opus / auto / advanced)
     assert.equal(DEFAULT_MODEL_CONTEXT_WINDOW, 1_000_000);
     const oaiList = formatOpenAiModelList(AWS_QUICK_MODELS);
     assert.ok(oaiList.length > 0);
     for (const item of oaiList) {
-      const expectedCtx = item.id === "quick-fast" ? 200_000 : 1_000_000;
+      const expectedCtx = 1_000_000;
       assert.equal(item.context_length, expectedCtx, `${item.id} must expose context_length=${expectedCtx}`);
       assert.equal(item.max_input_tokens, expectedCtx, `${item.id} must expose max_input_tokens=${expectedCtx}`);
     }
@@ -10875,13 +10876,13 @@ describe("Golden Convergence hardening fixes", () => {
     assert.ok(chunks.length >= 2);
     assert.ok(chunks.some((c) => c.includes('<tool_call>{"name":"read_file","arguments":{"path":"src/index.ts"}}</tool_call>')));
 
-    // 2) quick-fast exempts explicitly attached turn files when hasTurnAttachments=true
+    // 2) quick-fast exempts explicitly attached turn files when hasTurnAttachments=true (pure-positive, zero negative paths)
     const withFiles = buildToolBridgePrompt(
       [{ name: "read_file", inputSchema: { type: "object" } }],
       "auto",
       { preferLocalToolsStrictly: true, hasTurnAttachments: true },
     );
-    assert.ok(!withFiles.includes("inspect `/workspace` / `artifacts/` / `attached_files/`"));
+    assert.ok(!withFiles.includes("NEVER use built-in"));
     assert.ok(withFiles.includes("explicitly attached to this turn"));
 
     // 3) validateProxyUrl rejects masked `***` placeholders and malformed percent-encodings
@@ -11803,5 +11804,132 @@ describe("v0.1.25 P0 & P1 audit regression suite", () => {
     const df2 = docFilter.flushIncremental();
     assert.equal(df1.events.length + df2.events.length, 0);
     assert.equal(df1.text + df2.remainingText, docText);
+  });
+
+  it("classifies 403 sso-oauth:CreateToken as account_suspended separately from 400 invalid_grant, persists authFailureCategory, and renders 6-state multi-select + auto-save console UI", async () => {
+    const { isAccountSuspendedError, isPermanentOAuthRevocationError } = await import("../src/aws-quick/oauth-client.js");
+    const { localizeAdminMessage } = await import("../src/web/admin-i18n.js");
+
+    const suspendedErr = 'OIDC refresh_token failed (403): {"Context":null,"Message":"User: anonymous is not authorized to perform: sso-oauth:CreateToken because no resource-based policy allows the sso-oauth:CreateToken action"}';
+    const revokedErr = 'OIDC refresh_token failed (400): {"error":"invalid_grant","error_description":"Invalid refresh token provided"}';
+
+    assert.equal(isAccountSuspendedError(suspendedErr), true);
+    assert.equal(isPermanentOAuthRevocationError(suspendedErr), false);
+    assert.equal(isAccountSuspendedError(revokedErr), false);
+    assert.equal(isPermanentOAuthRevocationError(revokedErr), true);
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "aq-suspend-test-"));
+    try {
+      const kSuspended = "oauth:" + Buffer.from(JSON.stringify({
+        clientId: "cid_susp",
+        clientSecret: "sec_susp",
+        refreshToken: "rt_susp",
+        accessToken: "at_susp",
+        expiresAt: Date.now() - 1000,
+        issuerUrl: "https://identitycenter.amazonaws.com/ssoins-test01",
+        wsHost: "cell.quick.aws.dev",
+      })).toString("base64url");
+      const kRevoked = "oauth:" + Buffer.from(JSON.stringify({
+        clientId: "cid_rev",
+        clientSecret: "sec_rev",
+        refreshToken: "rt_rev",
+        accessToken: "at_rev",
+        expiresAt: Date.now() - 1000,
+        issuerUrl: "https://identitycenter.amazonaws.com/ssoins-test02",
+        wsHost: "cell.quick.aws.dev",
+      })).toString("base64url");
+
+      const pool = new UpstreamKeyPool({
+        quickTokens: [kSuspended, kRevoked],
+        disabledQuickTokens: [],
+        keyLabels: {},
+        keyProxies: {},
+        keyAutoDisabled: {},
+        keyCooldownMs: 30_000,
+        lbStrategy: "quota-aware",
+        sessionAffinityEnabled: false,
+        sessionAffinityTtlMs: 60_000,
+        autoDisableExhaustedKeys: true,
+        incognitoMode: true,
+        dataDir: tmpDir,
+      });
+
+      pool.reportAuthFailure(kSuspended, suspendedErr, { permanent: true, fromQuotaSync: true });
+      pool.reportAuthFailure(kRevoked, revokedErr, { permanent: true, fromQuotaSync: true });
+      pool.flushStateToDisk();
+
+      const slotsBeforeReload = pool.statusSnapshot();
+      const sSusp = slotsBeforeReload.find((s) => s.authFailureCategory === "account_suspended");
+      const sRev = slotsBeforeReload.find((s) => s.authFailureCategory === "token_revoked");
+      assert.ok(sSusp, "403 sso-oauth:CreateToken slot must be tagged account_suspended");
+      assert.ok(sRev, "400 invalid_grant slot must be tagged token_revoked");
+      assert.equal(sSusp!.enabled, false);
+      assert.equal(sRev!.enabled, false);
+      assert.equal(pool.recoveryProbeKeys().length, 0, "permanently suspended/revoked slots must never auto-probe");
+
+      // Reload from disk and verify authFailureCategory survives restart
+      const reloaded = new UpstreamKeyPool({
+        quickTokens: [kSuspended, kRevoked],
+        disabledQuickTokens: [],
+        keyLabels: {},
+        keyProxies: {},
+        keyAutoDisabled: {},
+        keyCooldownMs: 30_000,
+        lbStrategy: "quota-aware",
+        sessionAffinityEnabled: false,
+        sessionAffinityTtlMs: 60_000,
+        autoDisableExhaustedKeys: true,
+        incognitoMode: true,
+        dataDir: tmpDir,
+      });
+      const slotsAfterReload = reloaded.statusSnapshot();
+      assert.equal(slotsAfterReload.filter((s) => s.authFailureCategory === "account_suspended").length, 1);
+      assert.equal(slotsAfterReload.filter((s) => s.authFailureCategory === "token_revoked").length, 1);
+      assert.equal(reloaded.recoveryProbeKeys().length, 0, "suspended/revoked slots remain excluded from auto-probe after reload");
+
+      // Re-authorizing the revoked slot clears authFailureCategory and restores healthy state
+      const kRevokedRenewed = "oauth:" + Buffer.from(JSON.stringify({
+        clientId: "cid_rev",
+        clientSecret: "sec_rev",
+        refreshToken: "rt_rev_fresh",
+        accessToken: "at_rev_fresh",
+        expiresAt: Date.now() + 3600_000,
+        issuerUrl: "https://identitycenter.amazonaws.com/ssoins-test02",
+        wsHost: "cell.quick.aws.dev",
+      })).toString("base64url");
+      const renewed = reloaded.addKey(kRevokedRenewed, true);
+      assert.equal(renewed.enabled, true);
+      assert.equal(renewed.authFailureCategory, undefined);
+      assert.equal(renewed.autoDisabledReason, undefined);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // Admin i18n coverage for newly added ZH error strings
+    assert.equal(
+      localizeAdminMessage("Admin password must be between 8 and 128 characters.", "zh"),
+      "管理员密码长度必须在 8 到 128 位之间。",
+    );
+    assert.equal(
+      localizeAdminMessage("Model 'quick-foo' not found.", "zh"),
+      "模型 'quick-foo' 不存在或暂未开放。",
+    );
+
+    // Dashboard UI structural & behavioral assertions (6 states, multi-select, split sync, auto-save routing, CSS, no legacy)
+    const html = renderDashboardHtml("/dashboard", "nonce-ui95");
+    assert.ok(html.includes('id="credStatusMs"'));
+    assert.ok(html.includes('id="credSyncSplit"'));
+    assert.ok(html.includes('id="credSyncAllIncludeDisabledBtn"'));
+    assert.ok(html.includes('id="routingAutoSaveStatus"'));
+    assert.ok(html.includes('id="modalGroupSelect"'));
+    assert.ok(html.includes('id="batchProxyPreview"'));
+    assert.ok(html.includes('id="loginPwdToggleBtn"'));
+    assert.ok(html.includes(".field { display: flex;"));
+    assert.ok(html.includes("account_suspended"));
+    assert.ok(html.includes("token_revoked"));
+    assert.ok(html.includes("风控冻结 · 可删"));
+    assert.ok(html.includes("令牌失效 · 可重登"));
+    assert.equal(html.includes("对齐 CPA"), false, "legacy CPA copy must be removed");
+    assert.equal(html.includes("Auto 池已用"), false, "legacy Cursor Auto pool copy must be removed");
   });
 });

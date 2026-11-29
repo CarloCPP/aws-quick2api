@@ -16,7 +16,7 @@ const EXPECTED_PACKAGE_NAME = "aws-quick2api";
 const KEYCHAIN_SERVICE = "aws-quick2api-ai-review";
 const DEFAULT_BASE_URL = "";
 const DEFAULT_MODEL = "";
-const MAX_DIFF_CHARS = 32_000;
+const MAX_DIFF_CHARS = 180_000;
 
 const WANT_AI = process.argv.includes("--ai");
 
@@ -44,8 +44,13 @@ const FORBIDDEN_TRACKED_FILES = [
   /^gateway-keys\.json$/i,
   /^usage-ledger\.json$/i,
   /^request-traces\.json$/i,
+  /^pool-state\.json$/i,
+  /^model-access\.json$/i,
+  /^admin-password\.json$/i,
+  /^account-identities\.json$/i,
   /^admin-session\.key$/i,
   /\.(key|pem|p12|pfx)$/i,
+  /-star$/i,
 ];
 
 const SECRET_RULES = [

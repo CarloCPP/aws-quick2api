@@ -45,10 +45,21 @@ export interface PendingOAuthFlow {
   server?: http.Server;
 }
 
+interface CachedOAuthTokenEntry {
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: number;
+  lastRefreshedAt?: number;
+  supersededRefreshTokens?: Set<string>;
+}
+
 const activeFlows = new Map<string, PendingOAuthFlow>();
-const tokenCache = new Map<string, { accessToken: string; refreshToken: string; expiresAt: number }>();
+const tokenCache = new Map<string, CachedOAuthTokenEntry>();
 const inFlightRefresh = new Map<string, Promise<{ accessToken: string; expiresAt: number; rotatedRefreshToken?: string }>>();
 const identityCache = new Map<string, OAuthUserIdentity>();
+const identityNegativeCache = new Map<string, number>();
+const IDENTITY_NEGATIVE_CACHE_TTL_MS = 60_000;
+const IDENTITY_WS_TIMEOUT_MS = 2_200;
 
 const AWS_QUICK_WSHOST_RE = /^(?:[a-z0-9-]+\.)+(?:plato\.ai\.aws\.dev|quick\.aws\.com|quicksight\.aws\.amazon\.com)$/i;
 
@@ -82,6 +93,9 @@ export function cacheOAuthUserIdentity(clientId: string, info: OAuthUserIdentity
     ...(info.name?.trim() ? { name: info.name.trim() } : {}),
     ...(info.accountId?.trim() ? { accountId: info.accountId.trim() } : {}),
   };
+  if (next.email) {
+    identityNegativeCache.delete(clientId);
+  }
   if (next.email || next.name || next.accountId) {
     identityCache.set(clientId, next);
   }
@@ -89,6 +103,34 @@ export function cacheOAuthUserIdentity(clientId: string, info: OAuthUserIdentity
 
 export function getCachedOAuthUserIdentity(clientId: string): OAuthUserIdentity | undefined {
   return identityCache.get(clientId);
+}
+
+export function evictOAuthTokenCache(clientId: string): void {
+  if (!clientId) return;
+  tokenCache.delete(clientId);
+  identityCache.delete(clientId);
+  identityNegativeCache.delete(clientId);
+}
+
+export function syncOAuthTokenCacheFromCredential(cred: OAuthCredential): void {
+  if (!cred?.clientId) return;
+  identityNegativeCache.delete(cred.clientId);
+  if (cred.email || cred.name || cred.accountId) {
+    cacheOAuthUserIdentity(cred.clientId, {
+      ...(cred.email ? { email: cred.email } : {}),
+      ...(cred.name ? { name: cred.name } : {}),
+      ...(cred.accountId ? { accountId: cred.accountId } : {}),
+    });
+  }
+  if (cred.accessToken && typeof cred.expiresAt === "number" && cred.expiresAt > Date.now() + 60_000) {
+    tokenCache.set(cred.clientId, {
+      accessToken: cred.accessToken,
+      refreshToken: cred.refreshToken,
+      expiresAt: cred.expiresAt,
+    });
+  } else {
+    tokenCache.delete(cred.clientId);
+  }
 }
 
 /**
@@ -108,8 +150,13 @@ export async function fetchOAuthUserIdentity(
       name: cred.name,
       ...(cred.accountId ? { accountId: cred.accountId } : {}),
     };
+    identityNegativeCache.delete(cred.clientId);
     identityCache.set(cred.clientId, info);
     return info;
+  }
+  const negUntil = identityNegativeCache.get(cred.clientId);
+  if (negUntil && negUntil > Date.now()) {
+    return cached ?? null;
   }
 
   try {
@@ -144,16 +191,19 @@ export async function fetchOAuthUserIdentity(
           "X-Agent-Service-Type": "UNIFIED_QUICK",
           "X-Working-Session-Id": workingSessionId,
         },
-        handshakeTimeout: 5_000,
+        handshakeTimeout: 2_000,
       });
+      ws.on("error", () => { });
       const finish = (val: OAuthUserIdentity | null) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        ws.on("error", () => { });
         try { ws.close(); } catch { }
         resolve(val);
       };
-      const timer = setTimeout(() => finish(null), 5_500);
+      const timer = setTimeout(() => finish(null), IDENTITY_WS_TIMEOUT_MS);
+      timer.unref?.();
       ws.once("open", () => {
         try {
           ws.send(
@@ -215,8 +265,14 @@ export async function fetchOAuthUserIdentity(
       ws.once("error", () => finish(null));
       ws.once("close", () => finish(null));
     });
+    if (!user?.email && cred.clientId) {
+      identityNegativeCache.set(cred.clientId, Date.now() + IDENTITY_NEGATIVE_CACHE_TTL_MS);
+    }
     return user;
   } catch {
+    if (cred.clientId) {
+      identityNegativeCache.set(cred.clientId, Date.now() + IDENTITY_NEGATIVE_CACHE_TTL_MS);
+    }
     return null;
   }
 }
@@ -224,8 +280,8 @@ export async function fetchOAuthUserIdentity(
 export const QUICK_APP_VERSION = process.env.AWS_QUICK_APP_VERSION?.trim() || "1.2.4759";
 export const QUICK_DESKTOP_USER_AGENT =
   process.platform === "win32"
-    ? `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) AmazonQuick/${QUICK_APP_VERSION} Chrome/136.0.7103.113 Electron/36.3.2 Safari/537.36`
-    : `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) AmazonQuick/${QUICK_APP_VERSION} Chrome/136.0.7103.113 Electron/36.3.2 Safari/537.36`;
+    ? `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) AWSQuick/${QUICK_APP_VERSION} Chrome/150.0.7871.250 Electron/43.8.7 Safari/537.36`
+    : `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) AWSQuick/${QUICK_APP_VERSION} Chrome/150.0.7871.250 Electron/43.8.7 Safari/537.36`;
 
 /**
  * Derives a deterministic RFC 4122 UUID v4 outpostId from `clientId` so each credential
@@ -708,6 +764,36 @@ export function onOAuthRefreshTokenRotated(listener: OAuthRefreshRotationListene
 }
 
 /**
+ * Returns the latest cached `accessToken` expiry timestamp (ms) for an OAuth `clientId`, if present.
+ */
+export function getCachedOAuthTokenExpiry(clientId: string): number | undefined {
+  return tokenCache.get(clientId)?.expiresAt;
+}
+
+const PERMANENT_OAUTH_REVOCATION_RE =
+  /invalid_grant|invalid_client|unauthorized_client|expired_token|access_denied|invalid refresh token/i;
+
+const ACCOUNT_SUSPENDED_ERROR_RE =
+  /sso-oauth:CreateToken|anonymous is not authorized to perform:\s*sso-oauth|account\s+(?:is\s+)?(?:suspended|on\s+hold)/i;
+
+/**
+ * Returns true when an error message indicates the AWS account itself was suspended / placed on hold
+ * by AWS fraud prevention (e.g. `403 User: anonymous is not authorized to perform: sso-oauth:CreateToken`).
+ * Unlike `invalid_grant`, re-authorizing OAuth will not revive a suspended account.
+ */
+export function isAccountSuspendedError(detail: string | undefined): boolean {
+  return Boolean(detail && ACCOUNT_SUSPENDED_ERROR_RE.test(detail));
+}
+
+/**
+ * Returns true when an error message indicates the 90-day OAuth refresh token / client registration
+ * itself is permanently revoked or expired (requiring explicit user re-authorization, not retries).
+ */
+export function isPermanentOAuthRevocationError(detail: string | undefined): boolean {
+  return Boolean(detail && PERMANENT_OAUTH_REVOCATION_RE.test(detail));
+}
+
+/**
  * Resolve a valid `accessToken` for an `OAuthCredential`, automatically refreshing via
  * `POST https://oidc.<region>.amazonaws.com/token` (`grantType: "refresh_token"`) whenever expired.
  */
@@ -715,9 +801,43 @@ export async function resolveOAuthAccessToken(
   cred: OAuthCredential,
   forceRefresh = false,
   proxyUrl?: string,
+  opts?: { failedAccessToken?: string },
 ): Promise<{ accessToken: string; expiresAt: number; rotatedRefreshToken?: string }> {
   const now = Date.now();
-  const cached = tokenCache.get(cred.clientId);
+  let cached = tokenCache.get(cred.clientId);
+  if (cached && cred.refreshToken && cred.refreshToken !== cached.refreshToken) {
+    // Only preserve `cached.refreshToken` when `cred.refreshToken` was superseded by an in-memory
+    // OIDC rotation on this clientId; otherwise `cred` is a newer re-imported credential and must
+    // never be poisoned by an older/dead cached refreshToken.
+    if (!cached.supersededRefreshTokens?.has(cred.refreshToken)) {
+      if (cred.accessToken && typeof cred.expiresAt === "number" && cred.expiresAt > now + 60_000) {
+        cached = {
+          accessToken: cred.accessToken,
+          refreshToken: cred.refreshToken,
+          expiresAt: cred.expiresAt,
+        };
+        tokenCache.set(cred.clientId, cached);
+      } else {
+        tokenCache.delete(cred.clientId);
+        cached = undefined;
+      }
+    }
+  }
+
+  // Deduplicate concurrent 401 force-refresh bursts on the same slot once a fresh token is already in cache.
+  if (forceRefresh && cached?.accessToken && cached.expiresAt > now + 300_000) {
+    if (opts?.failedAccessToken && cached.accessToken !== opts.failedAccessToken) {
+      return { accessToken: cached.accessToken, expiresAt: cached.expiresAt };
+    }
+    if (
+      !opts?.failedAccessToken &&
+      typeof cached.lastRefreshedAt === "number" &&
+      now - cached.lastRefreshedAt < 3_000
+    ) {
+      return { accessToken: cached.accessToken, expiresAt: cached.expiresAt };
+    }
+  }
+
   const currentAccess = cached?.accessToken || cred.accessToken;
   const currentRefresh = cached?.refreshToken || cred.refreshToken;
   const currentExpiry = cached?.expiresAt || cred.expiresAt || 0;
@@ -753,6 +873,12 @@ export async function resolveOAuthAccessToken(
         break;
       }
       if (!resp.ok) {
+        if (resp.status === 400 || resp.status === 401 || isPermanentOAuthRevocationError(text)) {
+          const curCached = tokenCache.get(cred.clientId);
+          if (curCached && curCached.refreshToken === currentRefresh) {
+            tokenCache.delete(cred.clientId);
+          }
+        }
         throw new Error(`OIDC refresh_token failed (${resp.status}): ${text.slice(0, 240)}`);
       }
       const data = JSON.parse(text) as {
@@ -764,11 +890,23 @@ export async function resolveOAuthAccessToken(
         throw new Error("OIDC refresh response missing accessToken.");
       }
       const nextRefresh = data.refreshToken || currentRefresh;
-      const nextExpiry = Date.now() + Math.max(300, Number(data.expiresIn || 3600)) * 1000;
+      const refreshedAt = Date.now();
+      const nextExpiry = refreshedAt + Math.max(300, Number(data.expiresIn || 3600)) * 1000;
+      const superseded = new Set<string>(cached?.supersededRefreshTokens);
+      if (cred.refreshToken && cred.refreshToken !== nextRefresh) superseded.add(cred.refreshToken);
+      if (currentRefresh && currentRefresh !== nextRefresh) superseded.add(currentRefresh);
+      superseded.delete(nextRefresh);
+      while (superseded.size > 16) {
+        const oldest = superseded.values().next().value;
+        if (oldest === undefined) break;
+        superseded.delete(oldest);
+      }
       tokenCache.set(cred.clientId, {
         accessToken: data.accessToken,
         refreshToken: nextRefresh,
         expiresAt: nextExpiry,
+        lastRefreshedAt: refreshedAt,
+        ...(superseded.size > 0 ? { supersededRefreshTokens: superseded } : {}),
       });
       const rotated = Boolean(data.refreshToken && data.refreshToken !== currentRefresh);
       if (rotated && data.refreshToken) {
@@ -837,14 +975,21 @@ async function callOAuthQbsEvent(
   signal?: AbortSignal,
 ): Promise<unknown> {
   let forceRefresh = false;
+  let failedAccessToken: string | undefined;
   let refreshedOn401 = false;
   let lastErr: Error | undefined;
   const maxAttempts = 3;
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     if (signal?.aborted) throw new Error(`qbs-event ${path} aborted by client.`);
-    const { accessToken } = await resolveOAuthAccessToken(cred, forceRefresh, proxyUrl);
+    const { accessToken } = await resolveOAuthAccessToken(
+      cred,
+      forceRefresh,
+      proxyUrl,
+      failedAccessToken ? { failedAccessToken } : undefined,
+    );
     forceRefresh = false;
+    failedAccessToken = undefined;
     const surfaceType =
       process.platform === "win32" ? "QUICK_WORK_DESKTOP_WINDOWS" : "QUICK_WORK_DESKTOP_MAC";
     const outpostId = deriveStableOutpostId(cred.clientId);
@@ -882,6 +1027,7 @@ async function callOAuthQbsEvent(
     if (resp.status === 401 && !refreshedOn401) {
       refreshedOn401 = true;
       forceRefresh = true;
+      failedAccessToken = accessToken;
       attempt -= 1;
       continue;
     }
@@ -958,6 +1104,7 @@ async function callOAuthQbsEvent(
       if (innerStatus === 401 && !refreshedOn401) {
         refreshedOn401 = true;
         forceRefresh = true;
+        failedAccessToken = accessToken;
         attempt -= 1;
         continue;
       }
@@ -991,6 +1138,130 @@ export async function fetchOAuthProfileUsage(
 ): Promise<QuickQuotaUsage> {
   const data = await callOAuthQbsEvent(cred, "profile/usage", "GET", undefined, proxyUrl);
   return (data && typeof data === "object" ? data : {}) as QuickQuotaUsage;
+}
+
+export interface QuickModelSlotInfo {
+  mode: string;
+  label?: string;
+  entitlement?: string;
+}
+
+export interface QuickAccountCapabilities {
+  advancedModeEnabled: boolean;
+  dynamicModelSlotsEnabled: boolean;
+  autoModeEnabled: boolean;
+  perChatModeEnabled: boolean;
+  modelSlots?: QuickModelSlotInfo[];
+  fetchedAt: string;
+}
+
+/**
+ * Extracts non-PII routing/model capability flags from AWS Quick's `get_settings`
+ * (`api/ws-rpc` frames or direct settings payload). Never persists user PII or secrets.
+ */
+export function parseQuickAccountCapabilities(raw: unknown): QuickAccountCapabilities | null {
+  let obj: unknown = raw;
+  if (typeof obj === "string") {
+    try {
+      obj = JSON.parse(obj);
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== "object") return null;
+
+  // Unwrap `api_response` `{ body: "{\"frames\":...}" }` envelope if present
+  let record = obj as Record<string, unknown>;
+  if (typeof record.body === "string") {
+    try {
+      const inner = JSON.parse(record.body);
+      if (inner && typeof inner === "object") record = inner as Record<string, unknown>;
+    } catch {
+      // ignore malformed wrapper
+    }
+  }
+
+  let settingsPayload: Record<string, unknown> | null = null;
+  if (Array.isArray(record.frames)) {
+    for (const frame of record.frames) {
+      if (!frame || typeof frame !== "object") continue;
+      const f = frame as Record<string, unknown>;
+      if ((f.type === "settings" || f.type === "settings_updated") && f.payload && typeof f.payload === "object") {
+        settingsPayload = f.payload as Record<string, unknown>;
+        break;
+      }
+    }
+  } else if (
+    "advanced_mode_enabled" in record ||
+    "dynamic_model_slots_enabled" in record ||
+    "model_slots" in record ||
+    "auto_mode_enabled" in record
+  ) {
+    settingsPayload = record;
+  }
+
+  if (!settingsPayload) return null;
+
+  const rawSlotsObj = settingsPayload.model_slots;
+  let modelSlots: QuickModelSlotInfo[] | undefined;
+  if (rawSlotsObj && typeof rawSlotsObj === "object" && !Array.isArray(rawSlotsObj)) {
+    const slotsArr = (rawSlotsObj as Record<string, unknown>).slots;
+    if (Array.isArray(slotsArr)) {
+      const parsed: QuickModelSlotInfo[] = [];
+      for (const item of slotsArr) {
+        if (!item || typeof item !== "object") continue;
+        const s = item as Record<string, unknown>;
+        const mode = typeof s.mode === "string" ? s.mode.trim() : "";
+        if (!mode) continue;
+        const label =
+          typeof s.label === "string" && s.label.trim()
+            ? s.label.trim().slice(0, 60)
+            : typeof s.labelKey === "string" && s.labelKey.trim()
+              ? s.labelKey.trim().slice(0, 60)
+              : undefined;
+        const entitlement =
+          typeof s.entitlement === "string" && s.entitlement.trim()
+            ? s.entitlement.trim().slice(0, 60)
+            : undefined;
+        parsed.push({
+          mode: mode.slice(0, 32),
+          ...(label ? { label } : {}),
+          ...(entitlement ? { entitlement } : {}),
+        });
+      }
+      if (parsed.length > 0) modelSlots = parsed;
+    }
+  }
+
+  return {
+    advancedModeEnabled: settingsPayload.advanced_mode_enabled === true,
+    dynamicModelSlotsEnabled: settingsPayload.dynamic_model_slots_enabled === true,
+    autoModeEnabled: settingsPayload.auto_mode_enabled === true,
+    perChatModeEnabled: settingsPayload.per_chat_mode_enabled === true,
+    ...(modelSlots ? { modelSlots } : {}),
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Fetches live account capability flags (`advanced_mode_enabled`, `model_slots`, `auto_mode_enabled`)
+ * over HTTP `api/ws-rpc` (`get_settings`), avoiding any extra WebSocket connection or chat hot-path overhead.
+ */
+export async function fetchOAuthAccountSettings(
+  cred: OAuthCredential,
+  proxyUrl?: string,
+): Promise<QuickAccountCapabilities | null> {
+  const data = await callOAuthQbsEvent(
+    cred,
+    "api/ws-rpc",
+    "POST",
+    {
+      type: "get_settings",
+      payload: { profileGeneration: 0, settingsRequestId: "quick2api:1" },
+    },
+    proxyUrl,
+  );
+  return parseQuickAccountCapabilities(data);
 }
 
 export interface QuickFileAttachment {
@@ -1179,22 +1450,36 @@ const AWS_QUICK_EXT_TO_MIME: Record<string, string> = {
   env: "text/plain",
 };
 
+function sanitizeSmithyUploadError(raw: string): string {
+  return raw
+    .replace(/\s+/g, " ")
+    .replace(/Member must satisfy enum value set:\s*\[[^\]]*(?:\]|$)/gi, "unsupported content type")
+    .replace(/\d+\s+validation\s+errors?\s+detected:\s*/gi, "")
+    .replace(/Value\s+'[^']+'\s+at\s+'[^']+'\s+failed to satisfy constraint:\s*/gi, "")
+    .trim()
+    .slice(0, 200);
+}
+
 /**
  * Normalizes a client-supplied MIME type into AWS Quick's strict `upload-attachment` enum:
  * - Maps known aliases (`image/jpg`, `application/xml`, `text/yaml`, etc.)
  * - Maps any non-allowlisted `text/*` subtype (e.g. `text/typescript`, `text/css`) to `text/plain`
  * - Resolves generic `application/octet-stream` using known file extensions
+ * - Safely falls back to `text/plain` for any remaining non-allowlisted MIME (e.g. `Dockerfile`, `Makefile`)
  */
 export function normalizeOAuthUploadContentType(mimeType: string, filename?: string): string {
   const base = (mimeType || "").split(";")[0]?.trim().toLowerCase() || "";
   const aliased = AWS_QUICK_UPLOAD_MIME_ALIASES[base] || base;
   if (aliased && AWS_QUICK_UPLOAD_ALLOWED_MIMES.has(aliased)) return aliased;
   if (aliased.startsWith("text/")) return "text/plain";
-  if (!aliased || aliased === "application/octet-stream") {
-    const ext = (filename || "").split(".").pop()?.trim().toLowerCase() || "";
-    if (ext && AWS_QUICK_EXT_TO_MIME[ext]) return AWS_QUICK_EXT_TO_MIME[ext]!;
+  const baseName = (filename || "").trim();
+  const dotIdx = baseName.lastIndexOf(".");
+  if (dotIdx > 0 && dotIdx < baseName.length - 1) {
+    const ext = baseName.slice(dotIdx + 1).trim().toLowerCase();
+    const mapped = ext ? AWS_QUICK_EXT_TO_MIME[ext] : undefined;
+    if (mapped && AWS_QUICK_UPLOAD_ALLOWED_MIMES.has(mapped)) return mapped;
   }
-  return aliased || "text/plain";
+  return AWS_QUICK_UPLOAD_ALLOWED_MIMES.has(aliased) ? aliased : "text/plain";
 }
 
 export async function uploadOAuthBinaryAttachment(
@@ -1242,7 +1527,7 @@ export async function uploadOAuthBinaryAttachment(
     );
     if (upRes.status === 401 && !refreshedOnUpload401) {
       refreshedOnUpload401 = true;
-      ({ accessToken } = await resolveOAuthAccessToken(cred, true, proxyUrl));
+      ({ accessToken } = await resolveOAuthAccessToken(cred, true, proxyUrl, { failedAccessToken: accessToken }));
       attempt -= 1;
       continue;
     }
@@ -1255,7 +1540,7 @@ export async function uploadOAuthBinaryAttachment(
   }
   if (!upRes.ok) {
     const errBody = await upRes.text().catch(() => "");
-    const detail = errBody.replace(/\s+/g, " ").trim().slice(0, 260);
+    const detail = sanitizeSmithyUploadError(errBody);
     throw new Error(`upload-attachment failed (${upRes.status})${detail ? `: ${detail}` : ""}`);
   }
   const upJson = (await upRes.json()) as { attachmentId?: string; id?: string };
@@ -1301,7 +1586,7 @@ export async function uploadOAuthBinaryAttachment(
     if (dlpRes.status === 401 && !refreshedOnDlp401) {
       await dlpRes.text().catch(() => "");
       refreshedOnDlp401 = true;
-      ({ accessToken } = await resolveOAuthAccessToken(cred, true, proxyUrl));
+      ({ accessToken } = await resolveOAuthAccessToken(cred, true, proxyUrl, { failedAccessToken: accessToken }));
       continue;
     }
     if (dlpRes.status === 429 || dlpRes.status >= 500) {

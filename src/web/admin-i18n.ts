@@ -43,7 +43,7 @@ const EXACT_ZH: Record<string, string> = {
   "Duplicate client token already exists.": "该客户端子密钥已存在，请更换其他 Token。",
   "Cannot delete the last client gateway key.": "无法删除最后一把网关子密钥。",
   "Invalid AWS Quick credential (use `local-outpost` or an `id_token`).": "无效的 AWS Quick 凭证（请填入 local-outpost 或有效的 id_token）。",
-  "This AWS Quick credential already exists in the pool.": "该 AWS Quick 凭证已存在于号池中。",
+  "This AWS Quick credential already exists in the pool.": "该 AWS Quick 凭证已存在于凭证池中。",
   "Malformed JSON request body.": "请求体 JSON 格式错误。",
   "Content-Type must be application/json.": "Content-Type 必须为 application/json。",
   "Failed to read request body.": "读取请求体失败。",
@@ -68,7 +68,13 @@ const EXACT_ZH: Record<string, string> = {
   "Invalid `showRoutedModelInThinking` value (expected 'true', 'always', or 'false').": "`showRoutedModelInThinking` 参数无效（仅支持 'true'、'always' 或 'false'）。",
   "`group` must be a string or null.": "批量分组操作必须传入字符串或 null 类型的 `group` 参数。",
   "`group` string or null is required for `set-group` action.": "批量分组操作必须传入字符串或 null 类型的 `group` 参数。",
-  "`proxyUrl` string/null or `proxyUrls` string array required for `set-proxy` action.": "批量设置代理必须传入 `proxyUrl` 字符串/null 或 `proxyUrls` 字符串数组。"
+  "`proxyUrl` string/null or `proxyUrls` string array required for `set-proxy` action.": "批量设置代理必须传入 `proxyUrl` 字符串/null 或 `proxyUrls` 字符串数组。",
+  "Admin password must be between 8 and 128 characters.": "管理员密码长度必须在 8 到 128 位之间。",
+  "`credentials` array required.": "缺少必填数组参数 `credentials`。",
+  "No valid credentials found in JSON payload.": "JSON 中未识别到任何有效凭证。",
+  "`action` and `slotIds` array required.": "缺少必填参数 `action` 与 `slotIds` 数组。",
+  "`flowId` and `callbackUrl` strings are required.": "缺少必填参数 `flowId` 与回调地址 `callbackUrl`。",
+  "`agentId` and `instructions` strings are required.": "缺少必填参数 `agentId` 与指令内容 `instructions`。"
 };
 
 const EXACT_EN: Record<string, string> = {
@@ -127,6 +133,15 @@ export function localizeAdminMessage(msg: string, lang: AdminLang): string {
 
   if (msg.startsWith("Invalid account group name")) {
     return "账号分组名称无效（最多 48 字符，不能包含逗号、斜杠、控制字符或保留名称 . / ..）。";
+  }
+
+  const modelNotFound = /^Model '([^']+)' not found\.$/.exec(msg);
+  if (modelNotFound) return `模型 '${modelNotFound[1]}' 不存在或暂未开放。`;
+
+  const agentLen = /^Agent (name|description|instructions) must be (\d+) characters or fewer\.$/.exec(msg);
+  if (agentLen) {
+    const fieldZh = agentLen[1] === "name" ? "名称" : agentLen[1] === "description" ? "描述" : "指令";
+    return `智能体${fieldZh}长度不能超过 ${agentLen[2]} 个字符。`;
   }
 
   return msg;

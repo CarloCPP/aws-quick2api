@@ -68,9 +68,13 @@ export async function collectTurnEvents(
         thinking += ev.text;
       }
     } else if (ev.type === "text") text += ev.text;
-    else if (ev.type === "tool_call_end") toolCalls.push(ev.call);
-    else if (ev.type === "tool_calls") toolCalls = ev.calls;
-    else if (ev.type === "usage") {
+    else if (ev.type === "tool_call_end") {
+      if (!opts?.disableParallelToolUse || toolCalls.length < 1) {
+        toolCalls.push(ev.call);
+      }
+    } else if (ev.type === "tool_calls") {
+      toolCalls = opts?.disableParallelToolUse ? ev.calls.slice(0, 1) : ev.calls;
+    } else if (ev.type === "usage") {
       metrics = ev.metrics;
       if (ev.metrics.resolvedModel) {
         thinking = upgradeRoutedHeaderExact(thinking, ev.metrics.resolvedModel);
@@ -165,7 +169,7 @@ export function buildStructuredOutputBridgePrompt(
   if (kind === "json_object") {
     return [
       "## Structured JSON Output Requirement",
-      "Respond with ONLY a single valid JSON object. Do not wrap the response in markdown code fences (```json) and do not include any text before or after the JSON object.",
+      "Output a single valid JSON object directly as plain text without markdown code fences or surrounding commentary.",
     ].join("\n");
   }
   if (kind === "json_schema") {
@@ -183,7 +187,7 @@ export function buildStructuredOutputBridgePrompt(
     }
     return [
       `## Structured JSON Schema Output Requirement${schemaName ? ` (${schemaName})` : ""}`,
-      "Respond with ONLY a single valid raw JSON value strictly conforming to the required JSON Schema. Do not wrap the response in markdown code fences (```json) and do not include any prose before or after the JSON.",
+      "Output a single valid raw JSON value conforming to the JSON Schema below directly as plain text without markdown code fences or surrounding prose.",
       ...(schemaStr ? [`JSON Schema:\n${schemaStr}`] : []),
     ].join("\n");
   }
@@ -197,12 +201,25 @@ export function buildStructuredOutputBridgePrompt(
 
 export function parseDataUrlOrRemoteImage(rawUrl: string): NormalizedImage | null {
   const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  const dataMatch = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/i.exec(trimmed);
-  if (dataMatch) {
+  if (!trimmed) {
+    throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_image");
+  }
+  if (/^data:/i.test(trimmed)) {
+    const dataMatch = /^data:([^;,]+)(?:;[^,]*)?;base64,([\s\S]*)$/i.exec(trimmed);
+    if (!dataMatch) {
+      throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_image");
+    }
+    const mimeType = (dataMatch[1] || "").trim().toLowerCase();
+    if (!mimeType.startsWith("image/")) {
+      throw new GatewayError("Image data URL must have an image/* MIME type.", 400, "invalid_image");
+    }
+    const clean = (dataMatch[2] || "").replace(/\s+/g, "");
+    if (!clean || Buffer.from(clean, "base64").byteLength === 0) {
+      throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_image");
+    }
     return {
-      mimeType: dataMatch[1].toLowerCase(),
-      data: dataMatch[2].replace(/\s+/g, "")
+      mimeType,
+      data: clean,
     };
   }
   let parsed: URL | null = null;

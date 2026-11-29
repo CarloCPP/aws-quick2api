@@ -36,6 +36,8 @@ import {
 import type { StreamingUiTagSanitizer } from "./ui-tag-sanitizer.js";
 import {
   isLikelySoftRefusal,
+  isPseudo200ContentFilterPrefix,
+  isPseudo200ContentFilterText,
   isPseudo200UsageLimitPrefix,
   isPseudo200UsageLimitText,
   mapSdkError,
@@ -96,9 +98,13 @@ export interface RunTurnStreamParams {
   hasThreadAttachments?: boolean;
   isInternalHelperCall: boolean;
   isRephraseRetry?: boolean;
+  /** Suppresses emitting a second `[AWS Quick] mode=...` routed header on mid-stream retry/failover. */
+  suppressRoutedHeader?: boolean;
+  /** Prepends `\n\n` before the first real `thinking_delta` on mid-stream retry after earlier thinking chunks. */
+  prependThinkingRetrySeparator?: boolean;
   /** Enables early-stop detection + pre-tool text buffering when `fast` mode invokes cloud tools instead of client `<tool_call>`. */
   guardFastCloudToolHijack?: boolean;
-  /** Enables zero-buffering `tool_start` early-stop for `smart`/`balanced` if upstream invokes cloud local file tools before any output. */
+  /** Enables early-stop for `smart`/`balanced` if upstream invokes cloud local file tools within the buffered lead window. */
   guardCloudToolStartEarlyStop?: boolean;
   threadId: string;
   effectiveRootThreadId: string;
@@ -161,6 +167,8 @@ export async function* runTurnStream(
     hasThreadAttachments,
     isInternalHelperCall,
     isRephraseRetry,
+    suppressRoutedHeader,
+    prependThinkingRetrySeparator,
     guardFastCloudToolHijack,
     guardCloudToolStartEarlyStop,
     threadId,
@@ -431,6 +439,8 @@ export async function* runTurnStream(
   let assistantOutputText = "";
   let usageLimitPrefixBuf = "";
   let usageLimitChecked = false;
+  let contentFilterPrefixBuf = "";
+  let contentFilterPrefixChecked = false;
   let resolvedModelId: string | undefined;
   let wsParked = false;
   let wsHandedOff = false;
@@ -451,6 +461,59 @@ export async function* runTurnStream(
     try {
       ws.close();
     } catch { }
+  };
+
+  const buildContentFilterErrorAndCapture = (rawDetail = ""): GatewayError => {
+    const detailSuffix = rawDetail ? ` [upstream: ${rawDetail}]` : "";
+    const gatewayErr = new GatewayError(
+      `AWS Quick upstream content filter blocked this reply (content_filtered${detailSuffix}). Rephrase or start a new chat. / 上游 AWS Quick 内容安全审核拦截了本次回复${detailSuffix}，请调整措辞或新开会话。`,
+      400,
+      "content_filter",
+    );
+    if (onContentFilterCapture && (!hasEmittedText || !turn.stream)) {
+      const canHandOffWarmWs =
+        isWarmIncremental &&
+        ws.readyState === WebSocket.OPEN &&
+        Boolean(lastSentMessageId) &&
+        !editBranch &&
+        totalChunks === 1;
+      let onIdleErr: (() => void) | undefined;
+      if (canHandOffWarmWs) {
+        wsHandedOff = true;
+        ws.off("message", onWsMessage);
+        ws.off("error", onWsError);
+        ws.off("close", onWsClose);
+        onIdleErr = () => { };
+        ws.on("error", onIdleErr);
+      }
+      onContentFilterCapture({
+        ...(canHandOffWarmWs ? { ws, onIdleErr, outpostId, messageId: lastSentMessageId } : {}),
+        threadId: activeKernelThreadId || threadId,
+        rootSessionId: effectiveRootThreadId,
+        isWarmIncremental,
+        sawRealThinking,
+        hasEmittedText,
+        activePromptText: rawPromptForRephrase,
+        ...(rephrasePreservePrefix ? { preserveContextPrefix: rephrasePreservePrefix } : {}),
+      });
+    }
+    return gatewayErr;
+  };
+
+  const abortPseudo200ContentFilter = () => {
+    clearAllStreamTimers();
+    ended = true;
+    contentFilterPrefixBuf = "";
+    pendingRoutedThinking = null;
+    const gatewayErr = buildContentFilterErrorAndCapture("BUILT_IN automated check");
+    push({ type: "__error", error: gatewayErr });
+    if (!wsHandedOff) {
+      if (warmPool.isPrimarySharedWs(slotId, ws) && ws.readyState === WebSocket.OPEN && warmPool.releaseUntouchedWs(slotId, ws)) {
+        wsParked = true;
+      } else {
+        safeCloseWs();
+      }
+    }
   };
 
   const flushPendingRoutedThinking = () => {
@@ -496,6 +559,7 @@ export async function* runTurnStream(
     hijackGuardActive = false;
     hijackGuardBuf = "";
     usageLimitPrefixBuf = "";
+    contentFilterPrefixBuf = "";
     pendingRoutedThinking = null;
     if (!usageRecordedForTurn) {
       flushAggregatedTurnUsage();
@@ -557,6 +621,10 @@ export async function* runTurnStream(
       assistantOutputText += tail;
       push({ type: "text", text: tail });
     }
+    const matchedAtEof = stopMatcher.getMatched();
+    if (matchedAtEof !== undefined) {
+      finalizeStopSequenceMatch(matchedAtEof);
+    }
   };
 
   const flushHijackGuardBuffer = (): boolean => {
@@ -575,6 +643,7 @@ export async function* runTurnStream(
     hijackGuardActive = false;
     hijackGuardBuf = "";
     usageLimitPrefixBuf = "";
+    contentFilterPrefixBuf = "";
     pendingRoutedThinking = null;
     if (ws.readyState === WebSocket.OPEN) {
       sendStopGenerationAndGracefulCleanup(150, warmPool.isPrimarySharedWs(slotId, ws));
@@ -583,8 +652,38 @@ export async function* runTurnStream(
     }
     push({
       type: "__error",
-      error: new GatewayError(reason, 409, "cloud_tool_hijack"),
+      error: new GatewayError(reason, 502, "cloud_tool_hijack"),
     });
+  };
+
+  const emitPostGuardText = (textPart: string): boolean => {
+    if (!textPart || ended) return ended;
+    if (hijackGuardActive) {
+      hijackGuardBuf += textPart;
+      if (hijackGuardBuf.length >= HIJACK_GUARD_MAX_BUFFER_CHARS) {
+        return flushHijackGuardBuffer();
+      }
+      return false;
+    }
+    flushPendingRoutedThinking();
+    return emitAssistantTextChunk(textPart);
+  };
+
+  const emitContentFilterGuarded = (textPart: string): boolean => {
+    if (!textPart || ended) return ended;
+    if (!contentFilterPrefixChecked) {
+      contentFilterPrefixBuf += textPart;
+      const mightBeBuiltInFilter =
+        contentFilterPrefixBuf.length <= 240 &&
+        (isPseudo200ContentFilterPrefix(contentFilterPrefixBuf) ||
+          isPseudo200ContentFilterText(contentFilterPrefixBuf));
+      if (mightBeBuiltInFilter) return false;
+      contentFilterPrefixChecked = true;
+      const flushed = contentFilterPrefixBuf;
+      contentFilterPrefixBuf = "";
+      return emitPostGuardText(flushed);
+    }
+    return emitPostGuardText(textPart);
   };
 
   const emitGuardedText = (chunk: string): boolean => {
@@ -598,25 +697,9 @@ export async function* runTurnStream(
       usageLimitChecked = true;
       const flushed = usageLimitPrefixBuf;
       usageLimitPrefixBuf = "";
-      if (hijackGuardActive) {
-        hijackGuardBuf += flushed;
-        if (hijackGuardBuf.length >= HIJACK_GUARD_MAX_BUFFER_CHARS) {
-          return flushHijackGuardBuffer();
-        }
-        return false;
-      }
-      flushPendingRoutedThinking();
-      return emitAssistantTextChunk(flushed);
+      return emitContentFilterGuarded(flushed);
     }
-    if (hijackGuardActive) {
-      hijackGuardBuf += chunk;
-      if (hijackGuardBuf.length >= HIJACK_GUARD_MAX_BUFFER_CHARS) {
-        return flushHijackGuardBuffer();
-      }
-      return false;
-    }
-    flushPendingRoutedThinking();
-    return emitAssistantTextChunk(chunk);
+    return emitContentFilterGuarded(chunk);
   };
 
   const rawToolChoiceObjForStream =
@@ -633,14 +716,17 @@ export async function* runTurnStream(
 
   const flushBufferedTextBeforeToolCall = (): boolean => {
     if (flushHijackGuardBuffer()) return true;
-    if (usageLimitPrefixBuf) {
+    if (usageLimitPrefixBuf || contentFilterPrefixBuf) {
       usageLimitChecked = true;
+      contentFilterPrefixChecked = true;
       flushPendingRoutedThinking();
-      const flushed = usageLimitPrefixBuf;
+      const flushed = usageLimitPrefixBuf + contentFilterPrefixBuf;
       usageLimitPrefixBuf = "";
+      contentFilterPrefixBuf = "";
       if (flushed && emitAssistantTextChunk(flushed)) return true;
     } else {
       usageLimitChecked = true;
+      contentFilterPrefixChecked = true;
       flushPendingRoutedThinking();
     }
     const pendingUi = uiTagSanitizer.flush();
@@ -689,6 +775,18 @@ export async function* runTurnStream(
       usageLimitChecked = true;
       const flushed = usageLimitPrefixBuf;
       usageLimitPrefixBuf = "";
+      contentFilterPrefixBuf = flushed + contentFilterPrefixBuf;
+    } else {
+      usageLimitChecked = true;
+    }
+    if (contentFilterPrefixBuf) {
+      if (!hasEmittedToolCall && isPseudo200ContentFilterText(contentFilterPrefixBuf)) {
+        abortPseudo200ContentFilter();
+        return;
+      }
+      contentFilterPrefixChecked = true;
+      const flushed = contentFilterPrefixBuf;
+      contentFilterPrefixBuf = "";
       if (hijackGuardActive) {
         hijackGuardBuf += flushed;
       } else {
@@ -696,7 +794,7 @@ export async function* runTurnStream(
         if (emitAssistantTextChunk(flushed)) return;
       }
     } else {
-      usageLimitChecked = true;
+      contentFilterPrefixChecked = true;
       if (!hijackGuardActive) {
         flushPendingRoutedThinking();
       }
@@ -757,7 +855,7 @@ export async function* runTurnStream(
     flushAggregatedTurnUsage();
     let parkedForReuse = false;
     const effectiveFinishThreadId = activeKernelThreadId || realThreadId;
-    const defaultWindow = selection.agentMode === "fast" ? 200_000 : 1_000_000;
+    const defaultWindow = 1_000_000;
     const effectiveContextWindow = proto.getMaxContextWindow() > 0 ? proto.getMaxContextWindow() : defaultWindow;
     const nearUpstreamContextLimit =
       proto.getMaxContextPercent() >= 80 ||
@@ -766,7 +864,9 @@ export async function* runTurnStream(
       turn.tools.length > 0 &&
       turn.toolChoice !== "none" &&
       completedStreamToolCalls.length === 0 &&
-      /qw-file:\/\/workspace\//i.test(assistantOutputText);
+      (/qw-file:\/\/workspace\//i.test(assistantOutputText) ||
+        isLikelyCloudToolHijackReply(assistantOutputText) ||
+        isLikelySoftRefusal(assistantOutputText));
     const hasUnparsedNonStreamBareFence =
       !turn.stream &&
       turn.tools.length > 0 &&
@@ -883,6 +983,7 @@ export async function* runTurnStream(
       webSearchEnabled,
       turn,
       agentMode: selection.agentMode,
+      canonicalModel: selection.model,
       thinkingEffort: selection.thinkingEffort,
       explicitThinkingEffort: selection.explicitThinkingEffort,
       chatAgentId,
@@ -1029,6 +1130,9 @@ export async function* runTurnStream(
       hasClientTools: hasClientToolsForEffort,
       isFinal: true,
       isInternalRephraseCall: isInternalHelperCall,
+      rawBody: turn.rawBody,
+      requestedModel: turn.requestedModel,
+      canonicalModel: selection.model,
     }) || selection.thinkingEffort || "off";
   const explicitThinkingDisabled =
     isOffToken(rawThinkingObj?.type) ||
@@ -1041,6 +1145,7 @@ export async function* runTurnStream(
     isOffToken(turn.rawBody?.effort) ||
     isOffToken(rawReasoningObj?.effort) ||
     isOffToken(rawOutputCfgObj?.effort) ||
+    /(?:\[effort=off\]|\(off\)|-off)$/i.test(turn.requestedModel.trim()) ||
     Boolean(selection.explicitThinkingEffort && selection.thinkingEffort === "off");
   // When `quick-smart` + tools defaulted `thinkingEffort: "off"` -> `"low"` purely for internal intent checking,
   // suppress downstream `thinking` blocks unless `SHOW_ROUTED_MODEL_IN_THINKING=always` so callers that never
@@ -1050,11 +1155,12 @@ export async function* runTurnStream(
   const suppressDownstreamThinking =
     routedThinkingMode !== "always" && (explicitThinkingDisabled || silentSmartToolEffortFloor);
   const canEmitRoutedThinking = (hasRealThinkingDelta = false) =>
+    !suppressRoutedHeader &&
     !isInternalHelperCall &&
     routedThinkingMode !== "false" &&
     (routedThinkingMode === "always" ||
       (!suppressDownstreamThinking &&
-        (selection.thinkingEffort !== "off" || hasRealThinkingDelta || isRephraseRetry))) &&
+        (hasRealThinkingDelta || isRephraseRetry))) &&
     !emittedRoutedModel &&
     !hasEmittedText;
   const formatRoutedHeaderLine = (modelName?: string, isExact = true) => {
@@ -1062,7 +1168,8 @@ export async function* runTurnStream(
     const routedPart = modelName
       ? (isExact ? ` · routed=${modelName}` : ` · routed≈${modelName}`)
       : "";
-    return `[AWS Quick] mode=${selection.agentMode} · effort=${effectiveWireThinkingEffort}${routedPart}${rephraseTag}\n`;
+    const leadSep = prependThinkingRetrySeparator ? "\n\n" : "";
+    return `${leadSep}[AWS Quick] mode=${selection.agentMode} · effort=${effectiveWireThinkingEffort}${routedPart}${rephraseTag}\n`;
   };
   const emitOrDeferRoutedThinking = (modelName?: string, isExact = true) => {
     emittedRoutedModel = true;
@@ -1283,10 +1390,20 @@ export async function* runTurnStream(
             : typeof payload.name === "string"
               ? payload.name
               : undefined;
+        const isStrictToolChoiceForEarlyStop =
+          hasClientToolsForEffort &&
+          (turn.toolChoice === "required" ||
+            (typeof turn.toolChoice === "object" && turn.toolChoice.type === "tool"));
+        const earlyStopLeadCap = !turn.stream ? 8_192 : isStrictToolChoiceForEarlyStop ? 2_048 : 420;
+        const emittedTextChars =
+          assistantOutputText.length +
+          usageLimitPrefixBuf.length +
+          contentFilterPrefixBuf.length +
+          hijackGuardBuf.length;
         if (
           !hasEmittedToolCall &&
           isCloudLocalHijackTool(cloudToolName) &&
-          (hijackGuardActive || (guardCloudToolStartEarlyStop && !hasEmittedText))
+          (hijackGuardActive || (guardCloudToolStartEarlyStop && emittedTextChars <= earlyStopLeadCap))
         ) {
           abortForCloudToolHijack(
             `AWS Quick ${selection.agentMode} mode invoked cloud tool '${cloudToolName}' instead of client <tool_call>.`,
@@ -1393,18 +1510,28 @@ export async function* runTurnStream(
           const isFirstRealThinking = !sawRealThinking;
           sawRealThinking = true;
           flushPendingRoutedThinking();
-          if (usageLimitPrefixBuf) {
-            const flushed = usageLimitPrefixBuf;
+          if (usageLimitPrefixBuf || contentFilterPrefixBuf) {
+            const flushed = usageLimitPrefixBuf + contentFilterPrefixBuf;
             usageLimitPrefixBuf = "";
+            contentFilterPrefixBuf = "";
             if (flushed.trim()) {
+              contentFilterPrefixChecked = true;
               if (emitAssistantTextChunk(flushed)) return;
             }
           }
           if (!suppressDownstreamThinking) {
-            const prefixedDelta =
+            let prefixedDelta =
               isFirstRealThinking && emittedRoutedThinkingToClient && !delta.startsWith("\n")
                 ? `\n${delta}`
                 : delta;
+            if (
+              isFirstRealThinking &&
+              prependThinkingRetrySeparator &&
+              !emittedRoutedThinkingToClient &&
+              !prefixedDelta.startsWith("\n")
+            ) {
+              prefixedDelta = `\n\n${prefixedDelta}`;
+            }
             push({ type: "thinking", text: prefixedDelta });
           }
         }
@@ -1446,7 +1573,7 @@ export async function* runTurnStream(
           contextPercent: rawContextPercent,
           ...(resolvedModelId ? { resolvedModel: resolvedModelId } : {}),
         });
-        if (!proto.hasActiveCloudTools() && (hasEmittedText || usageLimitPrefixBuf.length > 0 || hijackGuardBuf.length > 0 || outputTokens > 0)) {
+        if (!proto.hasActiveCloudTools() && (hasEmittedText || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0 || outputTokens > 0)) {
           clearPostUsageTimer();
           const usageThreadId = String(ev.thread_id || threadId);
           postUsageTimer = setTimeout(() => finalizeTurn(usageThreadId, false), 20_000);
@@ -1455,7 +1582,7 @@ export async function* runTurnStream(
         finalizeTurn(String(ev.thread_id || threadId), evType === "message_complete");
         return;
       } else if (evType === "turn_aborted" || evType === "session_end") {
-        if (hasEmittedText || sawRealThinking || usageLimitPrefixBuf.length > 0 || hijackGuardBuf.length > 0) {
+        if (hasEmittedText || sawRealThinking || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0) {
           finalizeTurn(String(ev.thread_id || threadId), false);
         } else {
           clearAllStreamTimers();
@@ -1478,6 +1605,8 @@ export async function* runTurnStream(
               : "";
         let gatewayErr: GatewayError;
         if (evType === "guardrail_blocked" || errCode === "content_filtered") {
+          contentFilterPrefixBuf = "";
+          pendingRoutedThinking = null;
           const rawDetail = [
             errCode && errCode !== "content_filtered" ? errCode : "",
             typeof payload.reason === "string" ? payload.reason.trim() : "",
@@ -1486,39 +1615,7 @@ export async function* runTurnStream(
             .filter(Boolean)
             .join(" | ")
             .slice(0, 180);
-          const detailSuffix = rawDetail ? ` [upstream: ${rawDetail}]` : "";
-          gatewayErr = new GatewayError(
-            `AWS Quick upstream content filter blocked this reply (content_filtered${detailSuffix}). Rephrase or start a new chat. / 上游 AWS Quick 内容安全审核拦截了本次回复${detailSuffix}，请调整措辞或新开会话。`,
-            400,
-            "content_filter",
-          );
-          if (onContentFilterCapture && (!hasEmittedText || !turn.stream)) {
-            const canHandOffWarmWs =
-              isWarmIncremental &&
-              ws.readyState === WebSocket.OPEN &&
-              Boolean(lastSentMessageId) &&
-              !editBranch &&
-              totalChunks === 1;
-            let onIdleErr: (() => void) | undefined;
-            if (canHandOffWarmWs) {
-              wsHandedOff = true;
-              ws.off("message", onWsMessage);
-              ws.off("error", onWsError);
-              ws.off("close", onWsClose);
-              onIdleErr = () => { };
-              ws.on("error", onIdleErr);
-            }
-            onContentFilterCapture({
-              ...(canHandOffWarmWs ? { ws, onIdleErr, outpostId, messageId: lastSentMessageId } : {}),
-              threadId: activeKernelThreadId || threadId,
-              rootSessionId: effectiveRootThreadId,
-              isWarmIncremental,
-              sawRealThinking,
-              hasEmittedText,
-              activePromptText: rawPromptForRephrase,
-              ...(rephrasePreservePrefix ? { preserveContextPrefix: rephrasePreservePrefix } : {}),
-            });
-          }
+          gatewayErr = buildContentFilterErrorAndCapture(rawDetail);
         } else if (selection.agentMode === "advanced" && payload.turn_fatal === true) {
           gatewayErr = new GatewayError(
             "AWS Quick Advanced mode is not enabled on this account. Free-tier accounts should use quick-smart(Opus) or disable quick-advanced in Models.",
@@ -1558,7 +1655,7 @@ export async function* runTurnStream(
     if (!ended) {
       // If upstream already delivered usage & text/tool call (with no pending cloud tools) and dropped the
       // socket right before `turn_complete`, finalize cleanly instead of failing the turn with 502.
-      if (proto.hasUsage() && !proto.hasActiveCloudTools() && (hasEmittedText || hasEmittedToolCall || usageLimitPrefixBuf.length > 0 || hijackGuardBuf.length > 0)) {
+      if (proto.hasUsage() && !proto.hasActiveCloudTools() && (hasEmittedText || hasEmittedToolCall || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0)) {
         finalizeTurn(activeKernelThreadId || threadId, false);
         return;
       }

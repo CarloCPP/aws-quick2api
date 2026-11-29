@@ -10,7 +10,7 @@
 
 面向 **AWS Quick** 的单进程 **OpenAI & Anthropic 双协议 API 网关**。可在 Linux、Docker、macOS、Windows 上独立运行，无需安装官方桌面端，内置轻量化 Web 管理台（`aws-quick-admin`）。
 
-> **免责声明**：本项目为独立第三方开源项目，与 Amazon Web Services (AWS) 无任何官方关联或背书。仓库不包含任何 AWS 闭源二进制或专有资产，请使用本人合法账号授权。仅限个人开发与协议互通，请勿用于商业中转或转售。
+> **免责声明**：本项目为独立第三方开源项目，定位为 **OpenAI / Anthropic 协议适配与 WebSocket / EventStream 反向代理技术学习研究工具**，与 Amazon Web Services (AWS) 无任何官方关联或背书。仓库不包含任何 AWS 闭源二进制或专有资产；请务必仅使用本人合法自有账号授权并严格遵守上游服务条款，严禁用于商业中转、转售、批量注册或任何违反服务条款的用途，使用者需自行承担全部合规责任。
 
 > [!TIP]
 > **交流群 & 问题反馈**：欢迎加入 [**Telegram 官方交流群**](https://t.me/+-2B2GA8qESpjYWZl)（版本更新通知、部署答疑、客户端接入交流），或直接提交 [**GitHub Issue**](https://github.com/kuk-888/aws-quick2api/issues)。
@@ -24,7 +24,7 @@
   - Web 管理台内置 **2 步 OAuth PKCE 网页授权**（自动发现租户分片、90 天自动续期、自动提取真实邮箱与用户名）。
   - 支持浏览器 `Copy as cURL` 导入 Cookie、JSON 批量导入导出，以及 macOS 本机 `local-outpost` 会话复用。
 - **长上下文与流式稳定性**：
-  - 超长上下文在 OAuth 账号下自动走 AWS Quick **原生带外 `.txt` 附件上传**（动态按真实 UTF-8/JSON 字节密度二分内联最高 32 KB，上传同时并行推测拨号 WS 省去 ~1s 握手耗时；60s DLP 轮询校验 + 重型 `>36 KB` 系统提示词下仍保底保留用户最新提问 + 第 2 轮热续传；上传遇 401/429 直接刷新或切号而不静默降级）；非 OAuth 账号按 `≤46.5 KB` 安全分片（内置 45s `turn_usage` 兜底与最高 12 块保护上限）；流式请求超 16 KB 或带工具调用时在获取上游槽位后提前发 `HTTP 200` + `: keepalive` 心跳（Anthropic 协议首帧后发标准 `event: ping`），既保留预租约真实 `429` 状态码又避免 Cloudflare `524` 超时；多段深度思考与云端工具轮次自动重置思考计时，避免长思考任务中途误报 `504`。
+  - 单帧安全上限提升至 **`59.6 KB`**（系统+工具桥接内联槽位 `44 KB`，配合 8 档分级 Schema 压缩，完整支持 Claude Code `2.1.x` `messages[]` `role: "system"`、`ToolSearch` 延迟加载、`100–350+` 个 MCP 工具与 Codex CLI `namespace`/`apply_patch` 不切断 JSON）；超长上下文在 OAuth 账号下自动走 AWS Quick **原生带外 `.txt` 附件上传**（动态按真实 UTF-8/JSON 字节密度二分内联，上传同时并行推测拨号 WS 省去 ~1s 握手耗时；60s DLP 轮询校验 + 重型 `>44 KB` 系统提示词下仍保底保留用户最新提问 + 第 2 轮热续传；上传遇 401/429 直接刷新或切号而不静默降级）；非 OAuth 账号按 `≤59.6 KB` 安全分片（内置 45s `turn_usage` 兜底与最高 12 块保护上限）；流式请求超 16 KB 或带工具调用时在获取上游槽位后提前发 `HTTP 200` + `: keepalive` 心跳（Anthropic 协议首帧后发标准 `event: ping`），既保留预租约真实 `429` 状态码又避免 Cloudflare `524` 超时；多段深度思考与云端工具轮次自动重置思考计时，避免长思考任务中途误报 `504`。
   - 内置流式 XML 净化器：自动将 AWS Quick 私有的 `<decision>` / `<decisions>` / `<artifact>` 交互标签转为标准 Markdown，同时保护代码块原样输出。
 - **自定义 Agent 自动绑定与零污染工具桥接**：
   - 默认开启 `AUTO_ENSURE_CODING_AGENT=true`：首次调用未绑定 Agent 的账号时，自动通过 AWS Quick 原生 WebSocket 协议查找已有自定义 Agent 或按模板创建并发布 `Coding Assistant`，持久化写入 `.env`（后续 0ms 额外开销）。
@@ -36,11 +36,11 @@
 - **多账号分组隔离、调度与独立代理**：
   - 支持余量感知（`quota-aware`：严格隔离保护 `<15%` 残血号，其余健康号先按当前并发摊平、并发相同时优先 `>=40%` 顶档并按分组独立轮询防单号热点与跨组饿死）、最少并发（`least-busy`）、轮询（`round-robin`）与会话粘性亲和；额度耗尽自动熔断，遇到 401/429/502/503/529/`Service is busy` 自动短退避切换健康账号（仅解绑当前失败会话粘性、零连锁冷启动）。
   - 支持**账号分组与子 Key 绑定隔离**：在「凭证池」中可随时新建、重命名、删除分组并通过下拉弹窗为单号或勾选账号批量分配分组；在「网关子密钥」中可将指定 `sk-aq-...` 绑定到某一分组并执行**严格组内调度**（仅调度该分组内账号，组内无可用号或额度耗尽直接明确报错，绝不跨组或回退全局池），账号改组/删组立即驱逐旧亲和与热连接并实时生效，实时请求日志同步记录分组与命中账号。
-  - 零依赖单账号独立出口代理（未配置单号代理时自动兜底读取全局 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 并遵循含 IPv6/通配符的 `NO_PROXY`），原生支持 `http://`、`https://`、`socks5://`、`socks5h://`（远程 DNS 解析）及常见简写（`ip:port`、`user:pass@ip:port`、`ip:port:user:pass`），内置住宅代理 `ECONNRESET` 瞬态断连自动重试。
+  - 零依赖单账号独立出口代理（未配置单号代理时自动兜底读取全局 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 并遵循含 IPv6/通配符的 `NO_PROXY`），原生支持 `http://`、`https://`、`socks5://`、`socks5h://`（远程 DNS 解析）及常见简写（`ip:port`、`user:pass@ip:port`、`ip:port:user:pass`），内置出口代理 `ECONNRESET` 瞬态断连自动重试。
 - **无痕隐私与独占 WS 长连接热续传**：
-  - 默认开启**原生无痕模式（`incognito: true`）+ 单会话独占 WebSocket 长连接保活热续传**：既不写入 AWS 云端历史记录、不刷爆官方侧边栏，又能像官方桌面端一样全协议增量续传（通用 IDE 动态外壳归一化，兼容 Claude Code / Codex CLI / Cursor / Cline / Roo / Kilo / Witan 等动态改写上下文标签仍保持高命中率），多轮首字低至 **1.2~3.2s**；5 重隔离锁杜绝串话，断连自动无感降级 `46.5 KB` 满载分片零失忆；关闭无痕时同步支持云端 `thread_id` 断连重连续传。
+  - 默认开启**原生无痕模式（`incognito: true`）+ 单会话独占 WebSocket 长连接保活热续传**：既不写入 AWS 云端历史记录、不刷爆官方侧边栏，又能像官方桌面端一样全协议增量续传（通用 IDE 动态外壳归一化，兼容 Claude Code / Codex CLI / Cursor / Cline / Roo / Kilo / Witan 等动态改写上下文标签仍保持高命中率），多轮首字低至 **1.2~3.2s**；5 重隔离锁杜绝串话，断连自动无感降级 `59.6 KB` 满载分片零失忆；关闭无痕时同步支持云端 `thread_id` 断连重连续传。
 - **内置 Web 管理台（`aws-quick-admin`）**：
-  - 访问 `/dashboard` 即可使用（中英双语、浅色/暗色主题）：总览图表与路由模型统计、实时配额刷新与试用到期倒计时、异常号一键重测复活、下拉式分组管理与批量分配、工具栏折叠下拉与全站统一二次确认、一键批量清理云端会话、`sk-aq-...` 子密钥管控（绑定账号分组/模型白名单/并发/限额/有效期）、思考块路由头开关热切换及实时请求追踪。
+  - 访问 `/dashboard` 即可使用（中英双语、浅色/暗色主题）：总览图表与路由模型统计、6 档凭证状态多选筛选（在线可用 / 短时冷却 / 月度耗尽 / 令牌失效可重登 / 异常停用 / 手动停用）、实时配额刷新与订阅周期状态、异常凭证一键重测或重新授权恢复、下拉式分组管理与批量分配、工具栏折叠下拉与全站统一二次确认、一键批量清理云端会话、`sk-aq-...` 子密钥管控（绑定凭证分组/模型白名单/并发/限额/有效期）、路由配置即改即存与实时请求追踪。
 
 ---
 
@@ -115,15 +115,15 @@ flowchart LR
 | 模型 ID | 模式 | 默认思考强度 | 实测大概率路由底层模型 | 适用场景 |
 | :--- | :--- | :--- | :--- | :--- |
 | `quick-fast` | `fast` | `off` | `us.anthropic.claude-haiku-5-5` | 轻量极速、日常问答与高并发 |
-| `quick-balanced` | `balanced` | `off` | `us.anthropic.claude-sonnet-5-5` | 均衡主力、日常代码与通用任务（默认） |
+| `quick-balanced` | `balanced` | `off` | `us.anthropic.claude-sonnet-5-5` | 均衡主力、**Claude Code / IDE 日常编码与工具调用首选默认** |
 | `quick-balanced-think` | `balanced` | `medium` | `us.anthropic.claude-sonnet-5-5` | 均衡主力 + 深度思考 |
 | `quick-smart` | `smart` | `off` | `us.anthropic.claude-sonnet-5` / `us.anthropic.claude-opus-5-5`（动态路由） | 旗舰推理、复杂任务与架构设计 |
 | `quick-smart-think` | `smart` | `high` | `us.anthropic.claude-sonnet-5` / `us.anthropic.claude-opus-5-5`（动态路由） | 旗舰推理 + 高强度深度思考 |
-| `quick-advanced` | `advanced` | `high` | 视账号 Advanced 权限而定 | 高级工作流（Free 套餐建议在管理台禁用） |
+| `quick-advanced` | `advanced` | `high` | 视账号 Advanced 权限而定 | 高级工作流（需账号具备对应订阅权限，无权限时可在管理台禁用） |
 
-> **说明（重要）**：底层模型完全由 AWS Quick 服务端根据档位、账号套餐与实时调度策略动态分配（客户端无法强制指定底层模型 ID）。截至实测，`fast` 通常落 `claude-haiku-5-5`，`balanced` 通常落 `claude-sonnet-5-5`，**`smart` 当前由 AWS 动态路由，可能落 `claude-sonnet-5` 或 `claude-opus-5-5`**（随 AWS 上游调度策略随时调整）。默认 `SHOW_ROUTED_MODEL_IN_THINKING=true` 时，在开启思考（`effort != off` 或上游实际输出思考流）的轮次首行实时展示档位、思考程度及观测到的底层实际模型（`routed=` / `routed≈`；非流式直接输出精确 `routed=`），同时保持纯文本 `effort=off` 回复纯净不注入伪思考块；所有请求均通过 HTTP 响应头（`x-quick-mode`、`x-quick-effort`、`x-quick-routed-model`）、OpenAI `system_fingerprint` 与控制台请求日志透出，支持在管理台「路由与策略」随时热切换为 `true` / `always` / `false`。
+> **说明（重要）**：底层模型完全由 AWS Quick 服务端根据档位、账号订阅与实时调度策略动态分配（客户端无法强制指定底层模型 ID）。截至实测，`fast` 通常落 `claude-haiku-5-5`（1M 上下文），`balanced` 通常落 `claude-sonnet-5-5`，**`smart` 当前由 AWS 动态路由，可能落 `claude-sonnet-5` 或 `claude-opus-5-5`**（随 AWS 上游调度策略随时调整）。**客户端选型参考**：`quick-balanced`（通常路由至更新一代的 `claude-sonnet-5-5`）在工具调用兼容性与响应延迟上表现最为均衡，推荐作为 Claude Code / IDE 日常编码主力默认模型；当观测到当前订阅在 `smart` 档路由至 `claude-opus-5-5` 或需复杂深度推理时，可按需切换 `quick-smart` / `quick-smart-think`。默认 `SHOW_ROUTED_MODEL_IN_THINKING=true` 时，在开启思考（`effort != off` 或上游实际输出思考流）的轮次首行实时展示档位、思考程度及观测到的底层实际模型（`routed=` / `routed≈`；非流式直接输出精确 `routed=`），同时保持纯文本 `effort=off` 回复纯净不注入伪思考块；所有请求均返回 `x-quick-mode`、`x-quick-effort` 响应头（非流式请求及已观测槽位的流式请求同步返回 `x-quick-routed-model`，全新冷槽首次流式请求在 `turn_usage` 到达前以思考块头或控制台请求日志为准）、OpenAI `system_fingerprint` 与控制台请求日志，支持在管理台「路由与策略」随时热切换为 `true` / `always` / `false`。
 >
-> **别名与参数覆盖**：兼容带括号说明的写法（如 `quick-balanced(Sonnet)`、`quick-smart(max)`），支持通过 `reasoning_effort`、`reasoning.effort`、`thinking.enabled`、`enable_thinking`、`-max` 后缀或方括号语法（`quick-smart[effort=max]`）按请求覆盖并原生透传思考强度（`off` / `low` / `medium` / `high` / `max`）。
+> **别名与参数覆盖**：原生兼容 Claude 常用模型别名（`claude-sonnet-4-6`、`claude-opus-4-6`、`claude-fable-5-2` / `fable` 等）、Codex CLI 默认模型（`gpt-5-codex`、`gpt-5.1-codex*`、`gpt-5.2-codex*`、`gpt-5.3-codex*`、`codex-latest` 映射 `quick-smart`，`codex-mini*` 映射 `quick-fast`）及带括号说明的写法（如 `quick-balanced(Sonnet)`、`quick-smart(max)`），支持通过 `reasoning_effort`、`reasoning.effort`、`thinking.enabled`、`output_config.effort`、`enable_thinking`、`-max` 后缀或方括号语法（`quick-smart[effort=max]`）按请求覆盖并原生透传思考强度（`off` / `low` / `medium` / `high` / `max`）。
 
 ---
 
@@ -163,7 +163,7 @@ docker compose pull && docker compose up -d
 
 如需从本地源码自行构建，可在 `docker-compose.yml` 中注释 `image:` 并取消注释 `build: .`，执行 `docker compose up -d --build`。
 
-> **无损升级与网页一键热更新（账号、子密钥与账本均不会丢失）**：所有运行态持久化数据均与程序代码/镜像解耦——账号池与路由配置原子保存在 `./data/pool-state.json`（低频增删改与 OAuth 轮换同时异步镜像回可写的 `.env` 兜底防丢），网关子密钥（`gateway-keys.json`）、模型开关（`model-access.json`）、用量账本（`usage-ledger.json`）、纯元数据请求审计日志（`request-traces.json`）与管理会话保存在 `./data/`：
+> **无损升级与网页一键热更新（凭证、子密钥与账本均不会丢失）**：所有运行态持久化数据均与程序代码/镜像解耦——凭证池与路由配置原子保存在 `./data/pool-state.json`（低频增删改与 OAuth 轮换同时异步镜像回可写的 `.env` 兜底防丢），网关子密钥（`gateway-keys.json`）、模型开关（`model-access.json`）、用量账本（`usage-ledger.json`）、纯元数据请求审计日志（`request-traces.json`）与管理会话保存在 `./data/`：
 > - **网页一键热更新（Docker & 源码通用，无需 `docker.sock`）**：升级到含 `bootstrap.js` 引导器的新版本后（Docker 拉一次新镜像、源码通过 `npm start` 或 `node dist/src/bootstrap.js` 启动），后续版本可直接在 Web 管理台右上角点击版本胶囊 → **「一键更新并重启」**。内置强制 `SHA256SUMS.txt` 校验、原生依赖指纹 `depsHash` 保护、启动崩溃 5 秒自动回滚与手动一键回滚（仅当某次大版本变动 `sharp`/`ws` 等底层依赖时会自动拦截并引导执行终端命令）。
 > - **Docker 终端升级**：保留 `./.env` 和 `./data`，执行 `docker compose pull && docker compose up -d` 即可无损升级（升级后内置镜像版本 `>=` 热更缓存版时自动切换回镜像内置版）；
 > - **源码终端升级**：保留 `.env` 和 `data/`，执行 `git pull && npm ci && npm run build` 后重启服务（推荐 `npm start` / `node dist/src/bootstrap.js`）；
@@ -186,10 +186,10 @@ docker compose pull && docker compose up -d
 | `ENABLE_DASHBOARD` | `true` | 是否启用 Web 管理台（`false` 关闭全部管理台路由） |
 | `ADMIN_PASSWORD` | - | 管理台密码（公网部署必填；留空时仅允许 `127.0.0.1`/`::1` 初始化） |
 | `QUICK_TOKENS` | `local-outpost` | 上游凭证（也可启动后直接在管理台用 OAuth 或 Cookie 添加） |
-| `DISABLED_MODELS` | - | 需隐藏的模型 ID，逗号分隔（Free 账号建议填 `quick-advanced`） |
-| `INCOGNITO` | `true` | 原生无痕模式，不落云端历史（管理台支持热切换）。**共享号池/需云端零留存**保持 `true`；**个人独享/高并发**（如 Claude Code 多子代理）建议设为 `false`，WS 断开或被并发驱逐后仍可凭云端 `thread_id` 热续传，显著减少冷重放 |
+| `DISABLED_MODELS` | - | 需隐藏的模型 ID，逗号分隔（如当前订阅未开通 Advanced 权限可填 `quick-advanced`） |
+| `INCOGNITO` | `true` | 原生无痕模式，不落云端历史（管理台支持热切换）。**多凭证轮询 / 需云端零留存**保持 `true`；**个人独享 / 高并发**（如 Claude Code 多子代理）建议设为 `false`，WS 断开或被并发驱逐后仍可凭云端 `thread_id` 热续传，显著减少冷重放 |
 | `WEB_SEARCH_ENABLED` | `true` | 开启 AWS Quick 原生联网搜索 |
-| `SHOW_ROUTED_MODEL_IN_THINKING` | `true` | 控制思考块首行是否展示档位、思考程度与实时观测到的底层实际模型（支持在管理台「路由与策略」热切换并持久化至 `pool-state.json`，仅向下游输出绝不回传上游、零审查影响）：`true`（默认，仅在开启思考或上游输出思考流时显示 `routed=`/`routed≈`，纯文本 `effort=off` 与显式禁用思考时保持纯净不注入）、`always`（强制全显，含 `effort=off` 与显式禁用思考的请求）、`false`（关闭思考块头，仍保留 `x-quick-*` 响应头与后台日志） |
+| `SHOW_ROUTED_MODEL_IN_THINKING` | `true` | 控制思考块首行是否展示档位、思考程度与实时观测到的底层实际模型（兼容别名 `SHOW_THINKING_METADATA`；支持在管理台「路由与策略」热切换并持久化至 `pool-state.json`，仅向下游输出绝不回传上游、零审查影响）：`true`（默认，仅在开启思考或上游输出思考流时显示 `routed=`/`routed≈`，纯文本 `effort=off` 与显式禁用思考时保持纯净不注入）、`always`（强制全显，含 `effort=off` 与显式禁用思考的请求）、`false`（关闭思考块头，仍保留 `x-quick-*` 响应头与后台日志） |
 | `AWS_QUICK_LOCALE` | `en-US` | 上行区域语言 |
 | `AWS_QUICK_APP_VERSION` | `1.2.4759` | 桌面端版本号请求头覆盖 |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` | - | 全局默认出口代理（兼容大小写与 `NO_PROXY`；单账号 `http://`/`https://`/`socks5://` 及简写代理可在管理台单独覆盖） |

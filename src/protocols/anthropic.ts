@@ -13,7 +13,7 @@ import { computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialo
 import { deriveConversationAffinityKey } from "../core/session-affinity.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
 import { formatHistoryToolCall } from "../core/tool-bridge.js";
-import { resolveKnownModelId } from "../services/model-catalog.js";
+import { resolveKnownModelId, resolveModelSelection } from "../services/model-catalog.js";
 import { buildStructuredOutputBridgePrompt, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
 
 function flattenAnthropicSystem(system: unknown): string | undefined {
@@ -29,21 +29,24 @@ function flattenAnthropicSystem(system: unknown): string | undefined {
 
 function parseAnthropicImageBlock(block: Record<string, unknown>): NormalizedImage | null {
   const source = block.source;
-  if (!isRecord(source)) return null;
-  if (source.type === "base64" && typeof source.data === "string") {
-    const clean = source.data.replace(/\s+/g, "");
-    if (!clean) {
-      throw new GatewayError("Invalid or empty base64 image data.", 400, "invalid_image");
+  if (!isRecord(source)) {
+    throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_image");
+  }
+  if (source.type === "base64") {
+    const clean = typeof source.data === "string" ? source.data.replace(/\s+/g, "") : "";
+    if (!clean || Buffer.from(clean, "base64").byteLength === 0) {
+      throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_image");
     }
     const mimeType = typeof source.media_type === "string" && source.media_type.trim()
       ? source.media_type.trim().toLowerCase()
       : "image/png";
     return { mimeType, data: clean };
   }
-  if (source.type === "url" && typeof source.url === "string") {
-    return parseDataUrlOrRemoteImage(source.url);
+  if (source.type === "url") {
+    const urlStr = typeof source.url === "string" ? source.url : "";
+    return parseDataUrlOrRemoteImage(urlStr);
   }
-  return null;
+  throw new GatewayError("Unsupported or invalid `image` block source.", 400, "invalid_image");
 }
 
 /** Block types that are safe to drop: they carry no user-visible input the model must see. */
@@ -59,6 +62,7 @@ const IGNORABLE_BLOCK_TYPES = new Set([
   "text_editor_code_execution_tool_result",
   "mcp_tool_use",
   "mcp_tool_result",
+  "container_upload",
 ]);
 
 const PLAIN_TEXT_DOC_MIMES = new Set([
@@ -107,25 +111,33 @@ function parseAnthropicDocumentBlock(block: Record<string, unknown>, docIndex: n
       ? src.media_type.trim().toLowerCase()
       : "application/pdf";
     const cleanB64 = src.data.replace(/\s+/g, "");
-    if (!cleanB64) {
-      throw new GatewayError("Empty base64 `document` block.", 400, "invalid_request_error");
+    const decodedBuf = cleanB64 ? Buffer.from(cleanB64, "base64") : Buffer.alloc(0);
+    if (decodedBuf.byteLength === 0) {
+      throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_request_error");
     }
     if (isTextDocumentMime(mimeType)) {
-      const decoded = Buffer.from(cleanB64, "base64").toString("utf8");
+      const decoded = decodedBuf.toString("utf8");
       return { text: `[DOCUMENT]\n${titleHeader}${decoded}` };
     }
     const ext = extForDocMime(mimeType);
     const filename = rawTitle || `document_${docIndex + 1}.${ext}`;
     return { file: { filename, mimeType, data: cleanB64 } };
   }
-  if (src?.type === "url" && typeof src.url === "string" && src.url.trim()) {
+  if (src?.type === "url" && typeof src.url === "string") {
     const url = src.url.trim();
+    if (!url) {
+      throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_request_error");
+    }
     const dataMatch = /^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$/s.exec(url);
     if (dataMatch) {
       const mimeType = (dataMatch[1] || "application/pdf").trim().toLowerCase();
       const cleanB64 = (dataMatch[2] || "").replace(/\s+/g, "");
+      const decodedBuf = cleanB64 ? Buffer.from(cleanB64, "base64") : Buffer.alloc(0);
+      if (decodedBuf.byteLength === 0) {
+        throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_request_error");
+      }
       if (isTextDocumentMime(mimeType)) {
-        return { text: `[DOCUMENT]\n${titleHeader}${Buffer.from(cleanB64, "base64").toString("utf8")}` };
+        return { text: `[DOCUMENT]\n${titleHeader}${decodedBuf.toString("utf8")}` };
       }
       return { file: { filename: rawTitle || `document_${docIndex + 1}.${extForDocMime(mimeType)}`, mimeType, data: cleanB64 } };
     }
@@ -136,6 +148,7 @@ function parseAnthropicDocumentBlock(block: Record<string, unknown>, docIndex: n
       const filename = rawTitle || `document_${docIndex + 1}.${extForDocMime(mimeType)}`;
       return { file: { filename, mimeType, url } };
     }
+    throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_request_error");
   }
   throw new GatewayError(
     "Unsupported content block: `document` with this source type is not supported (use `text`, `content`, `base64`, or `url`).",
@@ -214,10 +227,13 @@ export function parseAnthropicTools(rawTools: unknown): {
     if (
       rawType.startsWith("tool_search_tool") ||
       rawType.startsWith("code_execution") ||
+      rawType === "mcp_toolset" ||
       (!isRecord(item.input_schema) &&
         (rawType.startsWith("bash_202") ||
           rawType.startsWith("text_editor_202") ||
-          rawType.startsWith("computer_202")))
+          rawType.startsWith("computer_202") ||
+          rawType.startsWith("memory_202") ||
+          rawType.startsWith("advisor_202")))
     ) {
       continue;
     }
@@ -367,7 +383,7 @@ export function parseAnthropicMessagesRequest(
 
   const requestedModel = requireModelField(body);
   const rawSystemPrompt = flattenAnthropicSystem(body.system);
-  const systemPrompt = rawSystemPrompt || undefined;
+  const midConversationSystemParts: string[] = [];
   const { customTools: tools, nativeSdkTools } = parseAnthropicTools(body.tools);
   const toolChoice = parseAnthropicToolChoice(body.tool_choice);
 
@@ -379,10 +395,43 @@ export function parseAnthropicMessagesRequest(
   let trailingImages: NormalizedImage[] = [];
 
   const messages = body.messages;
+  const lastNonSystemIndex = (() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (isRecord(m) && m.role !== "system") return i;
+    }
+    return messages.length - 1;
+  })();
+
   messages.forEach((rawMsg, msgIndex) => {
     if (!isRecord(rawMsg)) return;
+    // Claude Code 2.1.x (`per-turn-control` / `mid-conversation-tool-changes`) sends
+    // `{"role": "system", "content": [...]}` turns inside `messages[]` (e.g. `# Environment`,
+    // deferred tools, available agents/skills). Route them into `systemPrompt` instead of
+    // coercing them into `[USER]:` after the user's real request.
+    if (rawMsg.role === "system") {
+      if (typeof rawMsg.content === "string") {
+        const s = rawMsg.content.trim();
+        if (s) midConversationSystemParts.push(s);
+      } else if (Array.isArray(rawMsg.content)) {
+        const parts: string[] = [];
+        for (const block of rawMsg.content) {
+          if (typeof block === "string") {
+            if (block.trim()) parts.push(block.trim());
+          } else if (isRecord(block)) {
+            if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+              parts.push(block.text.trim());
+            } else if (block.type === "compaction" && typeof block.content === "string" && block.content.trim()) {
+              parts.push(block.content.trim());
+            }
+          }
+        }
+        if (parts.length > 0) midConversationSystemParts.push(parts.join("\n\n"));
+      }
+      return;
+    }
     const role: "user" | "assistant" = rawMsg.role === "assistant" ? "assistant" : "user";
-    const isLastMessage = msgIndex === messages.length - 1;
+    const isLastMessage = msgIndex === lastNonSystemIndex;
 
     if (typeof rawMsg.content === "string") {
       items.push({
@@ -452,6 +501,22 @@ export function parseAnthropicMessagesRequest(
       } else if (bType === "tool_reference") {
         const refText = formatToolReferenceBlock(block);
         if (refText) textChunks.push(refText);
+      } else if (bType === "compaction") {
+        if (typeof block.content === "string" && block.content.trim()) {
+          textChunks.push(block.content.trim());
+        }
+      } else if (bType === "search_result") {
+        const title = typeof block.title === "string" && block.title.trim() ? block.title.trim() : "";
+        const srParts: string[] = [];
+        if (Array.isArray(block.content)) {
+          for (const sub of block.content) {
+            if (isRecord(sub) && sub.type === "text" && typeof sub.text === "string" && sub.text.trim()) {
+              srParts.push(sub.text.trim());
+            }
+          }
+        }
+        const srBody = srParts.join("\n");
+        if (title || srBody) textChunks.push(`[SEARCH_RESULT${title ? ` title="${title}"` : ""}]:\n${srBody}`);
       } else {
         assertSupportedBlockType(bType);
       }
@@ -493,6 +558,9 @@ export function parseAnthropicMessagesRequest(
       trailingImages = msgImages.filter((im) => !toolImgSet.has(im));
     }
   });
+
+  const combinedSystemParts = [rawSystemPrompt, ...midConversationSystemParts].filter((s): s is string => Boolean(s));
+  const systemPrompt = combinedSystemParts.length > 0 ? combinedSystemParts.join("\n\n") : undefined;
 
   const lastItem = items[items.length - 1];
   const hasAssistantPrefill = Boolean(
@@ -644,15 +712,57 @@ export function stabilizeAnthropicUsage(
   };
 }
 
+function resolveAnthropicThinkingPolicy(
+  turn: ParsedProtocolTurn,
+): "allow_all" | "header_only" | "drop_all" {
+  const rawBody = turn.rawBody;
+  if (rawBody) {
+    if (rawBody.thinking === false) return "drop_all";
+    if (isRecord(rawBody.thinking)) {
+      const t = typeof rawBody.thinking.type === "string" ? rawBody.thinking.type.trim().toLowerCase() : "";
+      if (t === "disabled" || t === "off" || t === "none") return "drop_all";
+      if (rawBody.thinking.enabled === false) return "drop_all";
+      if (typeof rawBody.thinking.budget_tokens === "number" && rawBody.thinking.budget_tokens <= 0) {
+        return "drop_all";
+      }
+    }
+  }
+  try {
+    const { selection } = resolveModelSelection(turn.requestedModel, rawBody || {});
+    if (selection.thinkingEffort && selection.thinkingEffort !== "off") {
+      return "allow_all";
+    }
+  } catch {
+    return "header_only";
+  }
+  return "header_only";
+}
+
+function filterAnthropicThinkingChunk(
+  chunk: string,
+  policy: "allow_all" | "header_only" | "drop_all",
+): string {
+  if (!chunk || policy === "drop_all") return "";
+  if (policy === "allow_all") return chunk;
+  // `header_only`: non-`-think` model without explicit thinking enabled — keep ONLY `[AWS Quick] ...`
+  // routed header lines (when `SHOW_ROUTED_MODEL_IN_THINKING=always`) and filter spontaneous adaptive `thinking_delta`.
+  const headerLines = chunk
+    .split("\n")
+    .filter((line) => line.startsWith("[AWS Quick] "));
+  return headerLines.length > 0 ? `${headerLines.join("\n")}\n` : "";
+}
+
 export const anthropicMessagesAdapter: ProtocolAdapter = {
   errorFormat: "anthropic",
   parse: (body, headers, signal) => parseAnthropicMessagesRequest(body, headers, signal),
   async collectJson(events, turn) {
     const id = `msg_${crypto.randomUUID().replace(/-/g, "")}`;
-    const { thinking, text, toolCalls, stopReason: rawStop, stopSequence, metrics } = await collectTurnEvents(
+    const thinkingPolicy = resolveAnthropicThinkingPolicy(turn);
+    const { thinking: rawThinking, text, toolCalls, stopReason: rawStop, stopSequence, metrics } = await collectTurnEvents(
       events,
       toolRecoverySetsForTurn(turn),
     );
+    const thinking = filterAnthropicThinkingChunk(rawThinking, thinkingPolicy);
     const stopReason =
       rawStop === "tool_calls"
         ? "tool_use"
@@ -706,6 +816,7 @@ export const anthropicMessagesAdapter: ProtocolAdapter = {
     };
     let emittedAnyBlock = false;
     let hasEmittedTextOrTool = false;
+    const thinkingPolicy = resolveAnthropicThinkingPolicy(turn);
 
     const closeOpenBlock = function* (): Generator<string> {
       if (openBlockKind === "thinking") {
@@ -748,10 +859,13 @@ export const anthropicMessagesAdapter: ProtocolAdapter = {
       while (!step.done) {
         const ev = step.value;
         if (ev.type === "thinking") {
-          // Anthropic Messages spec strictly requires `thinking` blocks before `text`/`tool_use`.
-          // Dropping late trailing thinking chunks after text/tool prevents strict Anthropic SDKs
-          // from failing when replaying the assistant turn on the next request.
-          if (hasEmittedTextOrTool) {
+          // Anthropic Messages spec strictly requires `thinking` blocks before `text`/`tool_use`,
+          // forbids `thinking` when `thinking: { type: "disabled" }`, and forbids unsolicited adaptive
+          // `thinking_delta` on non-`-think` models where the caller never enabled thinking.
+          const filteredThinking = hasEmittedTextOrTool
+            ? ""
+            : filterAnthropicThinkingChunk(ev.text, thinkingPolicy);
+          if (!filteredThinking) {
             step = await iter.next();
             continue;
           }
@@ -769,7 +883,7 @@ export const anthropicMessagesAdapter: ProtocolAdapter = {
           yield sse("content_block_delta", {
             type: "content_block_delta",
             index: blockIndex,
-            delta: { type: "thinking_delta", thinking: ev.text }
+            delta: { type: "thinking_delta", thinking: filteredThinking }
           });
         } else if (ev.type === "text") {
           hasEmittedTextOrTool = true;

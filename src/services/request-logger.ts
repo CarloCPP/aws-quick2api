@@ -5,7 +5,7 @@ import path from "node:path";
 import type { ParsedProtocolTurn, TurnTokenMetrics } from "../core/types.js";
 import type { ExecutionModeTag } from "./usage-tracker.js";
 import { classifyClient } from "../utils/user-agent.js";
-import { redactSecrets } from "../utils/hash.js";
+import { maskEmailsInText, redactSecrets } from "../utils/hash.js";
 
 /**
  * Metadata-only request log (bounded ring buffer with optional debounced atomic persistence to `${DATA_DIR}/request-traces.json`).
@@ -48,6 +48,8 @@ export interface RequestTraceSummary {
   accountFailoverCount?: number;
   /** Metadata-only boolean: true when the account had no custom Agent bound and ran on AWS Quick's default SYSTEM assistant. */
   usedDefaultSystemAgent?: boolean;
+  /** Resolved upstream AWS Quick agent mode (`fast`, `balanced`, `smart`, `advanced`). */
+  agentMode?: string;
   /** Resolved upstream thinking effort sent to AWS Quick (e.g. `off`, `low`, `medium`, `high`, `max`). */
   thinkingEffort?: string;
   ttftMs: number | null;
@@ -187,6 +189,7 @@ export class RequestTraceLogger {
       warmFallbackToCold?: boolean;
       accountFailoverCount?: number;
       usedDefaultSystemAgent?: boolean;
+      agentMode?: string;
       thinkingEffort?: string;
       effectiveSystemPromptChars?: number;
     }
@@ -197,7 +200,7 @@ export class RequestTraceLogger {
     if (meta.slotId) rec.slotId = meta.slotId;
     else delete rec.slotId;
     rec.maskedKey = meta.maskedKey;
-    if (meta.accountLabel) rec.accountLabel = meta.accountLabel;
+    if (meta.accountLabel) rec.accountLabel = maskEmailsInText(meta.accountLabel);
     else delete rec.accountLabel;
     if (meta.accountGroup) rec.accountGroup = meta.accountGroup;
     else delete rec.accountGroup;
@@ -211,6 +214,9 @@ export class RequestTraceLogger {
     }
     if (meta.usedDefaultSystemAgent) rec.usedDefaultSystemAgent = true;
     else delete rec.usedDefaultSystemAgent;
+    if (typeof meta.agentMode === "string" && meta.agentMode.trim()) {
+      rec.agentMode = meta.agentMode.trim();
+    }
     if (typeof meta.thinkingEffort === "string" && meta.thinkingEffort.trim()) {
       rec.thinkingEffort = meta.thinkingEffort.trim();
     }
@@ -293,7 +299,7 @@ export class RequestTraceLogger {
     rec.status = "error";
     rec.httpStatus = httpStatus;
     rec.durationMs = Date.now() - rec.startedAtMs;
-    rec.errorMessage = redactSecrets(errorMessage).slice(0, 300);
+    rec.errorMessage = maskEmailsInText(redactSecrets(errorMessage)).slice(0, 300);
     this.schedulePersist();
   }
 
@@ -442,7 +448,7 @@ export class RequestTraceLogger {
           ...(typeof r.userAgent === "string" ? { userAgent: r.userAgent } : {}),
           ...(typeof r.client === "string" ? { client: r.client } : {}),
           ...(typeof r.slotId === "string" ? { slotId: r.slotId } : {}),
-          ...(typeof r.accountLabel === "string" ? { accountLabel: r.accountLabel } : {}),
+          ...(typeof r.accountLabel === "string" ? { accountLabel: maskEmailsInText(r.accountLabel) } : {}),
           ...(typeof r.accountGroup === "string" && r.accountGroup ? { accountGroup: r.accountGroup } : {}),
           ...(typeof r.maskedKey === "string" ? { maskedKey: r.maskedKey } : {}),
           ...(typeof r.execMode === "string" ? { execMode: r.execMode } : {}),
@@ -453,6 +459,7 @@ export class RequestTraceLogger {
             ? { accountFailoverCount: r.accountFailoverCount }
             : {}),
           ...(r.usedDefaultSystemAgent ? { usedDefaultSystemAgent: true } : {}),
+          ...(typeof r.agentMode === "string" && r.agentMode ? { agentMode: r.agentMode } : {}),
           ...(typeof r.thinkingEffort === "string" && r.thinkingEffort ? { thinkingEffort: r.thinkingEffort } : {}),
           ttftMs: typeof r.ttftMs === "number" ? r.ttftMs : null,
           durationMs: typeof r.durationMs === "number" ? r.durationMs : null,

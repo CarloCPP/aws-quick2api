@@ -11,6 +11,7 @@ import {
 } from "../core/types.js";
 import { computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialogItem } from "../utils/hash.js";
 import { deriveConversationAffinityKey } from "../core/session-affinity.js";
+import { isTextOrCodeFilename } from "../core/media-utils.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
 import { formatHistoryToolCall } from "../core/tool-bridge.js";
 import { buildStructuredOutputBridgePrompt, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
@@ -19,10 +20,11 @@ function inferFileMimeFromName(filename: string): string {
   const lower = filename.trim().toLowerCase();
   if (lower.endsWith(".pdf")) return "application/pdf";
   if (lower.endsWith(".json")) return "application/json";
-  if (lower.endsWith(".md")) return "text/markdown";
+  if (lower.endsWith(".md") || lower.endsWith(".markdown")) return "text/markdown";
   if (lower.endsWith(".csv")) return "text/csv";
   if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
-  if (lower.endsWith(".txt") || lower.endsWith(".log") || lower.endsWith(".yaml") || lower.endsWith(".yml")) {
+  if (lower.endsWith(".xml")) return "application/xml";
+  if (isTextOrCodeFilename(filename)) {
     return "text/plain";
   }
   return "application/octet-stream";
@@ -30,22 +32,48 @@ function inferFileMimeFromName(filename: string): string {
 
 function parseOpenAiFileObject(src: Record<string, unknown>, fileIndex: number): NormalizedFile {
   const rawName = typeof src.filename === "string" && src.filename.trim() ? src.filename.trim() : "";
-  const rawUrl = typeof src.file_url === "string" && src.file_url.trim() ? src.file_url.trim() : "";
-  const rawData = typeof src.file_data === "string" && src.file_data.trim() ? src.file_data.trim() : "";
+  const hasFileDataProp = typeof src.file_data === "string";
+  const hasFileUrlProp = typeof src.file_url === "string";
+  const rawUrl = hasFileUrlProp ? (src.file_url as string).trim() : "";
+  const rawData = hasFileDataProp ? (src.file_data as string).trim() : "";
 
   if (rawData) {
     const dataMatch = /^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$/s.exec(rawData);
     if (dataMatch) {
       const mimeType = (dataMatch[1] || "").trim().toLowerCase() || inferFileMimeFromName(rawName || "file.pdf");
-      const filename = rawName || `file_${fileIndex + 1}.${mimeType === "application/pdf" ? "pdf" : "bin"}`;
-      return { filename, mimeType, data: (dataMatch[2] || "").replace(/\s+/g, "") };
+      const filename = rawName || `file_${fileIndex + 1}.${mimeType === "application/pdf" ? "pdf" : mimeType.startsWith("text/") ? "txt" : "bin"}`;
+      const clean = (dataMatch[2] || "").replace(/\s+/g, "");
+      if (!clean || Buffer.from(clean, "base64").byteLength === 0) {
+        throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_request_error");
+      }
+      return { filename, mimeType, data: clean };
+    }
+    if (/^data:/i.test(rawData)) {
+      throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_request_error");
     }
     const filename = rawName || `file_${fileIndex + 1}.pdf`;
-    return { filename, mimeType: inferFileMimeFromName(filename), data: rawData.replace(/\s+/g, "") };
+    const clean = rawData.replace(/\s+/g, "");
+    if (!clean || Buffer.from(clean, "base64").byteLength === 0) {
+      throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_request_error");
+    }
+    return { filename, mimeType: inferFileMimeFromName(filename), data: clean };
   }
-  if (rawUrl && /^https?:\/\//i.test(rawUrl)) {
-    const filename = rawName || `file_${fileIndex + 1}.pdf`;
-    return { filename, mimeType: inferFileMimeFromName(filename), url: rawUrl };
+  if (rawUrl) {
+    const dataUrlMatch = /^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$/s.exec(rawUrl);
+    if (dataUrlMatch) {
+      const mimeType = (dataUrlMatch[1] || "").trim().toLowerCase() || inferFileMimeFromName(rawName || "file.pdf");
+      const filename = rawName || `file_${fileIndex + 1}.${mimeType === "application/pdf" ? "pdf" : "bin"}`;
+      const clean = (dataUrlMatch[2] || "").replace(/\s+/g, "");
+      if (!clean || Buffer.from(clean, "base64").byteLength === 0) {
+        throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_request_error");
+      }
+      return { filename, mimeType, data: clean };
+    }
+    if (/^https?:\/\//i.test(rawUrl)) {
+      const filename = rawName || `file_${fileIndex + 1}.pdf`;
+      return { filename, mimeType: inferFileMimeFromName(filename), url: rawUrl };
+    }
+    throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_request_error");
   }
   if (typeof src.file_id === "string" && src.file_id.trim()) {
     throw new GatewayError(
@@ -53,6 +81,9 @@ function parseOpenAiFileObject(src: Record<string, unknown>, fileIndex: number):
       400,
       "invalid_request_error",
     );
+  }
+  if (hasFileDataProp || hasFileUrlProp) {
+    throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_request_error");
   }
   throw new GatewayError("Invalid `file` / `input_file` block: `file_data` or `file_url` is required.", 400, "invalid_request_error");
 }
@@ -91,7 +122,10 @@ function extractContentParts(content: unknown, fileOffset = 0): { text: string; 
             : "";
       const parsed = parseDataUrlOrRemoteImage(urlVal);
       if (parsed) images.push(parsed);
-    } else if (pType === "file" && isRecord(part.file)) {
+    } else if (pType === "file") {
+      if (!isRecord(part.file)) {
+        throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_request_error");
+      }
       files.push(parseOpenAiFileObject(part.file, fileOffset + files.length));
     } else if (pType === "input_file") {
       files.push(parseOpenAiFileObject(part, fileOffset + files.length));
@@ -248,19 +282,88 @@ export function parseOpenAiTools(rawTools: unknown): {
   return { customTools, nativeSdkTools: [...nativeSet] };
 }
 
-export function parseOpenAiToolChoice(raw: unknown): ToolChoiceMode {
+function resolveBridgedOpenAiChoiceName(
+  rawObj: Record<string, unknown>,
+  declaredTools?: readonly NormalizedTool[],
+): string {
+  const rawType = typeof rawObj.type === "string" ? rawObj.type.trim().toLowerCase() : "";
+  let baseName = "";
+  if (rawType === "function" && isRecord(rawObj.function) && typeof rawObj.function.name === "string") {
+    baseName = rawObj.function.name.trim();
+  } else if (typeof rawObj.name === "string" && rawObj.name.trim()) {
+    baseName = rawObj.name.trim();
+  } else if (rawType === "shell" || rawType === "local_shell" || rawType === "apply_patch") {
+    baseName = rawType;
+  }
+  if (!baseName) return "";
+
+  const ns =
+    typeof rawObj.namespace === "string" && rawObj.namespace.trim()
+      ? rawObj.namespace.trim()
+      : isRecord(rawObj.function) && typeof rawObj.function.namespace === "string" && rawObj.function.namespace.trim()
+        ? rawObj.function.namespace.trim()
+        : "";
+  if (ns) {
+    return baseName.startsWith(`${ns}__`) ? baseName : `${ns}__${baseName}`;
+  }
+  if (declaredTools && declaredTools.length > 0) {
+    if (declaredTools.some((t) => t.name === baseName)) return baseName;
+    const wireMatches = declaredTools.filter((t) => t.wireName === baseName);
+    if (wireMatches.length === 1) return wireMatches[0]!.name;
+  }
+  return baseName;
+}
+
+function filterOpenAiToolsByAllowedTools(
+  tools: NormalizedTool[],
+  rawToolChoice: unknown,
+): NormalizedTool[] {
+  if (!isRecord(rawToolChoice) || rawToolChoice.type !== "allowed_tools" || !Array.isArray(rawToolChoice.tools)) {
+    return tools;
+  }
+  if (rawToolChoice.tools.length === 0) return [];
+  const allowedNames = new Set<string>();
+  for (const entry of rawToolChoice.tools) {
+    if (!isRecord(entry)) continue;
+    const resolved = resolveBridgedOpenAiChoiceName(entry, tools);
+    if (resolved) allowedNames.add(resolved);
+  }
+  if (allowedNames.size === 0) return tools;
+  return tools.filter((t) => allowedNames.has(t.name) || (t.wireName !== undefined && allowedNames.has(t.wireName)));
+}
+
+export function parseOpenAiToolChoice(
+  raw: unknown,
+  declaredTools?: readonly NormalizedTool[],
+): ToolChoiceMode {
   if (raw === "none") return "none";
   if (raw === "required") return "required";
   if (raw === "auto" || raw === undefined || raw === null) return "auto";
   if (isRecord(raw)) {
-    if (raw.type === "function" && isRecord(raw.function) && typeof raw.function.name === "string") {
-      return { type: "tool", name: raw.function.name.trim() };
+    const t = typeof raw.type === "string" ? raw.type.trim().toLowerCase() : "";
+    if (t === "allowed_tools") {
+      const mode = typeof raw.mode === "string" ? raw.mode.trim().toLowerCase() : "auto";
+      if (mode === "none") return "none";
+      if (Array.isArray(raw.tools)) {
+        if (raw.tools.length === 0) return "none";
+        const resolvedNames = raw.tools
+          .map((entry) => (isRecord(entry) ? resolveBridgedOpenAiChoiceName(entry, declaredTools) : ""))
+          .filter(Boolean);
+        if (mode === "required" && resolvedNames.length === 1) {
+          return { type: "tool", name: resolvedNames[0]! };
+        }
+      }
+      return mode === "required" ? "required" : "auto";
     }
-    if ((raw.type === "function" || raw.type === "custom") && typeof raw.name === "string") {
-      return { type: "tool", name: raw.name.trim() };
-    }
-    if (raw.type === "local_shell") {
-      return { type: "tool", name: "local_shell" };
+    if (
+      t === "function" ||
+      t === "custom" ||
+      t === "shell" ||
+      t === "local_shell" ||
+      t === "apply_patch"
+    ) {
+      const name = resolveBridgedOpenAiChoiceName(raw, declaredTools);
+      if (name) return { type: "tool", name };
     }
   }
   return "auto";
@@ -319,12 +422,13 @@ export function parseChatCompletionsRequest(
   const stopSequences = parseStopSequences(body.stop, "stop");
 
   const requestedModel = requireModelField(body);
-  const { customTools: tools, nativeSdkTools } = parseOpenAiTools(body.tools);
+  const { customTools: parsedCustomTools, nativeSdkTools } = parseOpenAiTools(body.tools);
   if (body.web_search_options && typeof body.web_search_options === "object") {
     if (!nativeSdkTools.includes("webSearch")) nativeSdkTools.push("webSearch");
     if (!nativeSdkTools.includes("webFetch")) nativeSdkTools.push("webFetch");
   }
-  const toolChoice = parseOpenAiToolChoice(body.tool_choice);
+  const toolChoice = parseOpenAiToolChoice(body.tool_choice, parsedCustomTools);
+  const tools = filterOpenAiToolsByAllowedTools(parsedCustomTools, body.tool_choice);
 
   const systemParts: string[] = [];
   const items: ChatTurnLine[] = [];
@@ -515,8 +619,9 @@ export function parseResponsesRequest(
   }
 
   const requestedModel = requireModelField(body);
-  const { customTools: tools, nativeSdkTools } = parseOpenAiTools(body.tools);
-  const toolChoice = parseOpenAiToolChoice(body.tool_choice);
+  const { customTools: parsedCustomTools, nativeSdkTools } = parseOpenAiTools(body.tools);
+  const toolChoice = parseOpenAiToolChoice(body.tool_choice, parsedCustomTools);
+  const tools = filterOpenAiToolsByAllowedTools(parsedCustomTools, body.tool_choice);
   const systemParts: string[] = [];
   if (typeof body.instructions === "string" && body.instructions.trim()) {
     systemParts.push(body.instructions.trim());
@@ -852,10 +957,15 @@ export const openAiChatAdapter: ProtocolAdapter = {
     const disableParallel = turn.rawBody?.parallel_tool_calls === false;
 
     let sentRole = false;
+    let sentReasoning = false;
+    let sentContent = false;
     let sentDone = false;
     const allowedStreamIndices = new Set<number>();
 
     for await (const ev of events) {
+      if (ev.type === "thinking" && !sentReasoning && sentContent) {
+        continue;
+      }
       if (
         !sentRole &&
         (ev.type === "thinking" ||
@@ -867,12 +977,15 @@ export const openAiChatAdapter: ProtocolAdapter = {
         yield makeChunk({ role: "assistant", content: "" });
       }
       if (ev.type === "thinking") {
+        sentReasoning = true;
         yield makeChunk({ reasoning_content: ev.text });
       } else if (ev.type === "text") {
+        if (ev.text) sentContent = true;
         yield makeChunk({ content: ev.text });
       } else if (ev.type === "tool_call_start") {
         if (disableParallel && allowedStreamIndices.size >= 1) continue;
         allowedStreamIndices.add(ev.index);
+        sentContent = true;
         yield makeChunk({
           tool_calls: [{
             index: ev.index,
@@ -895,6 +1008,7 @@ export const openAiChatAdapter: ProtocolAdapter = {
         // Already streamed start + deltas; nothing extra required for OpenAI Chat Completions.
       } else if (ev.type === "tool_calls") {
         const calls = disableParallel ? ev.calls.slice(0, 1) : ev.calls;
+        if (calls.length > 0) sentContent = true;
         yield makeChunk({
           tool_calls: calls.map((tc, idx) => ({
             index: idx,

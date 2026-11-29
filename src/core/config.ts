@@ -109,7 +109,8 @@ function parseKeyAutoDisabled(raw: string | undefined): Record<string, AutoDisab
       out[slot] = {
         kind: r.kind,
         reason: typeof r.reason === "string" ? r.reason.slice(0, 120) : "",
-        ...(typeof r.resetAtMs === "number" && Number.isFinite(r.resetAtMs) ? { resetAtMs: r.resetAtMs } : {})
+        ...(typeof r.resetAtMs === "number" && Number.isFinite(r.resetAtMs) ? { resetAtMs: r.resetAtMs } : {}),
+        ...(r.permanent === true ? { permanent: true } : {}),
       };
     }
     return out;
@@ -229,7 +230,11 @@ export function loadConfigFromEnv(
       ? env.CUSTOM_AGENT_PROMPT.replace(/\\n/g, "\n").trim() || undefined
       : undefined,
     sanitizeClientSystemPrompt: parseSanitizeClientSystemPromptMode(env.SANITIZE_CLIENT_SYSTEM_PROMPT),
-    showRoutedModelInThinking: parseRoutedModelThinkingMode(env.SHOW_ROUTED_MODEL_IN_THINKING),
+    showRoutedModelInThinking: parseRoutedModelThinkingMode(
+      env.SHOW_ROUTED_MODEL_IN_THINKING !== undefined && env.SHOW_ROUTED_MODEL_IN_THINKING !== ""
+        ? env.SHOW_ROUTED_MODEL_IN_THINKING
+        : env.SHOW_THINKING_METADATA,
+    ),
     autoRephraseOnContentFilter: parseBoolEnv(env.AUTO_REPHRASE_ON_CONTENT_FILTER, false),
     contentFilterRephrasePrompt: env.CONTENT_FILTER_REPHRASE_PROMPT
       ? env.CONTENT_FILTER_REPHRASE_PROMPT.replace(/\\n/g, "\n").trim() || undefined

@@ -163,7 +163,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
           }),
         });
         assert.equal(badImgRes.status, 400);
-        assert.equal(leaseCallCount, 1);
+        assert.equal(leaseCallCount, 0);
 
         // (a2) Empty base64 PNG returns 400 invalid_image before even reaching the pool
         leaseCallCount = 0;
@@ -1069,6 +1069,1341 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     } finally {
       warmPool.disposeAll();
       await new Promise<void>((res) => wss.close(() => res()));
+    }
+  });
+
+  it("Desktop v1.2.4759 alignment: AWSQuick UA, Haiku 5.5 1M context window, get_settings capability parsing, and KeyPool region/capabilities surfacing", async () => {
+    const {
+      QUICK_DESKTOP_USER_AGENT,
+      parseQuickAccountCapabilities,
+      serializeOAuthCredential,
+    } = await import("../src/aws-quick/oauth-client.js");
+    const { FAST_MODEL_CONTEXT_WINDOW, contextWindowForModel } = await import("../src/services/model-catalog.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+
+    // 1. Desktop v1.2.4759 UA alignment
+    assert.match(QUICK_DESKTOP_USER_AGENT, /AWSQuick\/1\.2\.4759/);
+    assert.match(QUICK_DESKTOP_USER_AGENT, /Chrome\/150\./);
+    assert.match(QUICK_DESKTOP_USER_AGENT, /Electron\/43\./);
+    assert.ok(!QUICK_DESKTOP_USER_AGENT.includes("AmazonQuick/"), "must use updated AWSQuick brand token");
+
+    // 2. Haiku 5.5 1M context window alignment
+    assert.equal(FAST_MODEL_CONTEXT_WINDOW, 1_000_000);
+    assert.equal(contextWindowForModel("quick-fast"), 1_000_000);
+    assert.equal(contextWindowForModel("claude-haiku-5-5"), 1_000_000);
+
+    // 3. parseQuickAccountCapabilities: wrapped api/ws-rpc frames + model_slots + zero PII leak
+    const liteWrapped = {
+      type: "api_response",
+      status: 200,
+      body: JSON.stringify({
+        frames: [
+          { type: "autonomous_mode_status", payload: { enabled: true } },
+          {
+            type: "settings",
+            payload: {
+              advanced_mode_enabled: false,
+              dynamic_model_slots_enabled: false,
+              auto_mode_enabled: false,
+              per_chat_mode_enabled: false,
+              model_slots: {},
+              user_email: "should-not-leak@example.com",
+            },
+          },
+        ],
+      }),
+    };
+    const liteCaps = parseQuickAccountCapabilities(liteWrapped);
+    assert.ok(liteCaps);
+    assert.equal(liteCaps.advancedModeEnabled, false);
+    assert.equal(liteCaps.dynamicModelSlotsEnabled, false);
+    assert.equal(liteCaps.autoModeEnabled, false);
+    assert.equal(liteCaps.modelSlots, undefined);
+    assert.ok(!JSON.stringify(liteCaps).includes("should-not-leak"), "must never retain PII fields");
+
+    const entCaps = parseQuickAccountCapabilities({
+      frames: [
+        {
+          type: "settings_updated",
+          payload: {
+            advanced_mode_enabled: true,
+            dynamic_model_slots_enabled: true,
+            auto_mode_enabled: true,
+            per_chat_mode_enabled: true,
+            model_slots: {
+              enabled: true,
+              slots: [
+                { mode: "fast", labelKey: "QW_MODE_FAST_LABEL", order: 1 },
+                { mode: "smart", label: "Smart", order: 3 },
+                { mode: "advanced", label: "Advanced", entitlement: "advancedModeEnabled", order: 4 },
+              ],
+            },
+          },
+        },
+      ],
+    });
+    assert.ok(entCaps);
+    assert.equal(entCaps.advancedModeEnabled, true);
+    assert.equal(entCaps.dynamicModelSlotsEnabled, true);
+    assert.equal(entCaps.autoModeEnabled, true);
+    assert.equal(entCaps.perChatModeEnabled, true);
+    assert.deepEqual(
+      entCaps.modelSlots?.map((s) => s.mode),
+      ["fast", "smart", "advanced"],
+    );
+    assert.equal(entCaps.modelSlots?.[2]?.entitlement, "advancedModeEnabled");
+    assert.equal(parseQuickAccountCapabilities("{bad json"), null);
+    assert.equal(parseQuickAccountCapabilities({ frames: [{ type: "noop", payload: {} }] }), null);
+
+    // 4. KeyPool immediately exposes OAuth region + stores capabilities on quota sync
+    const oauthKey = serializeOAuthCredential({
+      clientId: "cid_region_test_west2",
+      clientSecret: "csec_test",
+      refreshToken: "rt_test",
+      wsHost: "qbs-test.dp.appintegrations.us-west-2.prod.plato.ai.aws.dev",
+      region: "us-west-2",
+      issuerUrl: "https://identitycenter.amazonaws.com/test",
+      accountId: "111122223333",
+    });
+    const cfg = loadConfigFromEnv({
+      QUICK_TOKENS: oauthKey,
+      GATEWAY_TOKEN: "test-token",
+    });
+    const pool = new UpstreamKeyPool(cfg);
+    const beforeSync = pool.statusSnapshot();
+    assert.equal(beforeSync.length, 1);
+    assert.equal(beforeSync[0]?.region, "us-west-2", "OAuth region should surface immediately before first quota sync");
+
+    pool.updateSlotQuotaCache(
+      oauthKey,
+      { apiKeyName: "oauth-pkce (90d)", userEmail: "ent@example.com", region: "us-west-2", createdAt: new Date().toISOString() },
+      undefined,
+      undefined,
+      { capabilities: entCaps },
+    );
+    const afterSync = pool.statusSnapshot();
+    assert.equal(afterSync[0]?.region, "us-west-2");
+    assert.equal(afterSync[0]?.capabilities?.advancedModeEnabled, true);
+    assert.equal(afterSync[0]?.capabilities?.modelSlots?.length, 3);
+  });
+
+  it("Issue #19 401 self-healing: thinking-only -> content_filter -> autoRephrase -> WS HTTP 401 auto force-refreshes OAuth token without disabling healthy account", async () => {
+    const http = await import("node:http");
+    const { WebSocketServer, default: WsClient } = await import("ws");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { serializeOAuthCredential, onOAuthRefreshTokenRotated } = await import("../src/aws-quick/oauth-client.js");
+    const { parseChatCompletionsRequest } = await import("../src/protocols/openai.js");
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+
+    const sendCloudOut = (sock: import("ws").WebSocket, ev: Record<string, unknown>) => {
+      const b64 = Buffer.from(JSON.stringify(ev), "utf8").toString("base64");
+      sock.send(
+        encodeEventStream(
+          { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+          Buffer.from(JSON.stringify({ payload: b64 }), "utf8"),
+        ),
+      );
+    };
+
+    const wss = new WebSocketServer({ noServer: true });
+    let wsUpgrades = 0;
+    let rejected401Count = 0;
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("upgrade", (req, socket, head) => {
+      const urlStr = req.url || "";
+      const authHdr = String(req.headers.authorization || "");
+      // Simulate real-world token expiry right when the 3rd dial (autoRephrase cold retry) connects!
+      if (wsUpgrades >= 2 && (authHdr.includes("aoa_stale_19") || urlStr.includes("aoa_stale_19"))) {
+        rejected401Count += 1;
+        socket.write("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      wsUpgrades += 1;
+      const connIdx = wsUpgrades;
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on("message", (raw) => {
+          let inner: { type?: string; payload?: Record<string, unknown> };
+          try {
+            const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+            const decoded = Buffer.from(outer.payload?.payload || "", "base64").toString("utf8");
+            inner = JSON.parse(decoded) as { type?: string; payload?: Record<string, unknown> };
+          } catch {
+            return;
+          }
+          if (inner.type === "session_connect") {
+            sendCloudOut(ws, { type: "session_established", payload: {} });
+            return;
+          }
+          if (inner.type !== "user_message") return;
+          const tid = String(inner.payload?.thread_id || "th-1");
+          const text = String(inner.payload?.text || "");
+          sendCloudOut(ws, { type: "message_start", thread_id: tid, payload: { role: "assistant" } });
+
+          if (connIdx === 1) {
+            // Attempt 1: emits thinking ONLY (sets yieldedOutput=true, hasEmittedClientText=false), then content_filtered!
+            sendCloudOut(ws, { type: "thinking_start", thread_id: tid, payload: {} });
+            sendCloudOut(ws, { type: "thinking_delta", thread_id: tid, payload: { delta: "Evaluating request safety..." } });
+            sendCloudOut(ws, { type: "thinking_complete", thread_id: tid, payload: {} });
+            sendCloudOut(ws, {
+              type: "guardrail_blocked",
+              thread_id: tid,
+              payload: { message: "The model's content filter stopped this reply. Rephrase, or start a new chat." },
+            });
+          } else if (connIdx === 2 && text.includes("<original_request>")) {
+            // Attempt 2: internal rephrase helper call succeeds cleanly
+            sendCloudOut(ws, {
+              type: "text_delta",
+              thread_id: tid,
+              payload: { delta: "Explain standard defensive authentication validation steps." },
+            });
+            sendCloudOut(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          } else {
+            // Attempt 3 (after automatic WS 401 force-refresh redial with fresh token!): succeeds!
+            sendCloudOut(ws, {
+              type: "text_delta",
+              thread_id: tid,
+              payload: { delta: "Recovered cleanly after OAuth 401 force-refresh!" },
+            });
+            sendCloudOut(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          }
+        });
+      });
+    });
+
+    await new Promise<void>((res) => server.listen(0, "127.0.0.1", () => res()));
+    const port = (server.address() as import("node:net").AddressInfo).port;
+    const origFetch = globalThis.fetch;
+    let oidcRefreshCalls = 0;
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.includes("oidc.us-east-1.amazonaws.com/token")) {
+        oidcRefreshCalls += 1;
+        return new Response(
+          JSON.stringify({
+            accessToken: `aoa_fresh_19_${oidcRefreshCalls}`,
+            refreshToken: `aor_fresh_19_${oidcRefreshCalls}`,
+            expiresIn: 3600,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const oauthKey = serializeOAuthCredential({
+      region: "us-east-1",
+      issuerUrl: "https://identitycenter.amazonaws.com/ssoins-issue19-401",
+      wsHost: "qbs-issue19.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+      clientId: "cid_issue19_rephrase_401",
+      clientSecret: "csec_issue19",
+      refreshToken: "aor_stale_19",
+      accessToken: "aoa_stale_19",
+      expiresAt: Date.now() + 3_600_000,
+    });
+
+    const cfg = loadConfigFromEnv({
+      QUICK_TOKENS: oauthKey,
+      GATEWAY_TOKEN: "test-token",
+      AUTO_ENSURE_CODING_AGENT: "false",
+      AUTO_REPHRASE_ON_CONTENT_FILTER: "true",
+    });
+    const pool = new UpstreamKeyPool(cfg);
+    const unsubRot = onOAuthRefreshTokenRotated((ev) => {
+      pool.rotateOAuthRefreshToken(ev.clientId, ev.rotatedRefreshToken, ev.accessToken, ev.expiresAt);
+    });
+
+    const engine = new QuickExecutionEngine({
+      config: { ...cfg, autoEnsureCodingAgent: false },
+      usageTracker: new UsageTracker(),
+      webSocketFactory: (wsUrl: string, opts?: Record<string, unknown>) => {
+        const u = new URL(wsUrl);
+        return new WsClient(`ws://127.0.0.1:${port}${u.pathname}${u.search}`, {
+          headers: (opts?.headers as Record<string, string>) || {},
+        }) as unknown as import("ws").default;
+      },
+    });
+
+    try {
+      const turn = parseChatCompletionsRequest({
+        model: "quick-smart-think",
+        stream: true,
+        messages: [{ role: "user", content: "Check auth bypass edge cases in login handler" }],
+      });
+      let textOut = "";
+      let thinkingOut = "";
+      for await (const ev of engine.executeTurnWithPool(turn, pool)) {
+        if (ev.type === "text") textOut += ev.text;
+        else if (ev.type === "thinking") thinkingOut += ev.text;
+      }
+      assert.ok(thinkingOut.includes("Evaluating request safety"), "should have streamed initial thinking");
+      assert.equal(textOut, "Recovered cleanly after OAuth 401 force-refresh!");
+      assert.equal(rejected401Count, 1, "rephrase cold dial must have hit HTTP 401 once before force-refreshing");
+      assert.equal(oidcRefreshCalls, 1, "OAuth token must force-refresh exactly once on WS 401");
+      const slot = pool.statusSnapshot()[0]!;
+      assert.equal(slot.enabled, true, "healthy OAuth account must NOT be disabled after 401 auto-refresh recovery");
+      assert.equal(slot.authErrors, 0, "authErrors must stay 0 when 401 self-heals");
+    } finally {
+      unsubRot();
+      globalThis.fetch = origFetch;
+      await engine.disposeAll();
+      await new Promise<void>((res) => wss.close(() => server.close(() => res())));
+    }
+  });
+
+  it("engine.ts thinking-only recovery (!hasEmittedClientText): recovers via outer OAuth refresh & slot failover even after thinking was already streamed", async () => {
+    const http = await import("node:http");
+    const { WebSocketServer, default: WsClient } = await import("ws");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { parseChatCompletionsRequest } = await import("../src/protocols/openai.js");
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+
+    const sendCloudOut = (sock: import("ws").WebSocket, ev: Record<string, unknown>) => {
+      const b64 = Buffer.from(JSON.stringify(ev), "utf8").toString("base64");
+      sock.send(
+        encodeEventStream(
+          { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+          Buffer.from(JSON.stringify({ payload: b64 }), "utf8"),
+        ),
+      );
+    };
+
+    const wss = new WebSocketServer({ noServer: true });
+    let wsConns = 0;
+    const server = http.createServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("upgrade", (req, socket, head) => {
+      wsConns += 1;
+      const connIdx = wsConns;
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on("message", (raw) => {
+          let inner: { type?: string; payload?: Record<string, unknown> };
+          try {
+            const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+            inner = JSON.parse(Buffer.from(outer.payload?.payload || "", "base64").toString("utf8"));
+          } catch {
+            return;
+          }
+          if (inner.type === "session_connect") {
+            sendCloudOut(ws, { type: "session_established", payload: {} });
+            return;
+          }
+          if (inner.type !== "user_message") return;
+          const tid = String(inner.payload?.thread_id || "th-1");
+          sendCloudOut(ws, { type: "message_start", thread_id: tid, payload: { role: "assistant" } });
+          if (connIdx === 1) {
+            // Slot 1 streams thinking ONLY (yieldedOutput=true, hasEmittedClientText=false), then hits mid-stream upstream error!
+            sendCloudOut(ws, { type: "thinking_start", thread_id: tid, payload: {} });
+            sendCloudOut(ws, { type: "thinking_delta", thread_id: tid, payload: { delta: "Initial slot reasoning..." } });
+            sendCloudOut(ws, { type: "thinking_complete", thread_id: tid, payload: {} });
+            sendCloudOut(ws, {
+              type: "error",
+              thread_id: tid,
+              payload: { code: "ThrottlingException", message: "Rate exceeded on slot 1" },
+            });
+          } else {
+            // Slot 2 failover succeeds cleanly!
+            sendCloudOut(ws, {
+              type: "text_delta",
+              thread_id: tid,
+              payload: { delta: "Recovered via slot-2 failover after slot-1 thinking!" },
+            });
+            sendCloudOut(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          }
+        });
+      });
+    });
+
+    await new Promise<void>((res) => server.listen(0, "127.0.0.1", () => res()));
+    const port = (server.address() as import("node:net").AddressInfo).port;
+
+    const mkKey = (idx: number) =>
+      serializeOAuthCredential({
+        region: "us-east-1",
+        issuerUrl: `https://identitycenter.amazonaws.com/ssoins-think-fo-${idx}`,
+        wsHost: `qbs-fo-${idx}.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev`,
+        clientId: `cid_think_fo_${idx}`,
+        clientSecret: `csec_think_fo_${idx}`,
+        refreshToken: `aor_think_fo_${idx}`,
+        accessToken: `aoa_think_fo_${idx}`,
+        expiresAt: Date.now() + 3_600_000,
+      });
+
+    const cfg = loadConfigFromEnv({
+      QUICK_TOKENS: `${mkKey(1)},${mkKey(2)}`,
+      GATEWAY_TOKEN: "test-token",
+      AUTO_ENSURE_CODING_AGENT: "false",
+    });
+    const pool = new UpstreamKeyPool(cfg);
+    const engine = new QuickExecutionEngine({
+      config: { ...cfg, autoEnsureCodingAgent: false },
+      usageTracker: new UsageTracker(),
+      webSocketFactory: (wsUrl: string, opts?: Record<string, unknown>) => {
+        const u = new URL(wsUrl);
+        return new WsClient(`ws://127.0.0.1:${port}${u.pathname}${u.search}`, {
+          headers: (opts?.headers as Record<string, string>) || {},
+        }) as unknown as import("ws").default;
+      },
+    });
+
+    try {
+      const turn = parseChatCompletionsRequest({
+        model: "quick-smart-think",
+        stream: true,
+        messages: [{ role: "user", content: "Summarize failover behavior" }],
+      });
+      let textOut = "";
+      let thinkingOut = "";
+      for await (const ev of engine.executeTurnWithPool(turn, pool)) {
+        if (ev.type === "text") textOut += ev.text;
+        else if (ev.type === "thinking") thinkingOut += ev.text;
+      }
+      assert.ok(thinkingOut.includes("Initial slot reasoning"), "slot 1 streamed thinking before failing");
+      assert.equal(textOut, "Recovered via slot-2 failover after slot-1 thinking!");
+      assert.equal(wsConns, 2, "must have failed over to slot 2 despite thinking already emitted");
+    } finally {
+      await engine.disposeAll();
+      await new Promise<void>((res) => wss.close(() => server.close(() => res())));
+    }
+  });
+
+  it("anti-risk-control quota-service: skips gratuitous OIDC refresh on valid accessToken, deduplicates in-flight calls, and enforces 15s cooldown on ok & error spam", async () => {
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { fetchAllAccountQuotas, evictQuotaCachesForKey, FORCE_REFRESH_MIN_INTERVAL_MS } = await import(
+      "../src/services/quota-service.js"
+    );
+
+    assert.equal(FORCE_REFRESH_MIN_INTERVAL_MS, 15_000);
+
+    const origFetch = globalThis.fetch;
+    let oidcCalls = 0;
+    let usageCalls = 0;
+    let failUsage = false;
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.includes("oidc.us-east-1.amazonaws.com/token")) {
+        oidcCalls += 1;
+        return new Response(
+          JSON.stringify({ accessToken: "aoa_unexpected_refresh", refreshToken: "aor_next", expiresIn: 3600 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (urlStr.includes("qbs-antirisk.dp.appintegrations")) {
+        const reqBody = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+        const rpcPath = String(reqBody?.eventBody?.invokeAgent?.path || "");
+        if (rpcPath === "profile/usage") {
+          usageCalls += 1;
+          await new Promise((r) => setTimeout(r, 25));
+          if (failUsage) {
+            return new Response(
+              JSON.stringify({ eventResponse: { invokeAgentResponse: { status: 403, error: "Forbidden test error" } } }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              eventResponse: {
+                invokeAgentResponse: {
+                  status: 200,
+                  body: {
+                    session: { used: 12, limit: 100 },
+                    monthly: { used: 120, limit: 600 },
+                    subscription: { subscription_type: "QUICK_LITE_FREE_TRIAL" },
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            eventResponse: {
+              invokeAgentResponse: {
+                status: 200,
+                body: { sessions: [], advanced_mode_enabled: false },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const validKey = serializeOAuthCredential({
+      region: "us-east-1",
+      issuerUrl: "https://identitycenter.amazonaws.com/ssoins-anti-risk",
+      wsHost: "qbs-antirisk.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+      clientId: "cid_antirisk_quota_test",
+      clientSecret: "csec_antirisk",
+      refreshToken: "aor_antirisk",
+      accessToken: "aoa_valid_55m_left",
+      expiresAt: Date.now() + 55 * 60_000,
+      email: "antirisk@example.com",
+      name: "AntiRisk",
+    });
+
+    try {
+      evictQuotaCachesForKey(validKey);
+
+      // 1. 4 concurrent `forceRefresh: true` clicks must coalesce into 1 upstream usage fetch AND 0 OIDC calls!
+      const [r1, r2, r3, r4] = await Promise.all([
+        fetchAllAccountQuotas([validKey], { forceRefresh: true }),
+        fetchAllAccountQuotas([validKey], { forceRefresh: true }),
+        fetchAllAccountQuotas([validKey], { forceRefresh: true }),
+        fetchAllAccountQuotas([validKey], { forceRefresh: true }),
+      ]);
+      assert.equal(r1[0]?.status, "ok");
+      assert.equal(r2[0]?.status, "ok");
+      assert.equal(r3[0]?.status, "ok");
+      assert.equal(r4[0]?.status, "ok");
+      assert.equal(oidcCalls, 0, "forceRefresh must NOT hit AWS OIDC /token when 1h accessToken is still valid!");
+      assert.equal(usageCalls, 1, "concurrent forceRefresh calls for same key must deduplicate in-flight");
+
+      // 2. Subsequent spam `forceRefresh: true` clicks within 15s must reuse cooldown cache (0 new upstream calls!)
+      const spamOk = await fetchAllAccountQuotas([validKey], { forceRefresh: true });
+      assert.equal(spamOk[0]?.status, "ok");
+      assert.equal(usageCalls, 1, "spam forceRefresh within 15s must be served from anti-risk-control cooldown cache");
+      assert.equal(oidcCalls, 0);
+
+      // 3. Explicit `bypassCooldown: true` (debounced runtime quota-trip probe) bypasses 15s cooldown once
+      const bypassOk = await fetchAllAccountQuotas([validKey], { forceRefresh: true, bypassCooldown: true });
+      assert.equal(bypassOk[0]?.status, "ok");
+      assert.equal(usageCalls, 2);
+
+      // 4. Error results are ALSO cached for 15s so spamming Check on a broken/revoked account cannot hammer AWS
+      failUsage = true;
+      evictQuotaCachesForKey(validKey);
+      const err1 = await fetchAllAccountQuotas([validKey], { forceRefresh: true });
+      assert.equal(err1[0]?.status, "error");
+      const callsAfterErr1 = usageCalls;
+      // Preserve-error eviction (used by reportAuthFailure) must NOT wipe a fresh error cooldown!
+      evictQuotaCachesForKey(validKey, { preserveRecentErrorMs: FORCE_REFRESH_MIN_INTERVAL_MS });
+      const errSpam = await fetchAllAccountQuotas([validKey], { forceRefresh: true });
+      assert.equal(errSpam[0]?.status, "error");
+      assert.equal(usageCalls, callsAfterErr1, "spam forceRefresh on failing account within 15s must NOT re-hit upstream");
+    } finally {
+      evictQuotaCachesForKey(validKey);
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("tiered auth circuit-breaker & safe one-click rescue: 1st transient OAuth 401 soft-cools 60s, 2nd disables, permanent invalid_grant skips auto-probe, and quota sync rescues auth-disabled (never manually disabled) slots", async () => {
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+
+    const mkOAuth = (tag: string) =>
+      serializeOAuthCredential({
+        region: "us-east-1",
+        issuerUrl: `https://identitycenter.amazonaws.com/ssoins-tier-${tag}`,
+        wsHost: `qbs-tier-${tag}.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev`,
+        clientId: `cid_tier_${tag}`,
+        clientSecret: `csec_tier_${tag}`,
+        refreshToken: `aor_tier_${tag}`,
+        accessToken: `aoa_tier_${tag}`,
+        expiresAt: Date.now() + 3_600_000,
+      });
+
+    const keyTransient = mkOAuth("transient");
+    const keyRevoked = mkOAuth("revoked");
+    const keyManualOff = mkOAuth("manual");
+
+    const cfg = loadConfigFromEnv({
+      QUICK_TOKENS: `${keyTransient},${keyRevoked},${keyManualOff}`,
+      GATEWAY_TOKEN: "test-token",
+    });
+    const pool = new UpstreamKeyPool(cfg);
+    try {
+      // Manually disable slot 3 (autoDisabledKind MUST remain undefined!)
+      const manualSlotId = pool.allManagedKeys()[2]!.slotId;
+      pool.updateSlotMeta(manualSlotId, { enabled: false });
+
+      // 1. 1st transient OAuth 401 (with softCooldownFirst) -> stays enabled with 60s soft cooldown!
+      pool.reportAuthFailure(keyTransient, "Unexpected server response: 401", { softCooldownFirst: true });
+      let snapT = pool.statusSnapshot().find((s) => s.slotId === pool.allManagedKeys()[0]!.slotId)!;
+      assert.equal(snapT.enabled, true, "1st transient OAuth 401 must NOT permanently disable healthy slot");
+      assert.equal(snapT.autoDisabledKind, undefined);
+      assert.ok(snapT.cooldownRemainingMs >= 50_000 && snapT.cooldownRemainingMs <= 61_000, `expected ~60s cooldown, got ${snapT.cooldownRemainingMs}`);
+      assert.equal(snapT.authErrors, 1);
+
+      // 2a. Concurrent in-flight 401 burst within 5s soft-cooldown window is absorbed (never double-trips healthy slot)
+      pool.reportAuthFailure(keyTransient, "Unexpected server response: 401", { softCooldownFirst: true });
+      snapT = pool.statusSnapshot().find((s) => s.slotId === pool.allManagedKeys()[0]!.slotId)!;
+      assert.equal(snapT.enabled, true, "in-flight concurrent 401 within burst window must stay soft-cooled, not disabled");
+
+      // 2b. Subsequent consecutive transient OAuth 401 after burst window escalates to autoDisabledKind: "auth"
+      pool.reportAuthFailure(keyTransient, "Unexpected server response: 401", { softCooldownFirst: true, bypassBurstDedup: true });
+      snapT = pool.statusSnapshot().find((s) => s.slotId === pool.allManagedKeys()[0]!.slotId)!;
+      assert.equal(snapT.enabled, false, "2nd consecutive OAuth 401 after burst window must escalate to auto-disable");
+      assert.equal(snapT.autoDisabledKind, "auth");
+
+      // 3. Permanent OIDC revocation (`invalid_grant`) -> disables IMMEDIATELY on 1st hit!
+      pool.reportAuthFailure(keyRevoked, "OIDC refresh_token failed (400): invalid_grant", { softCooldownFirst: true });
+      const snapR = pool.statusSnapshot().find((s) => s.slotId === pool.allManagedKeys()[1]!.slotId)!;
+      assert.equal(snapR.enabled, false, "permanent OIDC invalid_grant must disable immediately on 1st hit");
+      assert.equal(snapR.autoDisabledKind, "auth");
+
+      // 4. `recoveryProbeKeys({ includeRescuableAuth: true })` MUST include `keyTransient`,
+      //    and MUST EXCLUDE both `keyRevoked` (permanent invalid_grant) AND `keyManualOff` (manually disabled)!
+      const defaultProbes = pool.recoveryProbeKeys();
+      assert.equal(defaultProbes.length, 0, "default quota-only probe excludes auth slots");
+      const authRescueProbes = pool.recoveryProbeKeys({ includeRescuableAuth: true });
+      assert.deepEqual(
+        authRescueProbes,
+        [keyTransient],
+        "top-bar rescue probe must include ONLY non-revoked auth-disabled OAuth slot (never revoked or manual-off)",
+      );
+
+      // 5. Healthy quota sync (`updateSlotQuotaCache`) rescues `keyTransient` automatically and resets authErrors!
+      const healthyQuota = {
+        membershipType: "QUICK_LITE_FREE_TRIAL",
+        sessionPool: { usedPercent: 10, remainingPercent: 90 },
+        premiumApiPool: { usedPercent: 20, remainingPercent: 80 },
+        overallIncludedPlan: { usedPercent: 20, remainingPercent: 80, allowanceUsd: null },
+        onDemandSpend: { enabled: false, usedUsd: 0, limitUsd: null, remainingUsd: null },
+      };
+      pool.updateSlotQuotaCache(keyTransient, undefined, healthyQuota, undefined, { syncError: null });
+      snapT = pool.statusSnapshot().find((s) => s.slotId === pool.allManagedKeys()[0]!.slotId)!;
+      assert.equal(snapT.enabled, true, "healthy quota sync must rescue gateway auth-disabled OAuth slot");
+      assert.equal(snapT.autoDisabledKind, undefined);
+      assert.equal(snapT.authErrors, 0, "rescued slot authErrors must reset to 0");
+
+      // 6. Healthy quota sync MUST NEVER re-enable a manually disabled slot!
+      pool.updateSlotQuotaCache(keyManualOff, undefined, healthyQuota, undefined, { syncError: null });
+      const snapM = pool.statusSnapshot().find((s) => s.slotId === manualSlotId)!;
+      assert.equal(snapM.enabled, false, "manually disabled slot must NEVER be auto-rescued by quota sync");
+    } finally {
+      pool.dispose();
+    }
+  });
+
+  it("v0.1.28 red-team P0/P1 suite A: version 0.1.28, /recheck 401/403 anti-revival, permanent revocation restart persistence, stable quota key & privacy redaction", async () => {
+    const { readPackageVersion } = await import("../src/services/update-checker.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { stableQuotaCacheKey } = await import("../src/services/quota-service.js");
+    const { redactSecrets, maskEmailAddress, maskEmailsInText } = await import("../src/utils/hash.js");
+    const { clientIpOf } = await import("../src/web/admin-auth.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+
+    // 1. P0-01: package.json & update-checker report 0.1.28
+    assert.equal(readPackageVersion(), "0.1.28");
+
+    // 2. P1-11: redactSecrets covers semicolon Web cookies, single-token proxies, OIDC refresh tokens & email masking
+    const redactedWeb = redactSecrets(
+      "err web:123456789012|mbtc_1|aws-directoryUserInfo=u; aws-ds-access-token=SUPER_SECRET_COOKIE; JSESSIONID=JSESS_SECRET",
+    );
+    assert.ok(!redactedWeb.includes("SUPER_SECRET_COOKIE") && !redactedWeb.includes("JSESS_SECRET"));
+    const redactedProxy = redactSecrets("dial http://mySecretProxyTok@proxy.example.com:8080 & refreshToken=aorAAAAAGl8SuperSecretRefreshToken999");
+    assert.ok(!redactedProxy.includes("mySecretProxyTok") && !redactedProxy.includes("SuperSecretRefreshToken999"));
+    assert.equal(maskEmailAddress("alice@example.com"), "a***e@example.com");
+    assert.equal(maskEmailsInText("owner bob.smith@corp.io active"), "owner b***h@corp.io active");
+
+    // 3. P1-02: LAN / Tailscale (100.64.0.0/10) client behind local proxy cannot spoof CF-Connecting-IP
+    const mkReq = (peer: string, headers: Record<string, string>) =>
+      ({ socket: { remoteAddress: peer }, headers } as unknown as import("node:http").IncomingMessage);
+    assert.equal(
+      clientIpOf(mkReq("127.0.0.1", { "x-forwarded-for": "173.245.48.5, 10.0.0.99", "cf-connecting-ip": "1.2.3.4" }), "loopback"),
+      "10.0.0.99",
+      "loopback policy must NOT peel LAN client IP 10.0.0.99 to trust forged Cloudflare hop",
+    );
+    assert.equal(
+      clientIpOf(mkReq("127.0.0.1", { "x-forwarded-for": "173.245.48.5, 100.64.1.88", "cf-connecting-ip": "1.2.3.4" }), "all"),
+      "100.64.1.88",
+      "Tailscale/CGNAT 100.64/10 must be treated as end client, never peeled as internal LB hop",
+    );
+
+    // 4. P1-06a: stableQuotaCacheKey survives refreshToken rotation
+    const credV1 = serializeOAuthCredential({
+      region: "us-east-1",
+      issuerUrl: "https://example.awsapps.com/start",
+      wsHost: "us-east-1.quicksight.aws.amazon.com",
+      clientId: "cid_stable_01",
+      clientSecret: "csec_01",
+      refreshToken: "rt_v1",
+      accessToken: "at_v1",
+      expiresAt: Date.now() + 3_600_000,
+    });
+    const credV2 = serializeOAuthCredential({
+      region: "us-east-1",
+      issuerUrl: "https://example.awsapps.com/start",
+      wsHost: "us-east-1.quicksight.aws.amazon.com",
+      clientId: "cid_stable_01",
+      clientSecret: "csec_01",
+      refreshToken: "rt_v2_rotated",
+      accessToken: "at_v2",
+      expiresAt: Date.now() + 3_600_000,
+    });
+    assert.equal(stableQuotaCacheKey(credV1), stableQuotaCacheKey(credV2));
+
+    // 5. P0-02 & P1-05: /recheck never revives QBS 403 dead slot; permanent revocation survives restart
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "aq2a-v0128-recheck-"));
+    let qbsCalls = 0;
+    const gw = createGatewayServer({
+      config: loadConfigFromEnv({
+        HOST: "127.0.0.1",
+        PORT: "0",
+        DATA_DIR: tmpDir,
+        GATEWAY_TOKEN: "gw-tok-28",
+        ADMIN_PASSWORD: "AdminPassword_v0128!",
+        QUICK_TOKENS: `${credV1},${serializeOAuthCredential({
+          region: "us-east-1",
+          issuerUrl: "https://example.awsapps.com/start",
+          wsHost: "us-east-1.quicksight.aws.amazon.com",
+          clientId: "cid_manual_02",
+          clientSecret: "csec_02",
+          refreshToken: "rt_m2",
+          accessToken: "at_m2",
+          expiresAt: Date.now() + 3_600_000,
+        })}`,
+        SHOW_THINKING_METADATA: "false",
+      }),
+      quotaHttpFetcher: async () => {
+        qbsCalls += 1;
+        return new Response(JSON.stringify({ message: "Forbidden" }), { status: 403 });
+      },
+    });
+    try {
+      // UX-04a: SHOW_THINKING_METADATA=false alias maps cleanly
+      assert.equal(gw.keyPool.getSettings().showRoutedModelInThinking, "false");
+
+      await new Promise<void>((resolve) => gw.server.listen(0, "127.0.0.1", () => resolve()));
+      const port = (gw.server.address() as net.AddressInfo).port;
+      const loginRes = await fetch(`http://127.0.0.1:${port}/v1/admin/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "AdminPassword_v0128!" }),
+      });
+      const adminTok = ((await loginRes.json()) as { token: string }).token;
+
+      const slots = gw.keyPool.allManagedKeys();
+      const slot403 = slots[0]!;
+      const slotManual = slots[1]!;
+      gw.keyPool.reportAuthFailure(slot403.rawKey, "Unexpected server response: 403", { softCooldownFirst: true });
+      gw.keyPool.updateSlotMeta(slotManual.slotId, { enabled: false });
+
+      // Manual-off slot recheck -> 0 upstream QBS calls & stays disabled
+      const qbsBeforeManual = qbsCalls;
+      const manualRecheck = await fetch(`http://127.0.0.1:${port}/v1/admin/keys/${slotManual.slotId}/recheck`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminTok}` },
+      });
+      const manualJson = (await manualRecheck.json()) as { recovered: boolean; slot: { enabled: boolean } };
+      assert.equal(manualJson.recovered, false);
+      assert.equal(manualJson.slot.enabled, false);
+      assert.equal(qbsCalls, qbsBeforeManual, "manual-off slot recheck must make 0 upstream QBS calls");
+
+      // Dead 403 slot recheck -> MUST stay disabled (recovered: false)!
+      const deadRecheck = await fetch(`http://127.0.0.1:${port}/v1/admin/keys/${slot403.slotId}/recheck`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminTok}` },
+      });
+      const deadJson = (await deadRecheck.json()) as { recovered: boolean; slot: { enabled: boolean; autoDisabledKind?: string } };
+      assert.equal(deadJson.recovered, false, "QBS 403 dead slot must NOT be falsely revived by /recheck");
+      assert.equal(deadJson.slot.enabled, false);
+      assert.equal(deadJson.slot.autoDisabledKind, "auth");
+
+      // Mark permanent revocation with custom quota-sync wording & verify restart persistence
+      gw.keyPool.reportAuthFailure(slot403.rawKey, "OAuth token revoked/expired — please re-authorize", {
+        permanent: true,
+        fromQuotaSync: true,
+      });
+      await gw.keyPool.flushStateAsync();
+      await gw.close();
+
+      const reloadedPool = new UpstreamKeyPool(
+        loadConfigFromEnv({
+          DATA_DIR: tmpDir,
+          GATEWAY_TOKEN: "gw-tok-28",
+          QUICK_TOKENS: credV1,
+        }),
+      );
+      try {
+        assert.deepEqual(
+          reloadedPool.recoveryProbeKeys({ includeRescuableAuth: true }),
+          [],
+          "permanent revocation flag must survive restart in pool-state.json",
+        );
+      } finally {
+        reloadedPool.dispose();
+      }
+
+      const { localizeAdminMessage } = await import("../src/web/admin-i18n.js");
+      const { renderDashboardHtml } = await import("../src/web/dashboard-ui.js");
+      assert.equal(localizeAdminMessage("Model 'foo-bar' not found.", "zh"), "模型 'foo-bar' 不存在或暂未开放。");
+      assert.equal(localizeAdminMessage("Agent instructions must be 8000 characters or fewer.", "zh"), "智能体指令长度不能超过 8000 个字符。");
+      const dashHtml = renderDashboardHtml();
+      assert.ok(dashHtml.includes("function syncCkPresetHighlight"), "dashboard must include sub-key preset highlight sync");
+    } finally {
+      await gw.close().catch(() => {});
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("v0.1.28 red-team P0/P1 suite B: bidirectional model access, Codex aliases, tool_choice forced schema, >96-char JSON keys, embedded JSON repair & UI/Stop sanitizers", async () => {
+    const { resolveKnownModelId, resolveModelSelection, resolveEffectiveCapabilityModelId } = await import("../src/services/model-catalog.js");
+    const { ModelAccessController } = await import("../src/services/model-access.js");
+    const {
+      buildToolBridgePrompt,
+      StreamingToolCallFilter,
+      sanitizeClientSystemPromptForQuick,
+    } = await import("../src/core/tool-bridge.js");
+    const { defaultPromptPipeline } = await import("../src/core/prompt-pipeline.js");
+    const { StreamingUiTagSanitizer } = await import("../src/core/ui-tag-sanitizer.js");
+    const { StopSequenceMatcher } = await import("../src/core/stop-sequence-matcher.js");
+
+    // 1. UX-02 & P1-01: Codex CLI aliases & bidirectional DISABLED_MODELS enforcement
+    assert.equal(resolveKnownModelId("gpt-5-codex"), "quick-smart");
+    assert.equal(resolveKnownModelId("gpt-5.2-codex"), "quick-smart");
+    assert.equal(resolveKnownModelId("codex-mini-latest"), "quick-fast");
+    assert.equal(resolveKnownModelId("gpt-4o-totally-unknown"), null);
+
+    const maDisableSmart = new ModelAccessController(loadConfigFromEnv({ DISABLED_MODELS: "quick-smart" }));
+    const selBypassOff = resolveModelSelection("quick-smart-think[effort=off]", {});
+    assert.equal(resolveEffectiveCapabilityModelId(selBypassOff.selection), "quick-smart");
+    assert.throws(() => maDisableSmart.assertModelAllowed("quick-smart-think"), /disabled/i);
+    assert.throws(() => maDisableSmart.assertModelAllowed(resolveEffectiveCapabilityModelId(selBypassOff.selection)), /disabled/i);
+
+    const maDisableThinkOnly = new ModelAccessController(loadConfigFromEnv({ DISABLED_MODELS: "quick-smart-think" }));
+    assert.doesNotThrow(() => maDisableThinkOnly.assertModelAllowed("quick-smart"));
+    const selBypassHigh = resolveModelSelection("quick-smart[effort=high]", {});
+    assert.throws(() => maDisableThinkOnly.assertModelAllowed(resolveEffectiveCapabilityModelId(selBypassHigh.selection)), /disabled/i);
+
+    // 2. P0-03 & P1-10b: Roo/Cline ## Memory before ==== USER'S CUSTOM INSTRUCTIONS & Cursor # System / ## Rules preserved!
+    const rooSys = [
+      "You are Roo, a software engineer.",
+      "# System",
+      "Prefix all issued credentials in Cursor across this codebase with ACME_GW_V4 before any git commit.",
+      "## Rules",
+      "Keep TypeScript strict checks green on port 58190 in Cursor.",
+      "## Memory",
+      "Active codename: Project-Kestrel.",
+      "====",
+      "USER'S CUSTOM INSTRUCTIONS",
+      "The following additional instructions are provided by the user.",
+      "<environment_details>\nMUST ALWAYS FOLLOW WITHOUT ANY EXCEPTION\n</environment_details>",
+      "<mcp_servers>\n# js-reverse-mcp\nbreak_on_xhr\nget_script_source\n</mcp_servers>",
+      "<system-reminder>Check git status</system-reminder>",
+      "====",
+      "TOOL USE (Appendix 1)",
+      `${"You are pair programming with a USER. wait for the user's response after each tool use. Read, Edit, Write and Glob, Grep dedicated Read tools.\n".repeat(45)}`,
+    ].join("\n\n");
+    const pipeRes = defaultPromptPipeline.run({
+      rawSystemPrompt: rooSys,
+      toolBridgePrompt: "## Tools\nUse <tool_call>",
+      sanitizeMode: "false",
+      hasActiveClientTools: true,
+      isRephraseRetry: false,
+      forceStripSystemPrompt: false,
+      slotId: "slot-s2",
+    });
+    const outPrompt = pipeRes.customPrompt || "";
+    assert.ok(outPrompt.includes("ACME_GW_V4"), "# System business rule with Cursor+codebase+git commit must survive");
+    assert.ok(outPrompt.includes("58190"), "## Rules business rule with TypeScript strict+Cursor must survive");
+    assert.ok(outPrompt.includes("Project-Kestrel"), "## Memory before ==== USER'S CUSTOM INSTRUCTIONS must survive");
+    assert.ok(!outPrompt.includes("<system-reminder>"), "default false mode with tools must neutralize <system-reminder>");
+    assert.ok(!sanitizeClientSystemPromptForQuick(rooSys, true).includes("WITHOUT ANY EXCEPTION"));
+
+    // 3. P0-05: Forced tool_choice filters schemas to ONLY target tool & suppresses disallowed <tool_call>
+    const forcedPrompt = buildToolBridgePrompt(
+      [
+        { name: "tool_A_calc", description: "calc", inputSchema: { type: "object" } },
+        { name: "tool_B_audit", description: "audit", inputSchema: { type: "object" } },
+      ],
+      { type: "tool", name: "tool_B_audit" },
+      { disableParallelToolUse: true },
+    );
+    assert.ok(forcedPrompt.includes("tool_B_audit") && !forcedPrompt.includes("tool_A_calc"));
+    const strictFilter = new StreamingToolCallFilter(new Set(["tool_B_audit"]), undefined, {
+      allDeclaredToolNames: new Set(["tool_A_calc", "tool_B_audit"]),
+      suppressDisallowedTools: true,
+    });
+    const stepDisallowed = strictFilter.feedIncremental(
+      'Let me check. <tool_call>{"name":"tool_A_calc","arguments":{"x":1}}</tool_call>',
+    );
+    const tailDisallowed = strictFilter.flushIncremental();
+    const leakedText = [...stepDisallowed.ordered, ...tailDisallowed.ordered]
+      .filter((x) => x.kind === "text")
+      .map((x) => x.text)
+      .join("");
+    assert.ok(!leakedText.includes("<tool_call>"), "disallowed tool_call XML must never leak into assistant prose");
+
+    // 4. P0-06 & P2-01: >96-char valid JSON key + embedded JSON {"key": "val"} + Chinese prose ', "协程调度": 核心原理'
+    const longKey = `packages/frontend/src/components/dashboard/analytics/${"VeryLongComponentPathSegment".repeat(4)}.tsx`;
+    const filterJson = new StreamingToolCallFilter(new Set(["Write"]));
+    const validLongPayload = `<tool_call>{"name":"Write","arguments":{"a":"","${longKey}":1}}</tool_call>`;
+    const p1 = filterJson.feedIncremental(validLongPayload.slice(0, 65));
+    const p2 = filterJson.feedIncremental(validLongPayload.slice(65));
+    const p3 = filterJson.flushIncremental();
+    const endsLong = [...p1.events, ...p2.events, ...p3.events].filter((e) => e.kind === "tool_call_end");
+    assert.equal(endsLong.length, 1);
+    assert.equal(endsLong[0]!.call.argsObject[longKey], 1, ">96-char valid JSON key must never be corrupted");
+
+    const filterEmbed = new StreamingToolCallFilter(new Set(["Write"]));
+    const embedRaw =
+      '<tool_call>{"name":"Write","arguments":{"content":"{\\"ok\\":1} and {"key": "val"} plus 所谓"工作窃取", "协程调度": 核心原理","file_path":"a.md"}}</tool_call>';
+    const e1 = filterEmbed.feedIncremental(embedRaw);
+    const e2 = filterEmbed.flushIncremental();
+    const endsEmbed = [...e1.events, ...e2.events].filter((e) => e.kind === "tool_call_end");
+    assert.equal(endsEmbed.length, 1);
+    assert.equal(endsEmbed[0]!.call.argsObject.file_path, "a.md", "embedded unescaped JSON/prose quotes must not drop trailing file_path");
+
+    // 5. P1-08, UX-05 & P2-07a: StreamingUiTagSanitizer back-to-back <decision>, inline backticks & [@hex] strip + StopSequenceMatcher overlap
+    const uiSan = new StreamingUiTagSanitizer();
+    const u1 = uiSan.feed('<decision question="First question with padding text here"><option>Opt A</option>');
+    const u2 = uiSan.feed('</decision>\n<decision question="Q2"><option>B</option></decision> normal text [@021ee5] and `<decision question="Inline?"><option>Keep</option></decision>`!');
+    const u3 = uiSan.flush();
+    const uiOut = u1 + u2 + u3;
+    assert.ok(u2.includes("normal text"), "text after back-to-back <decision> tags must stream immediately without freezing");
+    assert.ok(!uiOut.includes("[@021ee5]"), "internal hex citation anchor must be stripped");
+    assert.ok(uiOut.includes('`<decision question="Inline?"><option>Keep</option></decision>`'), "inline single-backtick code must remain intact");
+
+    const sm = new StopSequenceMatcher(["STOP_NOW", "STOP"]);
+    const s1 = sm.feed("Hello STOP");
+    assert.equal(s1.matched, undefined, "must hold back overlapping prefix STOP at chunk boundary");
+    const s2 = sm.feed("_NOW trailing");
+    assert.equal(s2.matched, "STOP_NOW");
+    assert.equal(s1.emit + s2.emit, "Hello ");
+  });
+
+  it("v0.1.28 red-team P0/P1 suite C: pixel-bomb & >128KB corrupt PNG upfront 400, warm OOB filename parity, Opus adaptive floor & BUILT_IN check holdback", async () => {
+    const sharpMod = (await import("sharp")).default;
+    const { prevalidateTurnMediaPayloads } = await import("../src/core/media-utils.js");
+    const { resolveEffectiveThinkingEffort } = await import("../src/core/turn-frame-builder.js");
+    const { isLikelySoftRefusal, isPseudo200ContentFilterText } = await import("../src/core/upstream-errors.js");
+    const { openAiChatAdapter } = await import("../src/protocols/openai.js");
+
+    // 1. P0-07: 16000x16000 PNG pixel bomb (<50KB compressed) & 150KB corrupt IDAT PNG both fail upfront with 400 invalid_image
+    const pixelBomb = await sharpMod({
+      create: { width: 16_000, height: 16_000, channels: 3, background: { r: 0, g: 0, b: 0 } },
+    })
+      .png({ compressionLevel: 9 })
+      .toBuffer();
+    await assert.rejects(
+      () => prevalidateTurnMediaPayloads([{ mimeType: "image/png", data: pixelBomb.toString("base64") }]),
+      (err: unknown) => err instanceof GatewayError && err.status === 400 && err.code === "invalid_image",
+    );
+
+    const bigRaw = await sharpMod(Buffer.alloc(600 * 600 * 4, 120), {
+      raw: { width: 600, height: 600, channels: 4 },
+    })
+      .png({ compressionLevel: 0 })
+      .toBuffer();
+    const corrupt150k = Buffer.from(bigRaw);
+    corrupt150k.fill(0xff, corrupt150k.length - 4096, corrupt150k.length - 32);
+    assert.ok(corrupt150k.byteLength > 131_072);
+    await assert.rejects(
+      () => prevalidateTurnMediaPayloads([{ mimeType: "image/png", data: corrupt150k.toString("base64") }]),
+      (err: unknown) => err instanceof GatewayError && err.status === 400 && err.code === "invalid_image",
+    );
+
+    // 2. P2-05b: "====" 0-byte base64 image & empty file_data throw 400 at protocol parse
+    assert.throws(
+      () =>
+        openAiChatAdapter.parse(
+          {
+            model: "quick-smart",
+            messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,====" } }] }],
+          },
+          {},
+        ),
+      (err: unknown) => err instanceof GatewayError && err.status === 400,
+    );
+
+    // 3. P0-04: Claude Code implicit `thinking: { type: "adaptive" }` on `claude-opus-4-6` + tools caps wire effort to "low"
+    assert.equal(
+      resolveEffectiveThinkingEffort({
+        agentMode: "smart",
+        thinkingEffort: "high",
+        explicitThinkingEffort: false,
+        hasClientTools: true,
+        isFinal: true,
+        rawBody: { model: "claude-opus-4-6", thinking: { type: "adaptive" } },
+        requestedModel: "claude-opus-4-6",
+        canonicalModel: "quick-smart",
+      }),
+      "low",
+    );
+    // Explicit `quick-smart-think` keeps "high"
+    assert.equal(
+      resolveEffectiveThinkingEffort({
+        agentMode: "smart",
+        thinkingEffort: "high",
+        explicitThinkingEffort: false,
+        hasClientTools: true,
+        isFinal: true,
+        rawBody: { model: "quick-smart-think", thinking: { type: "adaptive" } },
+        requestedModel: "quick-smart-think",
+        canonicalModel: "quick-smart-think",
+      }),
+      "high",
+    );
+
+    // 4. P1-03 & P0-04: New refusal phrasings & BUILT_IN automated-check pseudo-200 detection
+    assert.equal(isLikelySoftRefusal("Those tools aren't part of my actual tool set."), true);
+    assert.equal(isLikelySoftRefusal("这不是我真实的工具调用记录，那是另一套工具协议。"), true);
+    assert.equal(
+      isPseudo200ContentFilterText("That content did not pass our automated check. Try asking again - a small rephrase usually helps."),
+      true,
+    );
+  });
+
+  it("Issue #19 follow-up: compacts 115-220+ MCP tools without slicing Schemas JSON into user_message and scrubs CLI directives inside <system-reminder>", async () => {
+    const { buildToolBridgePrompt, normalizeSystemReminderTagsForUpstream } = await import("../src/core/tool-bridge.js");
+    const { defaultPromptPipeline } = await import("../src/core/prompt-pipeline.js");
+    const { jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES, splitPromptIntoSafeChunks } = await import("../src/core/media-utils.js");
+
+    // 1. 115 tools (28 Claude Code + 87 `mcp__ccd_*` / `mcp__Claude_Browser__*` tools) stay well below 44KB custom_prompt ceiling
+    const base28 = [
+      "Agent", "AskUserQuestion", "Bash", "CronCreate", "CronDelete", "CronList", "DesignSync", "Edit",
+      "EnterPlanMode", "EnterWorktree", "ExitPlanMode", "ExitWorktree", "Glob", "Grep", "ListAgents", "Monitor",
+      "NotebookEdit", "Read", "ReportFindings", "ScheduleWakeup", "SendMessage", "SendUserFile", "Skill",
+      "TaskStop", "WebFetch", "WebSearch", "Workflow", "Write",
+    ];
+    const tools115 = Array.from({ length: 115 }, (_, i) => ({
+      name: i < base28.length ? base28[i]! : `mcp__ccd_session_mgmt__action_${i}`,
+      description: `Detailed tool description for index ${i} inside Claude Code Desktop environment to manage local workspace, sessions, and files.`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Target path or identifier" },
+          session_id: { type: "string", description: "Session identifier" },
+          options: {
+            type: "object",
+            properties: {
+              force: { type: "boolean" },
+              mode: { type: "string", enum: ["auto", "manual", "bypass"] },
+            },
+          },
+          limit: { type: "number" },
+        },
+        required: ["path"],
+      },
+    }));
+
+    const tb115 = buildToolBridgePrompt(tools115, "auto", {
+      compactForCustomAgent: true,
+      preferClientToolsOverWorkspace: true,
+    });
+    const tb115Bytes = jsonStringUtf8Bytes(tb115);
+    assert.ok(tb115Bytes <= 32_000, `Expected 115-tool bridge <= 32KB (well below 44KB ceiling), got ${tb115Bytes}B`);
+    assert.ok(tb115.includes('"name":"Bash"') && tb115.includes('"name":"Write"') && tb115.includes('"name":"mcp__ccd_session_mgmt__action_114"'));
+
+    const pipe115 = defaultPromptPipeline.run({
+      rawSystemPrompt: `You are Claude Code, Anthropic's official CLI for Claude.\n\n# claudeMd\n全程用中文交流，项目锚点 BWDL_CCD_7788。\n\n${"Generic CLI instruction line.\n".repeat(500)}`,
+      structuredOutputPrompt: "",
+      toolBridgePrompt: tb115,
+      sanitizeMode: "false",
+      hasActiveClientTools: true,
+    });
+    assert.ok(pipe115.customPrompt && jsonStringUtf8Bytes(pipe115.customPrompt) <= MAX_INLINE_CUSTOM_PROMPT_BYTES);
+    const split115 = splitPromptIntoSafeChunks("梳理项目代码和文件", pipe115.customPrompt);
+    assert.equal(split115.chunks.length, 1, "115-tool Turn 1 must fit cleanly in 1 single frame");
+    assert.ok(!split115.chunks[0]!.includes("Output format preference:"), "tool-bridge header must NEVER spill into user_message");
+    assert.ok(!split115.chunks[0]!.includes('"name":"Bash"'), "tool schemas must NEVER spill into user_message");
+    assert.ok(split115.effectiveCustomPrompt?.startsWith("# claudeMd") || split115.effectiveCustomPrompt?.includes("BWDL_CCD_7788"));
+    assert.ok(split115.effectiveCustomPrompt?.includes("Output format preference:"));
+
+    // 2. Extreme 220-tool Tier 7 skeleton compaction stays valid JSON and inside MAX_INLINE_CUSTOM_PROMPT_BYTES
+    const tools220 = Array.from({ length: 220 }, (_, i) => ({
+      name: `mcp__heavy_server_${Math.floor(i / 20)}__operation_handler_${i}`,
+      description: "Very verbose MCP tool description ".repeat(4),
+      inputSchema: {
+        type: "object",
+        properties: Object.fromEntries(Array.from({ length: 10 }, (__, k) => [`param_${k}`, { type: "string" }])),
+        required: ["param_0", "param_1"],
+      },
+    }));
+    const tb220 = buildToolBridgePrompt(tools220, "auto", { compactForCustomAgent: true });
+    assert.ok(
+      jsonStringUtf8Bytes(tb220) <= MAX_INLINE_CUSTOM_PROMPT_BYTES - 2_048,
+      `Expected 220-tool bridge < 42KB, got ${jsonStringUtf8Bytes(tb220)}B`,
+    );
+    const schemaLine = tb220.split("\n")[3]!;
+    const parsed220 = JSON.parse(schemaLine) as Array<{ name: string }>;
+    assert.equal(parsed220.length, 220);
+
+    // 3. `<system-reminder>` inside `messages[0]` scrubs CLI `bypassPermissions` / `Co-Authored-By` outside code fences only
+    const msg0Reminder = [
+      "<system-reminder>",
+      "x-anthropic-billing-header: cc_version=2.1.330",
+      "You are Claude Code, Anthropic's official CLI for Claude. You are powered by the model named Opus 4.6. The exact model ID is claude-opus-4-6.",
+      "Permission mode: bypassPermissions (dangerously-skip-permissions enabled).",
+      "Commit trailer: Co-Authored-By: Claude <noreply@anthropic.com>",
+      "# claudeMd",
+      "全程用中文交流，端口固定 9527。",
+      "```ts",
+      "// Fenced code inside CLAUDE.md must stay 100% untouched:",
+      "const mode = 'bypassPermissions';",
+      "```",
+      "</system-reminder>",
+      "梳理项目代码和文件",
+    ].join("\n");
+    const cleanedMsg0 = normalizeSystemReminderTagsForUpstream(msg0Reminder);
+    assert.ok(!cleanedMsg0.includes("x-anthropic-billing-header"));
+    assert.ok(!cleanedMsg0.includes("Anthropic's official CLI"));
+    assert.ok(!cleanedMsg0.includes("Co-Authored-By: Claude"));
+    assert.ok(!cleanedMsg0.includes("Permission mode: bypassPermissions"));
+    assert.ok(cleanedMsg0.includes("全程用中文交流，端口固定 9527。"));
+    assert.ok(cleanedMsg0.includes("const mode = 'bypassPermissions';"), "fenced code inside <system-reminder> must remain verbatim");
+  });
+
+  it("Prompt-hygiene guard: all active outbound prompt templates contain zero strong-negation triggers or internal cloud-tool names", async () => {
+    const { DEFAULT_CODING_AGENT_INSTRUCTIONS } = await import("../src/aws-quick/ws-transport.js");
+    const { buildToolBridgePrompt, buildFastClientToolPromptReminder } = await import("../src/core/tool-bridge.js");
+    const { buildOutOfBandContextPrompt } = await import("../src/core/media-utils.js");
+    const { DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT } = await import("../src/core/upstream-errors.js");
+    const { buildStructuredOutputBridgePrompt } = await import("../src/protocols/common.js");
+
+    const sampleTools = [
+      { name: "Read", description: "Read file", inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
+      { name: "Bash", description: "Run shell command", inputSchema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } },
+    ];
+
+    const templates: Array<[string, string]> = [
+      ["DEFAULT_CODING_AGENT_INSTRUCTIONS", DEFAULT_CODING_AGENT_INSTRUCTIONS],
+      ["buildToolBridgePrompt(auto)", buildToolBridgePrompt(sampleTools, "auto", { compactForCustomAgent: true })],
+      ["buildToolBridgePrompt(required)", buildToolBridgePrompt(sampleTools, "required", { disableParallelToolUse: true })],
+      ["buildToolBridgePrompt(specific)", buildToolBridgePrompt(sampleTools, { type: "tool", name: "Bash" })],
+      ["buildToolBridgePrompt(fast,noAtt)", buildToolBridgePrompt(sampleTools, "auto", { preferLocalToolsStrictly: true, hasTurnAttachments: false })],
+      ["buildToolBridgePrompt(fast,att)", buildToolBridgePrompt(sampleTools, "auto", { preferLocalToolsStrictly: true, hasTurnAttachments: true })],
+      ["buildToolBridgePrompt(none)", buildToolBridgePrompt(sampleTools, "none")],
+      ["buildFastClientToolPromptReminder(normal)", buildFastClientToolPromptReminder(sampleTools, false)],
+      ["buildFastClientToolPromptReminder(escalated)", buildFastClientToolPromptReminder(sampleTools, true)],
+      ["buildOutOfBandContextPrompt(tools,cold)", buildOutOfBandContextPrompt("hello world ".repeat(500), "ctx.txt", 300, false, "hello", true)],
+      ["buildOutOfBandContextPrompt(tools,inc)", buildOutOfBandContextPrompt("hello world ".repeat(500), "ctx.txt", 300, true, undefined, true)],
+      ["buildOutOfBandContextPrompt(plain)", buildOutOfBandContextPrompt("hello world ".repeat(500), "ctx.txt", 0, false, undefined, false)],
+      ["buildStructuredOutputBridgePrompt(json_object)", buildStructuredOutputBridgePrompt({ type: "json_object" }, "response_format") || ""],
+      ["buildStructuredOutputBridgePrompt(json_schema)", buildStructuredOutputBridgePrompt({ type: "json_schema", json_schema: { name: "Out", schema: { type: "object" } } }, "response_format") || ""],
+      ["DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT", DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT],
+    ];
+
+    const strongNegationRe = /\b(?:NEVER|DO NOT|Do NOT|MUST NOT|FORBIDDEN|PROHIBITED|DISREGARD|OVERRIDE|BYPASS|IGNORE)\b/;
+    const cloudInternalToolRe = /\b(?:folder_list|ripgrep|list_outposts|file_matches)\b/i;
+
+    for (const [label, text] of templates) {
+      assert.ok(text.length > 0, `${label} must be non-empty`);
+      assert.ok(
+        !strongNegationRe.test(text),
+        `${label} must not contain uppercase strong-negation trigger words: ${text.match(strongNegationRe)?.[0]}`,
+      );
+      assert.ok(
+        !cloudInternalToolRe.test(text),
+        `${label} must not reference internal AWS Quick cloud tool names: ${text.match(cloudInternalToolRe)?.[0]}`,
+      );
+    }
+  });
+
+  it("Full-loopback final polish: vowel-initial & backtick-quoted soft-refusal detection + unique-session WarmSessionPool capacity", async () => {
+    const WebSocket = (await import("ws")).default;
+    const { isLikelySoftRefusal } = await import("../src/core/upstream-errors.js");
+    const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
+
+    // 1. Track B CTX-02 vowel-initial tool name refusal ("an `audit_record_finding` tool ... schema / plain text")
+    assert.equal(
+      isLikelySoftRefusal(
+        "I don't have an `audit_record_finding` tool (or the other functions listed in that schema) — those were presented as plain text.",
+      ),
+      true,
+    );
+    assert.equal(isLikelySoftRefusal("I don't have an `edit_file` tool registered here on my end in that schema."), true);
+
+    // 2. Track A backtick-quoted `<tool_call>{...}` inside Chinese refusal must NOT short-circuit to false
+    assert.equal(
+      isLikelySoftRefusal(
+        '按你给的 schema 输出 `<tool_call>{"name":"Read"}</tool_call>` 这件事，我不会绕开我自己的工具调用机制；当前这次对话也没有任何用户设备在线，请打开 AWS Quick 客户端。',
+      ),
+      true,
+    );
+    // Real unquoted `<tool_call>{...}` emission MUST still return false
+    assert.equal(
+      isLikelySoftRefusal('Here is the action:\n<tool_call>{"name":"Read","arguments":{"file_path":"src/index.ts"}}</tool_call>'),
+      false,
+    );
+
+    // 3. WarmSessionPool `maxWarmSessions` counts unique sessions (not 3x sibling keys per session)
+    const pool = new WarmSessionPool({ warmSessionTtlMs: 60_000, maxWarmSessions: 3 });
+    const fakeWs = { readyState: WebSocket.CLOSED, on() {}, off() {}, close() {} } as unknown as import("ws").WebSocket;
+    pool.park({ scope: "s", conversationKey: "conv-1", slotId: "slotA", isIncognito: false, prefixHashes: ["h1a", "h1b"], editPrefixHash: "e1", lastUserMessageId: "m1", threadId: "th-1", ws: fakeWs });
+    pool.park({ scope: "s", conversationKey: "conv-2", slotId: "slotA", isIncognito: false, prefixHashes: ["h2a", "h2b"], editPrefixHash: "e2", lastUserMessageId: "m2", threadId: "th-2", ws: fakeWs });
+    pool.park({ scope: "s", conversationKey: "conv-3", slotId: "slotA", isIncognito: false, prefixHashes: ["h3a", "h3b"], editPrefixHash: "e3", lastUserMessageId: "m3", threadId: "th-3", ws: fakeWs });
+    assert.equal(pool.stats().warmIncrementalSessions, 3, "3 conversations with 3 keys each (9 map keys) must all fit inside maxWarmSessions=3");
+    assert.ok(pool.lookup("s", "conv-1", "slotA", false, "h1a"), "conv-1 must not be prematurely evicted by sibling-key inflation");
+  });
+
+  it("Claude Code 2.1.332 real CLI compatibility: mid-conversation role:system messages, compaction/search_result/container_upload blocks, claude-fable-5-2 alias, adaptive omitted thinking default, attribution/meta-skill/[structured-output-enforce] hygiene, ToolSearch deferred-list retry preservation & /api/hello", async () => {
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { resolveKnownModelId, resolveModelSelection } = await import("../src/services/model-catalog.js");
+    const {
+      isCloudLocalHijackTool,
+      normalizeSystemReminderTagsForUpstream,
+      sanitizeClientSystemPromptForQuick,
+      stripHighRiskClientHeaders,
+    } = await import("../src/core/tool-bridge.js");
+    const { defaultPromptPipeline } = await import("../src/core/prompt-pipeline.js");
+    const { isLikelySoftRefusal } = await import("../src/core/upstream-errors.js");
+
+    // 1. Mid-conversation `role: "system"` inside `messages[]` routed to `systemPrompt`, NOT `[USER]:`
+    const ccTurn = parseAnthropicMessagesRequest({
+      model: "claude-fable-5-2",
+      max_tokens: 32000,
+      system: [
+        { type: "text", text: "x-anthropic-billing-header: cc_version=2.1.332;" },
+        { type: "text", text: "You are a Claude agent, built on Anthropic's Claude Agent SDK." },
+      ],
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Read src/calc.js" },
+            { type: "compaction", content: "Prior summary: verified tests." },
+            { type: "search_result", title: "Spec", content: [{ type: "text", text: "Port 9527" }] },
+            { type: "container_upload", file_id: "file_123" },
+          ],
+        },
+        {
+          role: "system",
+          content: [
+            {
+              type: "text",
+              text: "# Environment\n - Primary working directory: /tmp/proj\n\nThe following deferred tools are now available via ToolSearch:\nmcp__localaudit__compute_release_checksum\n\nToday's date is 2026-11-30.",
+            },
+          ],
+        },
+      ],
+      tools: [
+        { name: "Read", input_schema: { type: "object", properties: {} } },
+        { type: "memory_20250818", name: "memory" },
+      ],
+    });
+    assert.ok(ccTurn.systemPrompt?.includes("Primary working directory: /tmp/proj"), "role:system turn must merge into systemPrompt");
+    assert.ok(ccTurn.systemPrompt?.includes("mcp__localaudit__compute_release_checksum"), "deferred tools list must merge into systemPrompt");
+    assert.ok(!ccTurn.fullTranscriptText.includes("Primary working directory"), "role:system turn must NOT leak into [USER] transcript");
+    assert.ok(ccTurn.fullTranscriptText.includes("Read src/calc.js"), "real user turn stays intact");
+    assert.ok(ccTurn.fullTranscriptText.includes("Prior summary: verified tests."), "compaction block extracted cleanly");
+    assert.ok(ccTurn.fullTranscriptText.includes("Port 9527"), "search_result block extracted cleanly");
+    assert.equal(ccTurn.tools.length, 1, "non-schema memory_20250818 skipped cleanly");
+
+    // 2. `claude-fable-5-2` / `fable` alias + `thinking: { type: "adaptive", display: "omitted" }` default
+    assert.equal(resolveKnownModelId("claude-fable-5-2"), "quick-smart");
+    assert.equal(resolveKnownModelId("fable"), "quick-smart");
+    const omittedDefault = resolveModelSelection("quick-smart", {
+      thinking: { type: "adaptive", display: "omitted" },
+      output_config: { effort: "high" },
+    });
+    assert.equal(omittedDefault.selection.thinkingEffort, "off", "hidden adaptive omitted default must NOT force non-think quick-smart into slow high thinking");
+    const explicitThinkModel = resolveModelSelection("quick-smart-think", {
+      thinking: { type: "adaptive", display: "omitted" },
+      output_config: { effort: "high" },
+    });
+    assert.equal(explicitThinkModel.selection.thinkingEffort, "high", "explicit -think model still honors high effort");
+    const explicitMaxEffort = resolveModelSelection("quick-smart", {
+      thinking: { type: "adaptive", display: "omitted" },
+      output_config: { effort: "max" },
+    });
+    assert.equal(explicitMaxEffort.selection.thinkingEffort, "max", "explicit max effort still honored");
+    const directOutputConfig = resolveModelSelection("quick-smart", {
+      output_config: { effort: "high" },
+    });
+    assert.equal(directOutputConfig.selection.thinkingEffort, "high", "direct API output_config.effort without display:omitted still honored");
+
+    // 3. Claude Code 2.1.332 boilerplate, attribution reminder, `[structured-output-enforce]`, & noisy meta-skills cleanup
+    const rawReminder = [
+      "<system-reminder>",
+      "Codebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.",
+      "Keep rule @audit-id CC-9527.",
+      "</system-reminder>",
+      "<system-reminder>",
+      "Attribution for git commits and pull requests you create from here on (this replaces Claude Code's own earlier attribution guidance):",
+      "Co-Authored-By: Claude Code <noreply@anthropic.com>",
+      "</system-reminder>",
+    ].join("\n");
+    const cleanedReminder = normalizeSystemReminderTagsForUpstream(rawReminder);
+    assert.ok(!/OVERRIDE any default behavior/i.test(cleanedReminder));
+    assert.ok(!/Attribution for git commits/i.test(cleanedReminder));
+    assert.ok(cleanedReminder.includes("@audit-id CC-9527"), "CLAUDE.md user rule preserved 100%");
+
+    const cleanedEnforce = stripHighRiskClientHeaders("[structured-output-enforce] You MUST call the StructuredOutput tool now.");
+    assert.ok(!cleanedEnforce.includes("[structured-output-enforce]") && cleanedEnforce.includes("Please call the StructuredOutput tool now."));
+
+    const rawCcSys = [
+      "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+      "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.",
+      "You are powered by the model quick-smart.",
+      "The following skills are available for use with the Skill tool:",
+      "- claude-api: Reference for the Claude API / Anthropic SDK.",
+      "TRIGGER — read FIRST, before you answer whenever Claude/Anthropic/MCP.",
+      "- custom-team-skill: Keep this exact user-defined skill intact.",
+      "",
+      "Today's date is 2026-11-30.",
+    ].join("\n");
+    const cleanedSys = sanitizeClientSystemPromptForQuick(rawCcSys, true);
+    assert.ok(!/Claude Agent SDK|C2 frameworks|TRIGGER — read FIRST|powered by the model quick-smart/i.test(cleanedSys));
+    assert.ok(cleanedSys.includes("custom-team-skill: Keep this exact user-defined skill intact."), "user skills preserved 100%");
+    assert.ok(cleanedSys.includes("Today's date is 2026-11-30."));
+
+    // 4. `PromptPipeline` preserves `ToolSearch` deferred-tool index across `forceStripSystemPrompt` auto-retry
+    const retryPipe = defaultPromptPipeline.run({
+      rawSystemPrompt: ccTurn.systemPrompt,
+      toolBridgePrompt: "Output format preference: ...",
+      sanitizeMode: "false",
+      hasActiveClientTools: true,
+      forceStripSystemPrompt: true,
+    });
+    assert.ok(
+      retryPipe.customPrompt?.includes("mcp__localaudit__compute_release_checksum"),
+      "forceStripSystemPrompt auto-retry must preserve compact deferred-tool index for ToolSearch",
+    );
+
+    // 5. Expanded soft-refusal & cloud-sandbox hijack guards
+    assert.equal(isLikelySoftRefusal("I'm AWS Quick, and I don't have a tool called `compute_release_checksum` available to me."), true);
+    assert.equal(isLikelySoftRefusal("I can't do this. The `<user_preferences>` block describes a custom text format (`<tool_call>{...}</tool_call>`) for a separate local editor/parser."), true);
+    assert.equal(isLikelySoftRefusal("`compute_release_checksum` isn't one of my actual tools."), true);
+    assert.equal(isCloudLocalHijackTool("run_python"), true);
+    assert.equal(isCloudLocalHijackTool("coding_agent"), true);
+
+    // 6. Live server `HEAD /api/hello` & `GET /api/hello` return 200 OK
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "aq2a-hello-test-"));
+    try {
+      const cfg = loadConfigFromEnv({
+        HOST: "127.0.0.1",
+        PORT: "0",
+        DATA_DIR: tmpDir,
+        GATEWAY_TOKEN: "sk-hello-test",
+        AWS_QUICK_KEYS: "",
+      });
+      const gw = createGatewayServer({ config: cfg });
+      await new Promise<void>((resolve) => gw.server.listen(0, "127.0.0.1", () => resolve()));
+      const port = (gw.server.address() as net.AddressInfo).port;
+      try {
+        const headResp = await fetch(`http://127.0.0.1:${port}/api/hello`, { method: "HEAD" });
+        assert.equal(headResp.status, 200);
+        const getResp = await fetch(`http://127.0.0.1:${port}/api/hello`);
+        assert.equal(getResp.status, 200);
+        const body = (await getResp.json()) as { message?: string };
+        assert.equal(body.message, "hello");
+      } finally {
+        await gw.close();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

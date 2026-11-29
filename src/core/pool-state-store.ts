@@ -93,10 +93,16 @@ function sanitizeAutoDisabledRecord(raw: unknown): Record<string, AutoDisabledSt
     const resetAtMs = typeof v.resetAtMs === "number" && Number.isFinite(v.resetAtMs) && v.resetAtMs > 0
       ? Math.floor(v.resetAtMs)
       : undefined;
+    const authFailureCategory =
+      v.authFailureCategory === "account_suspended" || v.authFailureCategory === "token_revoked"
+        ? v.authFailureCategory
+        : undefined;
     out[k] = {
       kind,
       reason: typeof v.reason === "string" ? v.reason : "",
       ...(resetAtMs ? { resetAtMs } : {}),
+      ...(v.permanent === true ? { permanent: true } : {}),
+      ...(authFailureCategory ? { authFailureCategory } : {}),
     };
   }
   return out;

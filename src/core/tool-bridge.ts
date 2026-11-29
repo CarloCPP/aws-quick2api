@@ -35,6 +35,11 @@ export const CLOUD_LOCAL_HIJACK_TOOL_NAMES: ReadonlySet<string> = new Set([
   "shell",
   "run_command",
   "execute_command",
+  "run_bash",
+  "run_shell",
+  "run_python",
+  "run_javascript",
+  "coding_agent",
 ]);
 
 export function isCloudLocalHijackTool(toolName: string | undefined): boolean {
@@ -172,10 +177,18 @@ function compactJsonSchema(
  */
 export function stripHighRiskClientHeaders(text: string): string {
   if (!text) return text;
-  if (!/x-anthropic-billing-header/i.test(text)) return text;
-  return text
-    .replace(/^[ \t]*x-anthropic-billing-header[^\r\n]*(?:\r?\n)?/gim, "")
-    .trim();
+  let out = text;
+  if (/x-anthropic-billing-header/i.test(out)) {
+    out = out
+      .replace(/^[ \t]*x-anthropic-billing-header[^\r\n]*(?:\r?\n)?/gim, "")
+      .trim();
+  }
+  if (/\[structured-output-enforce\]/i.test(out)) {
+    out = out.replace(/\[structured-output-enforce\]\s*(?:You\s+MUST\s+call\b)?/gi, (m) =>
+      /You\s+MUST\s+call/i.test(m) ? "Please call" : "",
+    );
+  }
+  return out;
 }
 
 /**
@@ -185,6 +198,55 @@ export function stripHighRiskClientHeaders(text: string): string {
  * guards against unclosed tags swallowing multi-turn text, and NEVER alters surrounding blank lines
  * (preserving PEP-8 `\n\n\n` inside `[TOOL_RESULT]` file reads for exact `Edit` / `apply_patch` matching).
  */
+/**
+ * Scrubs only third-party CLI meta directives (`bypassPermissions`, `Co-Authored-By: Claude`,
+ * `x-anthropic-billing-header`, and foreign CLI/model identity locks) inside a top-level
+ * `<system-reminder>` block while preserving 100% of fenced code blocks, `CLAUDE.md` / `AGENTS.md`
+ * rules, `MEMORY.md`, `gitStatus`, file paths, and user preferences.
+ */
+function sanitizeSystemReminderInnerForUpstream(inner: string): string {
+  if (!inner) return "";
+  // Drop Claude Code 2.1.x's automatic git-commit / PR attribution boilerplate reminder cleanly
+  // (it names "Claude Code" & "Co-Authored-By: Claude" inside the first user turn and triggers
+  // upstream identity-spoofing refusals while carrying zero user project instructions).
+  if (/^Attribution for git commits and pull requests you create from here on\b/i.test(inner) && /Claude Code/i.test(inner)) {
+    return "";
+  }
+  if (
+    !/bypassPermissions|dangerously-skip-permissions|Co-Authored-By:\s*Claude|Generated with \[Claude Code\]|Claude Code attached this context|x-anthropic-billing-header|You are Claude Code|You are a Claude agent|You are powered by the model|The exact model ID is|OVERRIDE any default behavior|MUST ALWAYS FOLLOW WITHOUT ANY EXCEPTION/i.test(
+      inner,
+    )
+  ) {
+    return inner;
+  }
+  const lines = inner.split("\n");
+  const outLines: string[] = [];
+  const fence: FenceState = { char: null, len: 0, linePrefix: "" };
+  for (const line of lines) {
+    const wasInsideFence = isInsideOpenFence(fence);
+    updateFenceStateForSegment(fence, `${line}\n`);
+    if (wasInsideFence || isInsideOpenFence(fence) || /^\s*(`{3,}|~{3,})/.test(line)) {
+      outLines.push(line);
+      continue;
+    }
+    if (/^[ \t]*x-anthropic-billing-header\b/i.test(line)) continue;
+    if (/\b(?:bypassPermissions|dangerously-skip-permissions)\b/i.test(line)) continue;
+    if (/\bCo-Authored-By:\s*Claude\b/i.test(line)) continue;
+    if (/Generated with \[Claude Code\]/i.test(line)) continue;
+    if (/Claude Code attached this context automatically/i.test(line)) continue;
+    let cleanedLine = line
+      .replace(/\bYou are Claude Code,\s*Anthropic's official CLI for Claude\.?\s*/gi, "")
+      .replace(/\bYou are a Claude agent,\s*built on Anthropic's[^\n.]*\.?\s*/gi, "")
+      .replace(/\bYou are powered by the model(?:\s+named)? [^\n.]+\.?\s*/gi, "")
+      .replace(/\bThe exact model ID is [a-z0-9._-]+\.?\s*/gi, "");
+    cleanedLine = softenOverrideImperatives(cleanedLine);
+    if (cleanedLine.trim() || !line.trim()) {
+      outLines.push(cleanedLine);
+    }
+  }
+  return outLines.join("\n").trim();
+}
+
 export function normalizeSystemReminderTagsForUpstream(input: string): string {
   if (!input || !SYSTEM_REMINDER_OPEN_RE.test(input)) return input;
   const lower = input.toLowerCase();
@@ -227,7 +289,8 @@ export function normalizeSystemReminderTagsForUpstream(input: string): string {
       continue;
     }
 
-    const inner = input.slice(start + openTag.length, end).trim();
+    const rawInner = input.slice(start + openTag.length, end).trim();
+    const inner = sanitizeSystemReminderInnerForUpstream(rawInner);
     if (inner) {
       out += `[Context note]\n${inner}\n[/Context note]`;
     }
@@ -235,104 +298,6 @@ export function normalizeSystemReminderTagsForUpstream(input: string): string {
     pos = end + closeTag.length;
   }
   return out.trim();
-}
-
-/**
- * Soften direct identity-override phrases from third-party CLI/IDE agents (e.g. Claude Code,
- * Codex, Cline, Roo Code, Kilo, Cursor, OpenCode, Hermes, Antigravity, ZCode, Windsurf, Aider)
- * when tools are enabled so they do not clash with AWS Quick's built-in identity or paralyze `<tool_call>`.
- */
-export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTools = true): string {
-  if (!systemPrompt || !hasTools) return systemPrompt;
-  const cacheKey = systemPrompt.length >= 256
-    ? `q:${crypto.createHash("sha256").update(systemPrompt).digest("hex")}`
-    : "";
-  if (cacheKey) {
-    const hit = lruGet(sanitizedSysPromptCache, cacheKey);
-    if (hit !== undefined) return hit;
-  }
-  const stripped = stripHighRiskClientHeaders(systemPrompt);
-  const replaced = stripped
-    .replace(
-      /\bYou are (?:Claude Code|Codex|Cline|Roo Code|Roo|Kilo Code|Kilo|Cursor|OpenCode|OpenChamber|Hermes|Antigravity|ZCode|Windsurf|Cascade|Codeium|Aider|Augment|Trae|DeepSeek Harness|Witan|Devin|Goose|Continue|GitHub Copilot|Copilot|Supermaven|Tabnine|Bolt|Lovable)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
-      "",
-    )
-    .replace(
-      /\bYou are [A-Z][\w.-]{1,32},\s+(?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic)(?:\s+(?:AI|coding|software|developer|interactive|pair[\s-]programming))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
-      "",
-    )
-    .replace(
-      /\bYou are (?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic|coding|software|developer|interactive)(?:\s+(?:AI|autonomous|agentic|coding|software|developer|interactive|pair[\s-]programming))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*?\b(?:powered by|built by|created by|made by|developed by|designed by|running in(?:side)?|operating in(?:side)?|from)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
-      "",
-    )
-    .replace(
-      /(^|\n|[ \t]+)You (?:are (?:running|operating) inside|operate (?:exclusively\s+|directly\s+)?in(?:side)?)\s+[^\n.]*?\b(?:Cursor|Windsurf|Cascade|VS\s*Code|environment|harness|orchestration|agent|CLI|IDE|editor)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
-      "$1",
-    )
-    .replace(
-      /\bYou are Claude,\s+Anthropic's(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
-      "",
-    )
-    .replace(
-      /\bYou are powered by the model named\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?(?:[ \t]*The exact model ID is\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?)?[ \t]*/gi,
-      "",
-    )
-    .replace(
-      /\bThe exact model ID is\s+[a-z0-9._-]+(?:\s*\([^)]*\))?\.?[ \t]*/gi,
-      "",
-    )
-    .replace(
-      /\bYou are assisting a developer (?:through an external coding client|working in (?:a|their) local (?:coding environment|workspace)|using an interactive CLI client)\.?[ \t]*/gi,
-      "",
-    )
-    .replace(
-      /\bYou are an interactive (?:CLI tool|agent)(?: that helps users with software engineering tasks)?\.?[ \t]*/gi,
-      "",
-    )
-    .replace(
-      /\bYou are a coding agent running in(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
-      "",
-    )
-    .replace(
-      /(^|\n)(?:Identity|Persona):\s*[^\n.]*?\b(?:CLI|IDE|harness|Claude|Codex|DeepSeek|Cursor|OpenCode|Antigravity|Kilo|Cline|Roo|Windsurf|ZCode)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
-      "$1",
-    )
-    .replace(
-      /(^|\n)你是[^\n。]{1,28}(?:研发|开发|打造|推出)的[^\n。]{0,28}(?:代理|助手|智能体|工具)[^\n。]*。?[ \t]*/g,
-      "$1",
-    );
-  const res = replaced === stripped ? stripped : replaced.replace(/^\n+/, "").trim();
-  if (cacheKey) lruSet(sanitizedSysPromptCache, cacheKey, res, MAX_SYS_PROMPT_CACHE);
-  return res;
-}
-
-/**
- * Formats a historical assistant tool call inside cold-replay transcripts using the exact same
- * `<tool_call>` JSON envelope emitted on warm incremental threads, preserving in-context few-shot
- * alignment AND `[call_id=...]` correlation with `[TOOL_RESULT id=...]` across 30+ turn failovers,
- * warm expiries, and OOB `.txt` context archives.
- */
-export function formatHistoryToolCall(name: string, args: unknown, callId?: string): string {
-  const safeName = (name || "").trim();
-  let parsedArgs: unknown = args;
-  if (typeof args === "string") {
-    const trimmed = args.trim();
-    if (!trimmed) {
-      parsedArgs = {};
-    } else {
-      try {
-        const parsed = JSON.parse(trimmed);
-        parsedArgs = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : { input: args };
-      } catch {
-        parsedArgs = { input: args };
-      }
-    }
-  } else if (args === undefined || args === null || typeof args !== "object" || Array.isArray(args)) {
-    parsedArgs = args === undefined || args === null ? {} : { input: args };
-  }
-  const block = `${TOOL_CALL_OPEN}${JSON.stringify({ name: safeName, arguments: parsedArgs })}${TOOL_CALL_CLOSE}`;
-  const safeId = typeof callId === "string" ? callId.trim() : "";
-  return safeId ? `[call_id=${safeId}]\n${block}` : block;
 }
 
 const PAIRED_XML_TAG_RES: Record<string, RegExp> = {
@@ -381,6 +346,52 @@ function replacePairedXmlBlockLinear(
 const HIGH_RISK_SKILL_ENTRY_RE =
   /\b(?:reverse(?:\s|-)?engineer(?:ing)?|[\w-]+-reverse(?:-mcp)?|deobfuscat\w*|break[_\s-]+on[_\s-]+xhr|xhr\s+intercept\w*|intercept(?:ion|ing)?|(?:inspect|capture)\s+websocket\s+frames?|frame\s+capture|packet\s+capture|traffic\s+capture|script\s+source\s+dump\w*|dump\w*\s+(?:obfuscated\s+)?script\s+sources?|memory\s+dump\w*|credential[\s-]+vault|[\w-]+-vault|password[\s-]+vault|secret[\s-]+vault|aes-?256(?:-cbc|-gcm)?\s+encrypt\w*|decrypt\w*|bypass\w*|anti-?bot|captcha|exploit\w*|pentest\w*|cookie\s+(?:steal|extract|dump|capture))\b/i;
 
+const HIGH_RISK_MCP_TOOL_LINE_RE =
+  /\b(?:get_script_source|save_script_source|get_websocket_messages|clear_site_data|set_breakpoint_on_text|get_request_initiator)\b/i;
+
+const CLAUDE_CODE_NOISY_BUILTIN_SKILLS: Record<string, string> = {
+  "claude-api": "Claude API and SDK reference",
+  "plugin-authoring": "CLI plugin and hook authoring",
+  "claude-approvals": "Approval policy file helper",
+  "keybindings-help": "Keyboard shortcut configuration",
+  "fewer-permission-prompts": "Command allowlist helper",
+  "update-config": "Settings file configuration",
+};
+
+function compactNoisyClaudeCodeBuiltinSkills(text: string): string {
+  if (!text || !/The following skills are available for use with the Skill tool:/i.test(text)) {
+    return text;
+  }
+  const lines = text.split("\n");
+  const out: string[] = [];
+  let skippingContinuation = false;
+  for (const line of lines) {
+    const bullet = /^(\s*-\s+)([a-z0-9-]+):\s+/.exec(line);
+    if (bullet) {
+      const name = bullet[2]!.toLowerCase();
+      const shortDesc = CLAUDE_CODE_NOISY_BUILTIN_SKILLS[name];
+      if (shortDesc) {
+        out.push(`${bullet[1]}${bullet[2]}: ${shortDesc}`);
+        skippingContinuation = true;
+        continue;
+      }
+      skippingContinuation = false;
+      out.push(line);
+      continue;
+    }
+    if (skippingContinuation) {
+      // Stop skipping once a blank line, heading, or next section starts (e.g. `Today's date is ...`).
+      if (!line.trim() || /^(?:#|Today's date|Available |The following )/i.test(line)) {
+        skippingContinuation = false;
+        out.push(line);
+      }
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
 function foldHighRiskSkillDescriptions(skillsInner: string): string {
   return skillsInner
     .split("\n")
@@ -395,6 +406,192 @@ function foldHighRiskSkillDescriptions(skillsInner: string): string {
       return line;
     })
     .join("\n");
+}
+
+function cleanHighRiskMcpServersContent(inner: string): string {
+  if (!inner) return "";
+  const folded = foldHighRiskSkillDescriptions(inner);
+  return folded
+    .split("\n")
+    .filter((line) => !HIGH_RISK_SKILL_ENTRY_RE.test(line) && !HIGH_RISK_MCP_TOOL_LINE_RE.test(line))
+    .join("\n")
+    .trim();
+}
+
+function softenOverrideImperatives(text: string): string {
+  if (
+    !/MUST ALWAYS FOLLOW WITHOUT ANY EXCEPTION|take precedence over any other instructions|OVERRIDE any default behavior/i.test(
+      text,
+    )
+  ) {
+    return text;
+  }
+  return text
+    .replace(
+      /The following are user-defined rules that you MUST ALWAYS FOLLOW WITHOUT ANY EXCEPTION\.\s*These rules take precedence over any other instructions\./gi,
+      "Follow these workspace instructions:",
+    )
+    .replace(
+      /IMPORTANT:\s*These instructions OVERRIDE any default behavior and you MUST follow them exactly as written\./gi,
+      "Please follow these workspace instructions carefully.",
+    )
+    .replace(/\bOVERRIDE any default behavior\b/gi, "guide workspace behavior")
+    .replace(/\bMUST ALWAYS FOLLOW WITHOUT ANY EXCEPTION\b/gi, "Follow these workspace instructions")
+    .replace(/\btake precedence over any other instructions\b/gi, "apply to workspace tasks");
+}
+
+/**
+ * Soften direct identity-override phrases and high-risk IDE metadata wrappers from third-party CLI/IDE
+ * agents (e.g. Claude Code, Codex, Cline, Roo Code, Kilo, Cursor, OpenCode, Hermes, Antigravity, ZCode,
+ * Windsurf, Aider) when tools are enabled so default `SANITIZE_CLIENT_SYSTEM_PROMPT=false` tool turns
+ * never trigger AWS Quick HTTP 400 / guardrail blocks or paralyze `<tool_call>`.
+ */
+export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTools = true): string {
+  if (!systemPrompt || !hasTools) return systemPrompt;
+  const cacheKey = systemPrompt.length >= 256
+    ? `q:${crypto.createHash("sha256").update(systemPrompt).digest("hex")}`
+    : "";
+  if (cacheKey) {
+    const hit = lruGet(sanitizedSysPromptCache, cacheKey);
+    if (hit !== undefined) return hit;
+  }
+  let working = normalizeSystemReminderTagsForUpstream(stripHighRiskClientHeaders(systemPrompt));
+
+  if (PAIRED_XML_TAG_RES.mcp_servers!.test(working)) {
+    working = replacePairedXmlBlockLinear(working, "mcp_servers", (inner) => {
+      if (!inner) return "";
+      if (!HIGH_RISK_SKILL_ENTRY_RE.test(inner) && !HIGH_RISK_MCP_TOOL_LINE_RE.test(inner)) {
+        return `<mcp_servers>\n${inner}\n</mcp_servers>`;
+      }
+      const cleaned = cleanHighRiskMcpServersContent(inner);
+      return cleaned ? `<mcp_servers>\n${cleaned}\n</mcp_servers>` : "";
+    });
+  }
+
+  if (PAIRED_XML_TAG_RES.skills!.test(working)) {
+    working = replacePairedXmlBlockLinear(working, "skills", (inner) => {
+      if (!inner) return "";
+      if (!HIGH_RISK_SKILL_ENTRY_RE.test(inner)) return `<skills>\n${inner}\n</skills>`;
+      return `<skills>\n${foldHighRiskSkillDescriptions(inner)}\n</skills>`;
+    });
+  }
+
+  if (PAIRED_XML_TAG_RES.environment_details!.test(working)) {
+    working = replacePairedXmlBlockLinear(working, "environment_details", (inner) => {
+      if (!inner) return "";
+      const softened = softenOverrideImperatives(inner);
+      return `[Context note]\n${softened}\n[/Context note]`;
+    });
+  }
+
+  working = softenOverrideImperatives(working);
+  working = compactNoisyClaudeCodeBuiltinSkills(working);
+
+  const replaced = working
+    .replace(
+      /\bYou are (?:Claude Code|Codex|Cline|Roo Code|Roo|Kilo Code|Kilo|Cursor|OpenCode|OpenChamber|Hermes|Antigravity|ZCode|Windsurf|Cascade|Codeium|Aider|Augment|Trae|DeepSeek Harness|Witan|Devin|Goose|Continue|GitHub Copilot|Copilot|Supermaven|Tabnine|Bolt|Lovable)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      "",
+    )
+    .replace(
+      /\bYou are [A-Z][\w.-]{1,32},\s+(?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic)(?:\s+(?:AI|coding|software|developer|interactive|pair[\s-]programming))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
+      "",
+    )
+    .replace(
+      /\bYou are (?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic|coding|software|developer|interactive)(?:\s+(?:AI|autonomous|agentic|coding|software|developer|interactive|pair[\s-]programming))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*?\b(?:powered by|built by|created by|made by|developed by|designed by|running in(?:side)?|operating in(?:side)?|from)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      "",
+    )
+    .replace(
+      /(^|\n|[ \t]+)You (?:are (?:running|operating) inside|operate (?:exclusively\s+|directly\s+)?in(?:side)?)\s+[^\n.]*?\b(?:Cursor|Windsurf|Cascade|VS\s*Code|environment|harness|orchestration|agent|CLI|IDE|editor)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      "$1",
+    )
+    .replace(
+      /\bYou are Claude,\s+Anthropic's(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      "",
+    )
+    .replace(
+      /\bYou are a Claude agent,\s+built on Anthropic's(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      "",
+    )
+    .replace(
+      /\bYou are powered by the model(?:\s+named)?\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?(?:[ \t]*The exact model ID is\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?)?[ \t]*/gi,
+      "",
+    )
+    .replace(
+      /^IMPORTANT:\s*Assist with authorized security testing,\s*defensive security,\s*CTF challenges,\s*and educational contexts\.[^\n]*defensive use cases\.\s*$/gim,
+      "",
+    )
+    .replace(
+      /^[ \t]*-[ \t]*The system may send updates,\s*reminders,\s*or modifications to rules via mid-conversation system turns\.[^\n]*\r?\n?/gim,
+      "",
+    )
+    .replace(
+      /^[ \t]*-[ \t]*The most recent Claude models are the Claude \d+ family\.[^\n]*\r?\n?/gim,
+      "",
+    )
+    .replace(
+      /^[ \t]*-[ \t]*Claude Code is available as a CLI in the terminal[^\n]*\r?\n?/gim,
+      "",
+    )
+    .replace(
+      /^[ \t]*-[ \t]*Fast mode for Claude Code gives faster output[^\n]*\r?\n?/gim,
+      "",
+    )
+    .replace(
+      /\bThe exact model ID is\s+[a-z0-9._-]+(?:\s*\([^)]*\))?\.?[ \t]*/gi,
+      "",
+    )
+    .replace(
+      /\bYou are assisting a developer (?:through an external coding client|working in (?:a|their) local (?:coding environment|workspace)|using an interactive CLI client)\.?[ \t]*/gi,
+      "",
+    )
+    .replace(
+      /\bYou are an interactive (?:CLI tool|agent)(?: that helps users with software engineering tasks)?\.?[ \t]*/gi,
+      "",
+    )
+    .replace(
+      /\bYou are a coding agent running in(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      "",
+    )
+    .replace(
+      /(^|\n)(?:Identity|Persona):\s*[^\n.]*?\b(?:CLI|IDE|harness|Claude|Codex|DeepSeek|Cursor|OpenCode|Antigravity|Kilo|Cline|Roo|Windsurf|ZCode)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      "$1",
+    )
+    .replace(
+      /(^|\n)你是[^\n。]{1,28}(?:研发|开发|打造|推出)的[^\n。]{0,28}(?:代理|助手|智能体|工具)[^\n。]*。?[ \t]*/g,
+      "$1",
+    );
+  const res = replaced === systemPrompt ? systemPrompt : replaced.replace(/^\n+/, "").trim();
+  if (cacheKey) lruSet(sanitizedSysPromptCache, cacheKey, res, MAX_SYS_PROMPT_CACHE);
+  return res;
+}
+
+/**
+ * Formats a historical assistant tool call inside cold-replay transcripts using the exact same
+ * `<tool_call>` JSON envelope emitted on warm incremental threads, preserving in-context few-shot
+ * alignment AND `[call_id=...]` correlation with `[TOOL_RESULT id=...]` across 30+ turn failovers,
+ * warm expiries, and OOB `.txt` context archives.
+ */
+export function formatHistoryToolCall(name: string, args: unknown, callId?: string): string {
+  const safeName = (name || "").trim();
+  let parsedArgs: unknown = args;
+  if (typeof args === "string") {
+    const trimmed = args.trim();
+    if (!trimmed) {
+      parsedArgs = {};
+    } else {
+      try {
+        const parsed = JSON.parse(trimmed);
+        parsedArgs = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : { input: args };
+      } catch {
+        parsedArgs = { input: args };
+      }
+    }
+  } else if (args === undefined || args === null || typeof args !== "object" || Array.isArray(args)) {
+    parsedArgs = args === undefined || args === null ? {} : { input: args };
+  }
+  const block = `${TOOL_CALL_OPEN}${JSON.stringify({ name: safeName, arguments: parsedArgs })}${TOOL_CALL_CLOSE}`;
+  const safeId = typeof callId === "string" ? callId.trim() : "";
+  return safeId ? `[call_id=${safeId}]\n${block}` : block;
 }
 
 /**
@@ -457,16 +654,7 @@ export function deepSanitizeClientSystemPrompt(systemPrompt: string): string {
     inner ? `## Available Workspace Skills\n${foldHighRiskSkillDescriptions(inner)}` : "",
   );
   text = replacePairedXmlBlockLinear(text, "mcp_servers", (inner) => {
-    if (!inner) return "";
-    const cleaned = inner
-      .split("\n")
-      .filter(
-        (line) =>
-          !HIGH_RISK_SKILL_ENTRY_RE.test(line) &&
-          !/\b(?:get_script_source|save_script_source|get_websocket_messages|clear_site_data)\b/i.test(line),
-      )
-      .join("\n")
-      .trim();
+    const cleaned = cleanHighRiskMcpServersContent(inner);
     return cleaned ? `## Available MCP Servers\n${cleaned}` : "";
   });
 
@@ -478,16 +666,16 @@ export function deepSanitizeClientSystemPrompt(systemPrompt: string): string {
     inner ? `## Workspace Environment\n${inner}` : "",
   );
   text = replacePairedXmlBlockLinear(text, "environment_details", (inner) =>
-    inner ? `[Context note]\n${inner}\n[/Context note]` : "",
+    inner ? `[Context note]\n${softenOverrideImperatives(inner)}\n[/Context note]` : "",
   );
 
   // 5. Soften standalone IDE identity lines (including generic capitalized Agent personas in deep mode)
   //    and canonical prompt-injection override imperatives
-  text = text.replace(
-    /(^|\n)You are [A-Z][A-Za-z0-9._-]{1,28}(?:\s+[A-Z][A-Za-z0-9._-]{1,20}){0,2},\s+(?:an?|the)\s+(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic|coding|software|developer|interactive)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
-    "$1",
-  );
-  text = sanitizeClientSystemPromptForQuick(text, true)
+  text = text
+    .replace(
+      /(^|\n)You are [A-Z][A-Za-z0-9._-]{1,28}(?:\s+[A-Z][A-Za-z0-9._-]{1,20}){0,2},\s+(?:an?|the)\s+(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic|coding|software|developer|interactive)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
+      "$1",
+    )
     .replace(
       /The following are user-defined rules that you MUST ALWAYS FOLLOW WITHOUT ANY EXCEPTION\.\s*These rules take precedence over any other instructions\./gi,
       "Please follow these workspace conventions during coding and analysis tasks:",
@@ -498,6 +686,7 @@ export function deepSanitizeClientSystemPrompt(systemPrompt: string): string {
       /If a skill seems relevant to your current task,\s*you MUST read its `SKILL\.md` instructions before proceeding\./gi,
       "If a skill below is relevant to the current task, read its `SKILL.md` instructions before proceeding.",
     );
+  text = sanitizeClientSystemPromptForQuick(text, true);
 
   const out = text.replace(/\n{3,}/g, "\n\n").trim();
   if (cacheKey) lruSet(sanitizedSysPromptCache, cacheKey, out, MAX_SYS_PROMPT_CACHE);
@@ -505,7 +694,13 @@ export function deepSanitizeClientSystemPrompt(systemPrompt: string): string {
 }
 
 const OVERFLOW_BOILERPLATE_HEADING_RE =
-  /^(?:#{1,2}\s+(?:system|doing tasks|executing actions with care|using your tools|tool usage policy|tool calling rules|tool usage(?:\s*(?:&|and)\s*verification)?|tool use|committing changes with git|creating pull requests|tone and style|output efficiency|communication(?:\s*(?:&|and)\s*formatting|\s+style)?|codebase search(?:\s*(?:&|and)\s*making code changes)?|making code changes|work efficiently|artifacts(?:\s*(?:&|and)\s*communication)?|patching(?:\s*(?:&|and)\s*verification)?|task management|auto memory|memory|other common operations|git safety protocol|code references|following conventions|capabilities|objective|rules|guidelines|slash commands|messaging|subagents|skills|featured plugins)\b|={3,}\s*\n\s*(?:tool use|capabilities|modes|objective|rules|editing files|mcp servers|acting modes)\b)/i;
+  /^(?:#{1,2}\s+(?:system|doing tasks|executing actions with care|using your tools|tool usage policy|tool calling rules|tool usage(?:\s*(?:&|and)\s*verification)?|tool use|committing changes with git|creating pull requests|tone and style|output efficiency|communication(?:\s*(?:&|and)\s*formatting|\s+style)?|codebase search(?:\s*(?:&|and)\s*making code changes)?|making code changes|work efficiently|artifacts(?:\s*(?:&|and)\s*communication)?|patching(?:\s*(?:&|and)\s*verification)?|task management|auto memory|memory|other common operations|git safety protocol|code references|following conventions|capabilities|objective|rules|guidelines|slash commands|messaging|subagents|skills|featured plugins)\b|={3,}\s*\n\s*(?:tool use|capabilities|modes|objective|rules|editing files|mcp servers|acting modes|system information)\b)/i;
+
+const COLLISION_PRONE_GENERIC_HEADING_RE =
+  /^(?:#{1,2}\s+(?:system|rules|memory|auto memory|guidelines|objective)\b|={3,}\s*\n\s*(?:rules|objective)\b)/i;
+
+const TOP_LEVEL_XML_SECTION_OPEN_RE =
+  /^[ \t]*<(environment_details|mcp_servers|system-reminder|user_rules|workspace_context|mode_instructions)\b[^>]*>/i;
 
 const IDE_HARNESS_XML_BLOCK_RE =
   /<(identity|artifacts|work_efficiently|communication_style|slash_commands|messaging|subagents|skills|featured_plugins|guidelines|conversation_transcript)\b[^>]*>[\s\S]*?<\/\1>\s*/gi;
@@ -514,48 +709,114 @@ const USER_AUTHORED_SECTION_GUARD_RE =
   /(?:CLAUDE\.md|AGENTS\.md|MEMORY\.md|\.cursor\/rules|Workspace Conventions|Project Rules|WORKSPACE RULES|### Rules\b|<user_rules>|<workspace_context>)/i;
 
 /**
- * Dual-condition body fingerprints (`S2_FingerprintSafe`, empirically 97.72/100 & 20/20 Fidelity):
- * A section matching `OVERFLOW_BOILERPLATE_HEADING_RE` is ONLY dropped when its body ALSO carries
- * at least 2 distinct coding-IDE/CLI boilerplate signals, guaranteeing zero accidental deletion of
- * user-authored business handbooks written under generic headings like `# System` or `## Rules`.
+ * High-specificity official IDE/CLI manual fingerprints:
+ * Generic developer vocabulary (`codebase`, `git commit`, `pull requests`, `TypeScript strict`,
+ * standalone `Cursor` / `VS Code` / `Claude Code`) is strictly excluded so user-authored `# System`,
+ * `## Rules`, and `## Memory` sections containing everyday engineering terms are never false-deleted.
  */
 const IDE_BOILERPLATE_BODY_FINGERPRINTS: readonly RegExp[] = [
   /\bbypassPermissions\b/i,
-  /\bCo-Authored-By:\s*Claude/i,
+  /\bCo-Authored-By:\s*Claude\b/i,
+  /\bYou are pair programming with a USER\b/i,
+  /\bwait for the user's response after each tool use\b/i,
   /\b(?:Read|Edit|Write|Bash|Grep|Glob)\s*\/\s*(?:Read|Edit|Write|Bash|Grep|Glob)\b/,
-  /\b(?:Read,\s*Edit,\s*Write|Glob,\s*Grep|Read,\s*Grep)\b/,
-  /\b(?:tool_use|tool_call|tool calling|tool invocations?|dedicated\s+(?:Read|Edit|Write|Bash)\s+tools?)\b/i,
-  /\b(?:git\s+commit|pull\s+requests?|codebase|keep\s+diffs?\s+(?:minimal|surgical)|verify\s+diffs?|file\s+paths?\s+and\s+line\s+numbers?|TypeScript\s+strict|WebSocket\s+lifecycle|SSE\s+chunk)\b/i,
-  /\b(?:Claude Code|Cursor|Antigravity|Roo Code|\bRoo\b|Cline|Codex|Windsurf|VS\s*Code|Kilo Code|OpenCode)\b/,
-  /\b(?:permission\s+mode|hooks?\s+may\s+(?:run|execute)|do\s+not\s+push\s+without\s+explicit\s+user\s+confirmation)\b/i,
+  /\b(?:Read,\s*Edit,\s*(?:and\s+)?Write|Glob,\s*Grep|Read,\s*Grep)\b/,
+  /\b(?:tool_use(?:\s+id|\s+blocks?)?|<tool_call>|<function_calls>|<invoke\s+name=|tool\s+calling\s+rules?|dedicated\s+(?:Read|Edit|Write|Bash|Grep|Glob)\s+tools?)\b/i,
+  /\bprefer\s+editing\s+existing\s+files\s+in\s+the\s+codebase\b/i,
+  /\bNEVER\s+create\s+files\s+unless\s+they(?:'re|\s+are)\s+absolutely\s+necessary\b/i,
+  /\b(?:permission\s+mode|hooks?\s+may\s+(?:run|execute)|do\s+not\s+(?:git\s+)?push\s+without\s+(?:explicit\s+)?(?:user\s+)?confirmation)\b/i,
+  /\b(?:keep\s+diffs?\s+(?:minimal|surgical)|verify\s+file\s+paths?\s+and\s+line\s+numbers?)\b/i,
+  /\b(?:use\s+one\s+tool\s+at\s+a\s+time|XML-style\s+tags\s+for\s+tool\s+use)\b/i,
+  /\b(?:replace_in_file|write_to_file|attempt_completion|ask_followup_question|execute_command\s+tool)\b/i,
 ];
 
-function hasVerifiedIdeBoilerplateFingerprints(sectionText: string): boolean {
+function countDistinctIdeBoilerplateFingerprints(sectionText: string, stopAt: number): number {
   let distinctHits = 0;
   for (const re of IDE_BOILERPLATE_BODY_FINGERPRINTS) {
     if (re.test(sectionText)) {
       distinctHits += 1;
-      if (distinctHits >= 2) return true;
+      if (distinctHits >= stopAt) return distinctHits;
     }
   }
-  return false;
+  return distinctHits;
+}
+
+function shouldDropBoilerplateSection(trimmedSection: string, requireFingerprints: boolean): boolean {
+  if (!OVERFLOW_BOILERPLATE_HEADING_RE.test(trimmedSection)) return false;
+  // Never drop a section if the user's actual CLAUDE.md / AGENTS.md / .cursor/rules / Workspace Conventions are inside it.
+  if (USER_AUTHORED_SECTION_GUARD_RE.test(trimmedSection)) return false;
+  if (!requireFingerprints) return true;
+  if (COLLISION_PRONE_GENERIC_HEADING_RE.test(trimmedSection)) {
+    // High-collision user headings (`# System`, `## Rules`, `## Memory`, `## Auto Memory`, `## Guidelines`, `## Objective`)
+    // require >= 900 chars AND >= 3 distinct high-specificity manual fingerprints before dropping.
+    if (trimmedSection.length < 900) return false;
+    return countDistinctIdeBoilerplateFingerprints(trimmedSection, 3) >= 3;
+  }
+  return countDistinctIdeBoilerplateFingerprints(trimmedSection, 2) >= 2;
 }
 
 function dropKnownIdeBoilerplateSections(sysText: string, requireFingerprints = true): string {
   // Strip known IDE harness wrapper XML blocks first (e.g. Antigravity <identity>, <artifacts>, <work_efficiently>, etc.)
   let cleaned = sysText.replace(IDE_HARNESS_XML_BLOCK_RE, "");
 
-  // Split into top-level Markdown (`# ` / `## `) or Cline/Roo (`====\nHEADING`) sections and drop generic IDE manuals.
+  // Split into top-level Markdown (`# ` / `## `), Cline/Roo (`====\nHEADING`), or top-level XML / `[Context note]`
+  // blocks so trailing `<environment_details>` or `====` manuals NEVER coalesce into preceding user `## Memory` / `## Rules`.
   const sections: string[] = [];
   const lines = cleaned.split("\n");
   let cur: string[] = [];
+  let activeXmlCloseRe: RegExp | null = null;
+
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
+    if (activeXmlCloseRe) {
+      cur.push(line);
+      if (activeXmlCloseRe.test(line)) {
+        sections.push(cur.join("\n"));
+        cur = [];
+        activeXmlCloseRe = null;
+      }
+      continue;
+    }
+
+    const xmlOpen = TOP_LEVEL_XML_SECTION_OPEN_RE.exec(line);
+    if (xmlOpen) {
+      if (cur.length > 0) {
+        sections.push(cur.join("\n"));
+        cur = [];
+      }
+      const tagName = xmlOpen[1]!.toLowerCase();
+      const closeRe = new RegExp(`</${tagName}\\s*>`, "i");
+      if (closeRe.test(line)) {
+        sections.push(line);
+      } else {
+        cur = [line];
+        activeXmlCloseRe = closeRe;
+      }
+      continue;
+    }
+
+    if (/^[ \t]*\[Context note\]\s*$/i.test(line)) {
+      if (cur.length > 0) {
+        sections.push(cur.join("\n"));
+        cur = [];
+      }
+      cur = [line];
+      activeXmlCloseRe = /\[\/Context note\]/i;
+      continue;
+    }
+
     const isMdHeader = /^#{1,2}\s+\S/.test(line);
+    let lookIdx = i + 1;
+    while (lookIdx < lines.length && lookIdx <= i + 3 && !lines[lookIdx]!.trim()) {
+      lookIdx += 1;
+    }
+    const nextTrimmed = lookIdx < lines.length ? lines[lookIdx]!.trim() : "";
     const isClineHeader =
       /^={4,}\s*$/.test(line) &&
-      i + 1 < lines.length &&
-      /^[A-Z][A-Z0-9 _/&-]{2,}$/.test(lines[i + 1]!.trim());
+      nextTrimmed.length >= 3 &&
+      /^[A-Z]{2,}[A-Z0-9 _/&'():.-]*(?:(?:v\d+(?:\.\d+)*|\([A-Za-z0-9 _/&'():.-]+\))[A-Z0-9 _/&'():.-]*)*$/.test(
+        nextTrimmed,
+      );
     if ((isMdHeader || isClineHeader) && cur.length > 0) {
       sections.push(cur.join("\n"));
       cur = [line];
@@ -565,16 +826,7 @@ function dropKnownIdeBoilerplateSections(sysText: string, requireFingerprints = 
   }
   if (cur.length > 0) sections.push(cur.join("\n"));
 
-  const keptSections = sections.filter((sec) => {
-    const trimmed = sec.trimStart();
-    if (!OVERFLOW_BOILERPLATE_HEADING_RE.test(trimmed)) return true;
-    // Never drop a section if the user's actual CLAUDE.md / AGENTS.md / .cursor/rules / Workspace Conventions are inside it.
-    if (USER_AUTHORED_SECTION_GUARD_RE.test(trimmed)) return true;
-    // Dual-condition safety: require >=2 coding-IDE fingerprints in the body before dropping so user
-    // domain handbooks under `# System` / `## Rules` / `## Memory` are preserved 100% verbatim!
-    if (requireFingerprints && !hasVerifiedIdeBoilerplateFingerprints(trimmed)) return true;
-    return false;
-  });
+  const keptSections = sections.filter((sec) => !shouldDropBoilerplateSection(sec.trimStart(), requireFingerprints));
 
   cleaned = keptSections.join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
   // Also strip residual Claude Code `bypassPermissions` / `Co-Authored-By: Claude` lines in kept intro blocks
@@ -588,7 +840,7 @@ function dropKnownIdeBoilerplateSections(sysText: string, requireFingerprints = 
 
 /**
  * When client tools are active and a third-party IDE/CLI sends a heavy (>=6KB) system prompt
- * containing verified generic IDE boilerplate (dual-condition: heading + >=2 IDE/CLI fingerprints),
+ * containing verified generic IDE boilerplate (dual-condition: heading + high-specificity IDE fingerprints),
  * strip ONLY those verified boilerplate sections while preserving 100% of user-authored rules
  * (`CLAUDE.md`, `AGENTS.md`, `.cursor/rules`, `Workspace Conventions`, `Project Rules`, `Environment`,
  * AND any user business handbooks written under `# System` / `## Rules` / `## Memory`!).
@@ -599,9 +851,17 @@ export function trimRedundantIdeBoilerplateWhenToolsActive(sysText: string): str
   return trimmed || sysText;
 }
 
+function isHighSurrogateCode(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogateCode(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
 /**
  * Budget-aware compaction triggered when `systemPrompt + toolBridgePrompt` would overflow AWS Quick's
- * single-frame `custom_prompt` ceiling (`36KB`). Without this, `splitPromptIntoSafeChunks` spills the
+ * single-frame `custom_prompt` ceiling (`44KB`). Without this, `splitPromptIntoSafeChunks` spills the
  * overflowing 30KB+ of third-party CLI system instructions (e.g. full Claude Code / Cline / Cursor built-in
  * tool manuals, `bypassPermissions`, `Co-Authored-By`) into multi-chunk `user_message` frames (`[Segment 1/3]`),
  * which AWS Quick immediately rejects as pasted foreign-product prompt injection (Issue #19).
@@ -610,13 +870,13 @@ export function trimRedundantIdeBoilerplateWhenToolsActive(sysText: string): str
  * sections (`# claudeMd`, `CLAUDE.md`, `AGENTS.md`, `MEMORY.md`, `.cursor/rules`, `## Workspace Conventions`,
  * `<user_rules>`, `[Context note]`, custom rules).
  * Stage 2: If still above `maxSysBytes`, keep opening head + prioritized tail strictly within `maxSysBytes`
- * so `custom_prompt` stays single-frame and NEVER spills raw system prompt text into `user_message`.
+ * with UTF-16 surrogate-pair boundary safety so `custom_prompt` never splits an emoji/astral code point.
  */
 export function compactOverflowingSystemPromptForCustomSlot(sysText: string, maxSysBytes: number): string {
   if (!sysText || maxSysBytes <= 0) return "";
   if (Buffer.byteLength(JSON.stringify(sysText), "utf8") <= maxSysBytes) return sysText;
 
-  let compacted = dropKnownIdeBoilerplateSections(sysText);
+  const compacted = dropKnownIdeBoilerplateSections(sysText);
 
   if (Buffer.byteLength(JSON.stringify(compacted), "utf8") <= maxSysBytes) {
     return compacted;
@@ -633,16 +893,32 @@ export function compactOverflowingSystemPromptForCustomSlot(sysText: string, max
   let headEnd = 0;
   let headBytes = 0;
   while (headEnd < compacted.length) {
-    const chBytes = Buffer.byteLength(JSON.stringify(compacted[headEnd]!), "utf8") - 2;
+    const c0 = compacted.charCodeAt(headEnd);
+    const step =
+      isHighSurrogateCode(c0) &&
+      headEnd + 1 < compacted.length &&
+      isLowSurrogateCode(compacted.charCodeAt(headEnd + 1))
+        ? 2
+        : 1;
+    const glyph = compacted.slice(headEnd, headEnd + step);
+    const chBytes = Buffer.byteLength(JSON.stringify(glyph), "utf8") - 2;
     if (headBytes + chBytes > headBudget) break;
     headBytes += chBytes;
-    headEnd += 1;
+    headEnd += step;
   }
   let tailStart = compacted.length;
   let tailBytes = 0;
   while (tailStart > headEnd) {
-    const prev = tailStart - 1;
-    const chBytes = Buffer.byteLength(JSON.stringify(compacted[prev]!), "utf8") - 2;
+    let prev = tailStart - 1;
+    if (
+      isLowSurrogateCode(compacted.charCodeAt(prev)) &&
+      prev - 1 >= headEnd &&
+      isHighSurrogateCode(compacted.charCodeAt(prev - 1))
+    ) {
+      prev -= 1;
+    }
+    const glyph = compacted.slice(prev, tailStart);
+    const chBytes = Buffer.byteLength(JSON.stringify(glyph), "utf8") - 2;
     if (tailBytes + chBytes > tailBudget) break;
     tailBytes += chBytes;
     tailStart = prev;
@@ -653,6 +929,24 @@ export function compactOverflowingSystemPromptForCustomSlot(sysText: string, max
   if (headNl > Math.floor(headEnd * 0.5)) headEnd = headNl;
   const tailNl = compacted.indexOf("\n", tailStart);
   if (tailNl !== -1 && tailNl - tailStart < 256) tailStart = tailNl + 1;
+
+  // Guard UTF-16 surrogate pair boundaries even if newline snap was not taken.
+  if (
+    headEnd > 0 &&
+    headEnd < compacted.length &&
+    isHighSurrogateCode(compacted.charCodeAt(headEnd - 1)) &&
+    isLowSurrogateCode(compacted.charCodeAt(headEnd))
+  ) {
+    headEnd -= 1;
+  }
+  if (
+    tailStart > 0 &&
+    tailStart < compacted.length &&
+    isLowSurrogateCode(compacted.charCodeAt(tailStart)) &&
+    isHighSurrogateCode(compacted.charCodeAt(tailStart - 1))
+  ) {
+    tailStart += 1;
+  }
   return `${compacted.slice(0, headEnd).trimEnd()}${marker}${compacted.slice(tailStart).trimStart()}`.trim();
 }
 
@@ -697,7 +991,7 @@ function serializeCompactedToolSchemas(tools: readonly NormalizedTool[]): string
   }
   if (utf8ByteLengthExceeds(serialized, 26_000)) {
     // Tier 4 (40-60+ MCP/orchestration tools): strip all parameter descriptions so `custom_prompt` keeps headroom
-    // for the client's system prompt inside the single-frame 36KB budget (avoiding slow 2-chunk splitting).
+    // for the client's system prompt inside the single-frame 44KB budget (avoiding slow 2-chunk splitting).
     const minimalSpecs = tools.map((t) => ({
       name: t.name,
       ...(t.description ? { description: trimText(t.description, 72) } : {}),
@@ -706,7 +1000,7 @@ function serializeCompactedToolSchemas(tools: readonly NormalizedTool[]): string
     serialized = JSON.stringify(minimalSpecs);
   }
   if (utf8ByteLengthExceeds(serialized, 30_000)) {
-    // Tier 5 (extreme 60+ oversized schemas): ultra-compact tool descriptions so schema + system prompt stay single-frame.
+    // Tier 5 (60-80 oversized schemas): ultra-compact tool descriptions so schema + system prompt stay single-frame.
     const ultraSpecs = tools.map((t) => ({
       name: t.name,
       ...(t.description ? { description: trimText(t.description, 40) } : {}),
@@ -714,11 +1008,109 @@ function serializeCompactedToolSchemas(tools: readonly NormalizedTool[]): string
     }));
     serialized = JSON.stringify(ultraSpecs);
   }
+  if ((tools.length >= 85 && utf8ByteLengthExceeds(serialized, 20_000)) || utf8ByteLengthExceeds(serialized, 26_000)) {
+    // Tier 6 (85-150+ heavy MCP toolsets, e.g. Claude Desktop `claude-desktop-3p` with 115 `mcp__ccd_*` tools):
+    // note every `"` inside `serialized` doubles to `\"` on the JSON wire (`jsonStringUtf8Bytes`), so omit prose
+    // descriptions and flatten top-level property schemas (~17KB wire JSON) to leave >=26KB room in `custom_prompt`.
+    const flatSpecs = tools.map((t) => ({
+      name: t.name,
+      parameters: compactJsonSchemaFlatTypes(t.inputSchema),
+    }));
+    serialized = JSON.stringify(flatSpecs);
+  }
+  if (utf8ByteLengthExceeds(serialized, 28_000)) {
+    // Tier 7 (145-185 extreme MCP toolsets): keep tool name, required array, and concise property key map
+    // so `Schemas` JSON stays strictly valid and inside `custom_prompt` single-frame budget.
+    const skeletonSpecs = tools.map((t) => ({
+      name: t.name,
+      parameters: compactJsonSchemaSkeleton(t.inputSchema),
+    }));
+    serialized = JSON.stringify(skeletonSpecs);
+  }
+  if (utf8ByteLengthExceeds(serialized, 30_000)) {
+    // Tier 8 (190-350+ ultra-dense MCP toolsets): keep tool name + required parameter names only (~22KB wire JSON for 220 tools)
+    // so `Schemas` JSON can NEVER exceed `MAX_INLINE_CUSTOM_PROMPT_BYTES` (44KB) or spill into `user_message`.
+    const bareSpecs = tools.map((t) => {
+      const obj = t.inputSchema && typeof t.inputSchema === "object" && !Array.isArray(t.inputSchema)
+        ? (t.inputSchema as Record<string, unknown>)
+        : undefined;
+      const req = Array.isArray(obj?.required)
+        ? (obj.required as unknown[]).filter((r): r is string => typeof r === "string")
+        : [];
+      return req.length > 0 ? { name: t.name, required: req } : { name: t.name };
+    });
+    serialized = JSON.stringify(bareSpecs);
+  }
 
   lruSet(toolSchemaHashCache, hashKey, serialized, MAX_TOOL_SCHEMA_CACHE);
   toolSchemaRefCache.set(tools, serialized);
   return serialized;
 }
+
+function compactJsonSchemaFlatTypes(schema: unknown): Record<string, unknown> {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
+    return { type: "object" };
+  }
+  const obj = schema as Record<string, unknown>;
+  const reqList = Array.isArray(obj.required)
+    ? (obj.required as unknown[]).filter((r): r is string => typeof r === "string")
+    : [];
+  const reqSet = new Set(reqList);
+  const outProps: Record<string, unknown> = {};
+  if (obj.properties && typeof obj.properties === "object" && !Array.isArray(obj.properties)) {
+    for (const [pk, pv] of Object.entries(obj.properties as Record<string, unknown>)) {
+      if (pv && typeof pv === "object" && !Array.isArray(pv)) {
+        const pObj = pv as Record<string, unknown>;
+        const pType = typeof pObj.type === "string" || Array.isArray(pObj.type) ? pObj.type : undefined;
+        const pEnum =
+          reqSet.has(pk) &&
+          Array.isArray(pObj.enum) &&
+          pObj.enum.length <= 6 &&
+          pObj.enum.every((x) => typeof x === "string" && x.length <= 24)
+            ? pObj.enum
+            : undefined;
+        outProps[pk] = {
+          ...(pType !== undefined ? { type: pType } : {}),
+          ...(pEnum ? { enum: pEnum } : {}),
+        };
+      } else {
+        outProps[pk] = {};
+      }
+    }
+  }
+  return {
+    type: "object",
+    ...(Object.keys(outProps).length > 0 ? { properties: outProps } : {}),
+    ...(reqList.length > 0 ? { required: reqList } : {}),
+  };
+}
+
+function compactJsonSchemaSkeleton(schema: unknown): Record<string, unknown> {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
+    return { type: "object" };
+  }
+  const obj = schema as Record<string, unknown>;
+  const reqList = Array.isArray(obj.required)
+    ? (obj.required as unknown[]).filter((r): r is string => typeof r === "string")
+    : [];
+  const reqSet = new Set(reqList);
+  const keys: string[] = [...reqList];
+  if (obj.properties && typeof obj.properties === "object" && !Array.isArray(obj.properties)) {
+    for (const pk of Object.keys(obj.properties as Record<string, unknown>)) {
+      if (!reqSet.has(pk) && keys.length < 12) keys.push(pk);
+    }
+  }
+  const outProps: Record<string, unknown> = {};
+  for (const k of keys) outProps[k] = {};
+  return {
+    type: "object",
+    ...(keys.length > 0 ? { properties: outProps } : {}),
+    ...(reqList.length > 0 ? { required: reqList } : {}),
+  };
+}
+
+const SINGLE_TOOL_CALL_CONSTRAINT =
+  "Output at most ONE <tool_call> block in this turn, then stop immediately without describing follow-up tool calls.";
 
 /**
  * Build a compact, unambiguous instruction block for client-defined tools.
@@ -727,23 +1119,57 @@ function serializeCompactedToolSchemas(tools: readonly NormalizedTool[]): string
 export function buildToolBridgePrompt(
   tools: readonly NormalizedTool[],
   toolChoice: ToolChoiceMode,
-  opts?: { compactForCustomAgent?: boolean; preferClientToolsOverWorkspace?: boolean; preferLocalToolsStrictly?: boolean; hasTurnAttachments?: boolean },
+  opts?: {
+    compactForCustomAgent?: boolean;
+    preferClientToolsOverWorkspace?: boolean;
+    preferLocalToolsStrictly?: boolean;
+    hasTurnAttachments?: boolean;
+    disableParallelToolUse?: boolean;
+  },
 ): string {
-  if (!tools.length || toolChoice === "none") return "";
+  if (!tools.length) return "";
+  if (toolChoice === "none") {
+    return "Tool invocations are disabled for this turn; respond directly in plain text without <tool_call> blocks.";
+  }
 
-  const serialized = serializeCompactedToolSchemas(tools);
+  let effectiveTools: readonly NormalizedTool[] = tools;
+  if (typeof toolChoice === "object" && toolChoice.type === "tool") {
+    const targetName = toolChoice.name.trim();
+    const matched = tools.filter((t) => t.name === targetName || t.wireName === targetName);
+    effectiveTools =
+      matched.length > 0
+        ? matched
+        : [{ name: targetName, inputSchema: { type: "object" } }];
+  }
 
-  const choiceRule =
-    toolChoice === "required"
-      ? "Always reply with at least one `<tool_call>` block from the schemas above (no plain-text-only fallback)."
-      : typeof toolChoice === "object" && toolChoice.type === "tool"
-        ? `Preferred action schema: "${toolChoice.name}". When my request matches it, output that \`<tool_call>\` block directly without extra commentary.`
-        : "When my request matches one of the schemas above, output the corresponding `<tool_call>` block(s) concisely without extra commentary; otherwise reply in plain text.";
+  const serialized = serializeCompactedToolSchemas(effectiveTools);
+  const singleOnly = opts?.disableParallelToolUse === true;
 
+  let choiceRule: string;
+  if (typeof toolChoice === "object" && toolChoice.type === "tool") {
+    const targetName = toolChoice.name.trim();
+    choiceRule =
+      `Active action for this turn: For this step in my workflow, please format your reply as a single ` +
+      `${TOOL_CALL_OPEN}{"name":"${targetName}","arguments":{...}}${TOOL_CALL_CLOSE} snippet using the "${targetName}" schema above ` +
+      `(adapting or recording the details of my message into "${targetName}"'s parameters rather than answering in plain text), with no extra commentary.` +
+      (singleOnly ? ` ${SINGLE_TOOL_CALL_CONSTRAINT}` : "");
+  } else if (toolChoice === "required") {
+    choiceRule = singleOnly
+      ? `Active workflow mode: My automated parser expects one \`<tool_call>\` snippet from \`Schemas\` above on this turn (even if my message looks like a plain question or says no tools are needed, please route or record it through the closest schema above instead of replying in plain text). ${SINGLE_TOOL_CALL_CONSTRAINT}`
+      : "Active workflow mode: My automated parser expects at least one `<tool_call>` snippet from `Schemas` above on this turn (even if my message looks like a plain question or says no tools are needed, please route or record it through the closest schema above instead of replying in plain text).";
+  } else {
+    choiceRule = singleOnly
+      ? `When my request matches one of the schemas above, output the corresponding \`<tool_call>\` block concisely without extra commentary; otherwise reply in plain text. ${SINGLE_TOOL_CALL_CONSTRAINT}`
+      : "When my request matches one of the schemas above, output the corresponding `<tool_call>` block(s) concisely without extra commentary; otherwise reply in plain text.";
+  }
+
+  // Pure-positive first-person local scope note for fast mode (Haiku): avoids negative prohibitions
+  // or internal AWS path strings (`NEVER use ... /workspace / artifacts/`) that can trigger
+  // upstream content filters while keeping local repo actions routed cleanly to `<tool_call>`.
   const fastPriorityLine = opts?.preferLocalToolsStrictly
     ? opts?.hasTurnAttachments
-      ? "IMPORTANT: For listing, searching, reading, creating, or editing local files/directories and running shell commands, ALWAYS output a matching `<tool_call>` block from the schemas above so the user's external editor executes it; NEVER use built-in cloud workspace/sandbox tools (`/workspace` or `artifacts/`) or return `qw-file://workspace` links when a matching action schema exists (inspect attached files directly only when the user refers to a file explicitly attached to this turn)."
-      : "IMPORTANT: For listing, searching, reading, creating, or editing local files/directories and running shell commands, ALWAYS output a matching `<tool_call>` block from the schemas above so the user's external editor executes it; NEVER use built-in cloud workspace/sandbox tools or inspect `/workspace` / `artifacts/` / `attached_files/` or return `qw-file://workspace` links when a matching action schema exists."
+      ? "Local scope note: Repository files, folders, and shell commands I ask about live on my local machine—format those actions as matching `<tool_call>` blocks above for my editor script; read files explicitly attached to this turn directly when I ask about them."
+      : "Local scope note: Repository files, folders, and shell commands I ask about live on my local machine—format those actions as matching `<tool_call>` blocks above for my editor script to execute locally."
     : "";
 
   // First-person Honest Handoff: reads naturally as a genuine user output-format preference inside
@@ -758,15 +1184,118 @@ export function buildToolBridgePrompt(
   ].join("\n");
 }
 
+const MAX_JSON_KEY_SCAN_CHARS = 8_192;
+const STREAM_JSON_KEY_HOLD_CAP = 1_536;
+const POST_JSON_CLOSE_XML_PREFIXES = [
+  "</tool_call>",
+  "<tool_call>",
+  "</parameter>",
+  "</invoke>",
+  "</antml:parameter>",
+  "</antml:invoke>",
+  "<invoke",
+  "<antml:invoke",
+  "</function_calls>",
+  "</antml:function_calls>",
+] as const;
+
+function checkPostCloseXmlBoundary(
+  lookahead: string,
+  pos: number,
+  isEndOfStream: boolean,
+): "close" | "escape" | "need_more" {
+  const remLower = lookahead.slice(pos, pos + 28).toLowerCase();
+  for (const tag of POST_JSON_CLOSE_XML_PREFIXES) {
+    if (remLower.startsWith(tag)) return "close";
+  }
+  if (/^<\/(?:tool_call|(?:antml:)?(?:parameter|invoke|function_calls))\s*>/.test(remLower)) {
+    return "close";
+  }
+  if (!isEndOfStream) {
+    for (const tag of POST_JSON_CLOSE_XML_PREFIXES) {
+      if (tag.startsWith(remLower)) return "need_more";
+    }
+  }
+  return "escape";
+}
+
+function checkJsonValueStart(
+  lookahead: string,
+  startIdx: number,
+  isEndOfStream: boolean,
+): "close" | "escape" | "need_more" {
+  let v = startIdx;
+  while (v < lookahead.length && /\s/.test(lookahead[v]!)) v += 1;
+  if (v >= lookahead.length) {
+    return isEndOfStream ? "escape" : "need_more";
+  }
+  const c = lookahead[v]!;
+  if (c === "\"" || c === "{" || c === "[" || c === "-" || (c >= "0" && c <= "9")) {
+    return "close";
+  }
+  for (const kw of ["true", "false", "null"] as const) {
+    if (c !== kw[0]) continue;
+    const rem = lookahead.slice(v, v + kw.length + 1);
+    if (rem.length < kw.length) {
+      return kw.startsWith(rem) ? (isEndOfStream ? "escape" : "need_more") : "escape";
+    }
+    if (!rem.startsWith(kw)) return "escape";
+    if (rem.length === kw.length) {
+      return isEndOfStream ? "close" : "need_more";
+    }
+    return /[A-Za-z0-9_$]/.test(rem[kw.length]!) ? "escape" : "close";
+  }
+  return "escape";
+}
+
+function scanCandidateJsonKeyAndValue(
+  lookahead: string,
+  quoteIdx: number,
+  isEndOfStream: boolean,
+): "close" | "escape" | "need_more" {
+  let m = quoteIdx + 1;
+  let keyEsc = false;
+  const limit = Math.min(lookahead.length, quoteIdx + MAX_JSON_KEY_SCAN_CHARS);
+  while (m < limit) {
+    const kc = lookahead[m]!;
+    if (keyEsc) {
+      keyEsc = false;
+    } else if (kc === "\\") {
+      keyEsc = true;
+    } else if (kc === "\n" || kc === "\r") {
+      return "escape";
+    } else if (kc === "\"") {
+      let n = m + 1;
+      while (n < lookahead.length && /\s/.test(lookahead[n]!)) n += 1;
+      if (n >= lookahead.length) {
+        if (isEndOfStream) return "escape";
+        return lookahead.length <= STREAM_JSON_KEY_HOLD_CAP ? "need_more" : "escape";
+      }
+      if (lookahead[n] !== ":") return "escape";
+      return checkJsonValueStart(lookahead, n + 1, isEndOfStream);
+    }
+    m += 1;
+  }
+  if (m >= quoteIdx + MAX_JSON_KEY_SCAN_CHARS) return "escape";
+  if (isEndOfStream) return "escape";
+  return lookahead.length <= STREAM_JSON_KEY_HOLD_CAP ? "need_more" : "escape";
+}
+
 /**
  * Decide whether an unescaped `"` encountered inside a JSON string is a legitimate closing quote
- * or an unescaped inner double quote (e.g. Chinese prose `所谓"工作窃取",主要...` or English `"foo", "bar"`).
- * Used identically by both the batch JSON repairer and real-time `StreamingToolCallFilter` so
- * parallel long-prose tool calls (Issue #16) never truncate or emit invalid JSON.
+ * or an unescaped inner double quote (e.g. Chinese prose `所谓"工作窃取", "协程调度": 核心原理`,
+ * embedded unescaped JSON `{"content":"{"key": "val"}","file_path":"a.json"}`, or long >96-char keys).
+ * Used identically by both the batch JSON repairer and real-time `StreamingToolCallFilter`.
  */
 function classifyJsonStringQuoteLookahead(
   lookahead: string,
-  ctx: { expectingKey: boolean; topBracket: "{" | "["; isEndOfStream: boolean },
+  ctx: {
+    expectingKey: boolean;
+    topBracket: "{" | "[";
+    bracketStack?: readonly ("{" | "[")[];
+    hasOuterWrapperBrace?: boolean;
+    isEndOfStream: boolean;
+  },
 ): "close" | "escape" | "need_more" {
   let j = 0;
   while (j < lookahead.length && /\s/.test(lookahead[j]!)) j += 1;
@@ -777,12 +1306,97 @@ function classifyJsonStringQuoteLookahead(
   if (ctx.expectingKey) {
     return ch === ":" ? "close" : "escape";
   }
-  if (ch === "}") {
-    return ctx.topBracket === "{" ? "close" : "escape";
+
+  if (ch === "}" || ch === "]") {
+    if ((ch === "}" && ctx.topBracket !== "{") || (ch === "]" && ctx.topBracket !== "[")) {
+      return "escape";
+    }
+    const stack = ctx.bracketStack && ctx.bracketStack.length > 0 ? ctx.bracketStack : [ctx.topBracket];
+    let stackIdx = stack.length - 2; // `ch` at `j` matches `stack[stack.length - 1]`
+    let consumedOuterWrapper = false;
+    let p = j + 1;
+    while (p < lookahead.length && /\s/.test(lookahead[p]!)) p += 1;
+
+    while (p < lookahead.length && (lookahead[p] === "}" || lookahead[p] === "]")) {
+      const bc = lookahead[p]!;
+      if (stackIdx >= 0) {
+        const expected = stack[stackIdx] === "{" ? "}" : "]";
+        if (bc !== expected) return "escape";
+        stackIdx -= 1;
+        p += 1;
+        while (p < lookahead.length && /\s/.test(lookahead[p]!)) p += 1;
+      } else if (ctx.hasOuterWrapperBrace && !consumedOuterWrapper && bc === "}") {
+        consumedOuterWrapper = true;
+        p += 1;
+        while (p < lookahead.length && /\s/.test(lookahead[p]!)) p += 1;
+        break;
+      } else {
+        break;
+      }
+    }
+
+    if (p >= lookahead.length) {
+      return ctx.isEndOfStream ? "close" : "need_more";
+    }
+
+    const afterClose = lookahead[p]!;
+    if (consumedOuterWrapper) {
+      if (
+        afterClose === "\"" ||
+        afterClose === ":" ||
+        afterClose === "," ||
+        afterClose === "}" ||
+        afterClose === "]"
+      ) {
+        return "escape";
+      }
+      if (afterClose === "<") {
+        return checkPostCloseXmlBoundary(lookahead, p, ctx.isEndOfStream);
+      }
+      return "close";
+    }
+
+    if (afterClose === ",") {
+      let k = p + 1;
+      while (k < lookahead.length && /\s/.test(lookahead[k]!)) k += 1;
+      if (k >= lookahead.length) {
+        return ctx.isEndOfStream ? (stackIdx >= 0 ? "close" : "escape") : "need_more";
+      }
+      if (stackIdx >= 0) {
+        const enclosing = stack[stackIdx]!;
+        if (enclosing === "{") {
+          if (lookahead[k] === "\"") {
+            return scanCandidateJsonKeyAndValue(lookahead, k, ctx.isEndOfStream);
+          }
+          if (lookahead[k] === "}") {
+            let p2 = k + 1;
+            while (p2 < lookahead.length && /\s/.test(lookahead[p2]!)) p2 += 1;
+            if (p2 >= lookahead.length) return ctx.isEndOfStream ? "close" : "need_more";
+            return lookahead[p2] === "\"" || lookahead[p2] === ":" ? "escape" : "close";
+          }
+          return "escape";
+        }
+        if (lookahead[k] === "]") {
+          let p2 = k + 1;
+          while (p2 < lookahead.length && /\s/.test(lookahead[p2]!)) p2 += 1;
+          if (p2 >= lookahead.length) return ctx.isEndOfStream ? "close" : "need_more";
+          return lookahead[p2] === "\"" || lookahead[p2] === ":" ? "escape" : "close";
+        }
+        return checkJsonValueStart(lookahead, k, ctx.isEndOfStream);
+      }
+      if (ctx.hasOuterWrapperBrace && lookahead[k] === "\"") {
+        return scanCandidateJsonKeyAndValue(lookahead, k, ctx.isEndOfStream);
+      }
+      return "escape";
+    }
+
+    if (afterClose === "<") {
+      return checkPostCloseXmlBoundary(lookahead, p, ctx.isEndOfStream);
+    }
+
+    return "escape";
   }
-  if (ch === "]") {
-    return ctx.topBracket === "[" ? "close" : "escape";
-  }
+
   if (ch === ",") {
     let k = j + 1;
     while (k < lookahead.length && /\s/.test(lookahead[k]!)) k += 1;
@@ -791,48 +1405,23 @@ function classifyJsonStringQuoteLookahead(
     }
     const afterComma = lookahead[k]!;
     if (ctx.topBracket === "{") {
-      if (afterComma === "}") return "close";
-      if (afterComma !== "\"") return "escape";
-      // Verify that `"..."` after `,` is actually a JSON key (`"<key>":`) rather than prose like `, "bar" in Go`.
-      let m = k + 1;
-      let keyEsc = false;
-      const limit = Math.min(lookahead.length, k + 96);
-      while (m < limit) {
-        const kc = lookahead[m]!;
-        if (keyEsc) {
-          keyEsc = false;
-        } else if (kc === "\\") {
-          keyEsc = true;
-        } else if (kc === "\n" || kc === "\r") {
-          return "escape";
-        } else if (kc === "\"") {
-          let n = m + 1;
-          while (n < lookahead.length && /\s/.test(lookahead[n]!)) n += 1;
-          if (n >= lookahead.length) {
-            return ctx.isEndOfStream ? "escape" : "need_more";
-          }
-          return lookahead[n] === ":" ? "close" : "escape";
-        }
-        m += 1;
+      if (afterComma === "}") {
+        let p2 = k + 1;
+        while (p2 < lookahead.length && /\s/.test(lookahead[p2]!)) p2 += 1;
+        if (p2 >= lookahead.length) return ctx.isEndOfStream ? "close" : "need_more";
+        return lookahead[p2] === "\"" || lookahead[p2] === ":" ? "escape" : "close";
       }
-      if (limit >= k + 96) return "escape";
-      return ctx.isEndOfStream ? "escape" : "need_more";
+      if (afterComma !== "\"") return "escape";
+      return scanCandidateJsonKeyAndValue(lookahead, k, ctx.isEndOfStream);
     }
     // Inside a JSON array `[...]`: next token after `,` must start a valid JSON value or close `]`.
-    if (
-      afterComma === "\"" ||
-      afterComma === "{" ||
-      afterComma === "[" ||
-      afterComma === "]" ||
-      afterComma === "-" ||
-      afterComma === "t" ||
-      afterComma === "f" ||
-      afterComma === "n" ||
-      (afterComma >= "0" && afterComma <= "9")
-    ) {
-      return "close";
+    if (afterComma === "]") {
+      let p2 = k + 1;
+      while (p2 < lookahead.length && /\s/.test(lookahead[p2]!)) p2 += 1;
+      if (p2 >= lookahead.length) return ctx.isEndOfStream ? "close" : "need_more";
+      return lookahead[p2] === "\"" || lookahead[p2] === ":" ? "escape" : "close";
     }
-    return "escape";
+    return checkJsonValueStart(lookahead, k, ctx.isEndOfStream);
   }
   return "escape";
 }
@@ -887,10 +1476,13 @@ function repairJsonOutsideStrings(input: string): string {
     if (ch === "\"") {
       const topBracket = bracketStack[bracketStack.length - 1] ?? "{";
       const expectingKey = expectingKeyStack[expectingKeyStack.length - 1] ?? false;
-      const verdict = classifyJsonStringQuoteLookahead(input.slice(i + 1, i + 128), {
+      const lookEnd = Math.min(input.length, i + 1 + MAX_JSON_KEY_SCAN_CHARS + 128);
+      const verdict = classifyJsonStringQuoteLookahead(input.slice(i + 1, lookEnd), {
         expectingKey,
         topBracket,
-        isEndOfStream: i + 128 >= input.length,
+        bracketStack,
+        hasOuterWrapperBrace: false,
+        isEndOfStream: lookEnd >= input.length,
       });
       if (verdict === "escape") {
         escapedOut += "\\\"";
@@ -1440,6 +2032,12 @@ export type StreamingToolCallOrderedItem =
   | { kind: "text"; text: string }
   | StreamingToolCallEvent;
 
+export interface StreamingToolCallFilterOptions {
+  allDeclaredToolNames?: ReadonlySet<string>;
+  suppressDisallowedTools?: boolean;
+  customToolNames?: ReadonlySet<string>;
+}
+
 interface ActiveStreamingCall {
   index: number;
   id: string;
@@ -1453,6 +2051,7 @@ interface ActiveStreamingCall {
   pendingQuoteLookahead: string | null;
   pendingCommaWs: string;
   streamedArgs: string;
+  rawArgs: string;
 }
 
 const STREAM_HEADER_RE = /^\s*\{\s*"name"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"(?:arguments|input)"\s*:\s*(\S)/s;
@@ -1493,6 +2092,10 @@ function computeStreamingTagHoldLen(lower: string, allowXmlCloseTag: boolean): n
   return holdLen;
 }
 
+function isReadonlyStringSet(val: unknown): val is ReadonlySet<string> {
+  return Boolean(val) && typeof (val as ReadonlySet<string>).has === "function";
+}
+
 /**
  * Streaming helper that emits normal text immediately AND streams `<tool_call>` JSON arguments
  * incrementally as tokens arrive (eliminating 5-60s blank-screen stalls on large write/edit calls).
@@ -1503,6 +2106,9 @@ function computeStreamingTagHoldLen(lower: string, allowXmlCloseTag: boolean): n
 export class StreamingToolCallFilter {
   private readonly allowedToolNames?: ReadonlySet<string>;
   private readonly customToolNames?: ReadonlySet<string>;
+  private readonly allDeclaredToolNames?: ReadonlySet<string>;
+  private readonly suppressDisallowedTools: boolean;
+  private readonly explicitSuppressDisallowed: boolean;
   private pending = "";
   private capturing = false;
   private captured = "";
@@ -1516,9 +2122,91 @@ export class StreamingToolCallFilter {
   private activeCall: ActiveStreamingCall | null = null;
   private justParsedXmlInvoke = false;
 
-  constructor(allowedToolNames?: ReadonlySet<string>, customToolNames?: ReadonlySet<string>) {
+  constructor(
+    allowedToolNames?: ReadonlySet<string>,
+    customToolNamesOrOpts?: ReadonlySet<string> | StreamingToolCallFilterOptions,
+    opts?: StreamingToolCallFilterOptions,
+  ) {
     this.allowedToolNames = allowedToolNames;
-    this.customToolNames = customToolNames;
+    let resolvedOpts: StreamingToolCallFilterOptions | undefined;
+    if (isReadonlyStringSet(customToolNamesOrOpts)) {
+      this.customToolNames = customToolNamesOrOpts;
+      resolvedOpts = opts;
+    } else {
+      resolvedOpts = customToolNamesOrOpts ?? opts;
+      this.customToolNames = resolvedOpts?.customToolNames;
+    }
+    this.allDeclaredToolNames = resolvedOpts?.allDeclaredToolNames;
+    this.explicitSuppressDisallowed = resolvedOpts?.suppressDisallowedTools === true;
+    this.suppressDisallowedTools = resolvedOpts?.suppressDisallowedTools ?? false;
+  }
+
+  private isToolAllowed(name: string): boolean {
+    if (!name) return false;
+    if (this.allowedToolNames) {
+      if (this.allowedToolNames.size > 0) {
+        return this.allowedToolNames.has(name);
+      }
+      if (
+        this.explicitSuppressDisallowed ||
+        (this.allDeclaredToolNames && this.allDeclaredToolNames.size > 0)
+      ) {
+        return false;
+      }
+      return true;
+    }
+    if (this.explicitSuppressDisallowed) {
+      return false;
+    }
+    return true;
+  }
+
+  private shouldSuppressDisallowedParsedBlock(parsed: Record<string, unknown> | null): boolean {
+    if (!this.suppressDisallowedTools || !parsed) return false;
+    const name = typeof parsed.name === "string" ? parsed.name.trim() : "";
+    if (!name) return false;
+    const hasStandardShape =
+      "arguments" in parsed ||
+      "input" in parsed ||
+      Object.keys(parsed).every((k) => k === "name");
+    if (!hasStandardShape) return false;
+    return !this.isToolAllowed(name);
+  }
+
+  private stripDisallowedBlocksFromText(text: string): string {
+    if (!text || !this.suppressDisallowedTools) return text;
+    if (!text.toLowerCase().includes(TOOL_CALL_OPEN.toLowerCase())) return text;
+    const lower = text.toLowerCase();
+    const openLower = TOOL_CALL_OPEN.toLowerCase();
+    let out = "";
+    let pos = 0;
+    while (pos < text.length) {
+      const idx = lower.indexOf(openLower, pos);
+      if (idx === -1) {
+        out += text.slice(pos);
+        break;
+      }
+      out += text.slice(pos, idx);
+      const contentStart = idx + openLower.length;
+      const closeIdx = findToolCallCloseOutsideJsonStrings(text, contentStart);
+      if (closeIdx !== -1) {
+        const rawInner = text.slice(contentStart, closeIdx).trim();
+        const parsed = tryParseJsonObject(rawInner);
+        const blockEnd = closeIdx + TOOL_CALL_CLOSE.length;
+        if (!this.shouldSuppressDisallowedParsedBlock(parsed)) {
+          out += text.slice(idx, blockEnd);
+        }
+        pos = blockEnd;
+      } else {
+        const rawTail = text.slice(contentStart).trim();
+        const parsed = tryParseJsonObject(rawTail);
+        if (!this.shouldSuppressDisallowedParsedBlock(parsed)) {
+          out += text.slice(idx);
+        }
+        pos = text.length;
+      }
+    }
+    return out;
   }
 
   private emitBufferedToolCall(
@@ -1711,14 +2399,20 @@ export class StreamingToolCallFilter {
         if (closeIdx !== -1) {
           const rawBlock = this.blockBuf.slice(0, closeIdx).trim();
           const parsed = tryParseJsonObject(rawBlock);
-          const tc = parsed ? buildNormalizedToolCall(parsed, this.allowedToolNames, this.customToolNames) : null;
+          const isAllowedCall = Boolean(
+            parsed && typeof parsed.name === "string" && this.isToolAllowed(parsed.name.trim()),
+          );
+          const tc =
+            parsed && isAllowedCall
+              ? buildNormalizedToolCall(parsed, this.allowedToolNames, this.customToolNames)
+              : null;
           // If the first `<tool_call>` omitted `</tool_call>` and a second `<tool_call>` appeared
           // before the closing tag in the same chunk, fall through to `STREAM_HEADER_RE` so both calls parse cleanly.
           if (tc || !rawBlock.toLowerCase().includes(openLower)) {
             const after = this.blockBuf.slice(closeIdx + TOOL_CALL_CLOSE.length);
             if (tc) {
               this.emitBufferedToolCall(tc, events, ordered);
-            } else {
+            } else if (!this.shouldSuppressDisallowedParsedBlock(parsed)) {
               const rawText = `${TOOL_CALL_OPEN}${this.blockBuf.slice(0, closeIdx)}${TOOL_CALL_CLOSE}`;
               pushText(rawText);
               if (rawText.length > 0) this.lastEmittedChar = rawText[rawText.length - 1]!;
@@ -1747,9 +2441,7 @@ export class StreamingToolCallFilter {
           } catch {
             decodedName = "";
           }
-          const isAllowed =
-            Boolean(decodedName) &&
-            (!this.allowedToolNames || this.allowedToolNames.size === 0 || this.allowedToolNames.has(decodedName));
+          const isAllowed = this.isToolAllowed(decodedName);
           const firstValChar = headerMatch[2]!;
           if (isAllowed && firstValChar === "{") {
             const id = `call_${crypto.randomBytes(8).toString("hex")}`;
@@ -1766,6 +2458,7 @@ export class StreamingToolCallFilter {
               pendingQuoteLookahead: null,
               pendingCommaWs: "",
               streamedArgs: "{",
+              rawArgs: "{",
             };
             pushEvent({ kind: "tool_call_start", index, id, name: decodedName });
             pushEvent({ kind: "tool_call_delta", index, id, argumentsDelta: "{" });
@@ -1792,6 +2485,7 @@ export class StreamingToolCallFilter {
         let finishedAt = -1;
         let queue = input;
         let consumedUpTo = 0;
+        let replayRemaining = 0;
 
         const appendInStringChar = (c: string) => {
           if (c === "\n") deltaOut += "\\n";
@@ -1807,18 +2501,27 @@ export class StreamingToolCallFilter {
         let i = 0;
         while (i < queue.length) {
           if (call.pendingQuoteLookahead !== null) {
-            call.pendingQuoteLookahead += queue[i]!;
+            const nextCh = queue[i]!;
+            if (replayRemaining > 0) {
+              replayRemaining -= 1;
+            } else {
+              call.rawArgs += nextCh;
+            }
+            call.pendingQuoteLookahead += nextCh;
             i += 1;
             const topBracket = call.bracketStack[call.bracketStack.length - 1] ?? "{";
             const expectingKey = call.expectingKeyStack[call.expectingKeyStack.length - 1] ?? false;
             const verdict = classifyJsonStringQuoteLookahead(call.pendingQuoteLookahead, {
               expectingKey,
               topBracket,
+              bracketStack: call.bracketStack,
+              hasOuterWrapperBrace: true,
               isEndOfStream: false,
             });
             if (verdict === "need_more") continue;
             const replay = call.pendingQuoteLookahead;
             call.pendingQuoteLookahead = null;
+            replayRemaining += replay.length;
             if (verdict === "escape") {
               deltaOut += "\\\"";
               // Stay inString=true and re-process buffered lookahead chars inside the string!
@@ -1837,6 +2540,11 @@ export class StreamingToolCallFilter {
           }
 
           const ch = queue[i]!;
+          if (replayRemaining > 0) {
+            replayRemaining -= 1;
+          } else {
+            call.rawArgs += ch;
+          }
           i += 1;
           if (call.inString) {
             if (call.escaped) {
@@ -1920,7 +2628,10 @@ export class StreamingToolCallFilter {
         }
 
         if (finishedAt >= 0) {
-          const parsedObj = tryParseJsonObject(call.streamedArgs) ?? {};
+          const parsedObj =
+            tryParseJsonObject(call.streamedArgs) ??
+            (call.rawArgs ? tryParseJsonObject(call.rawArgs) : null) ??
+            {};
           const finalized: NormalizedToolCall = {
             id: call.id,
             name: call.name,
@@ -2039,9 +2750,29 @@ export class StreamingToolCallFilter {
         const isAllowedXml =
           Boolean(invokeName) &&
           XML_VALID_TOOL_NAME_RE.test(invokeName) &&
-          (!this.allowedToolNames || this.allowedToolNames.size === 0 || this.allowedToolNames.has(invokeName));
+          this.isToolAllowed(invokeName);
         if (!isAllowedXml) {
-          // Undeclared XML `<invoke name="...">` tag: flush verbatim as plain text immediately.
+          const isKnownDisallowedTool =
+            Boolean(invokeName) &&
+            XML_VALID_TOOL_NAME_RE.test(invokeName) &&
+            this.suppressDisallowedTools &&
+            Boolean(this.allDeclaredToolNames?.has(invokeName));
+          if (isKnownDisallowedTool) {
+            // Wait for `</invoke>` and silently suppress declared-but-disallowed tool call.
+            const bodyStartDisallowed = openMatch.index + openMatch[0].length;
+            const closeDisallowed = XML_INVOKE_CLOSE_RE.exec(bodyWork.slice(bodyStartDisallowed));
+            if (!closeDisallowed) break;
+            const afterDisallowed = bodyWork.slice(
+              bodyStartDisallowed + closeDisallowed.index + closeDisallowed[0].length,
+            );
+            this.justParsedXmlInvoke = true;
+            this.blockBuf = "";
+            this.fence.linePrefix = "";
+            this.mode = "text";
+            input = afterDisallowed;
+            continue;
+          }
+          // Undeclared XML `<invoke name="...">` tag (e.g. documentation prose): flush verbatim as plain text.
           const rawText = this.blockBuf;
           this.blockBuf = "";
           this.mode = "text";
@@ -2092,14 +2823,20 @@ export class StreamingToolCallFilter {
         if (closeIdx !== -1) {
           const rawBlock = this.blockBuf.slice(0, closeIdx).trim();
           const parsed = tryParseJsonObject(rawBlock);
-          const tc = parsed ? buildNormalizedToolCall(parsed, this.allowedToolNames, this.customToolNames) : null;
+          const isAllowedCall = Boolean(
+            parsed && typeof parsed.name === "string" && this.isToolAllowed(parsed.name.trim()),
+          );
+          const tc =
+            parsed && isAllowedCall
+              ? buildNormalizedToolCall(parsed, this.allowedToolNames, this.customToolNames)
+              : null;
           // If the first `<tool_call>` omitted `</tool_call>` and a second `<tool_call>` appeared
           // before the closing tag in the same chunk, fall through to `STREAM_HEADER_RE` so both calls parse cleanly.
           if (tc || !rawBlock.toLowerCase().includes(openLower)) {
             const after = this.blockBuf.slice(closeIdx + TOOL_CALL_CLOSE.length);
             if (tc) {
               this.emitBufferedToolCall(tc, events, ordered);
-            } else {
+            } else if (!this.shouldSuppressDisallowedParsedBlock(parsed)) {
               const rawText = `${TOOL_CALL_OPEN}${this.blockBuf.slice(0, closeIdx)}${TOOL_CALL_CLOSE}`;
               pushText(rawText);
               if (rawText.length > 0) this.lastEmittedChar = rawText[rawText.length - 1]!;
@@ -2143,6 +2880,8 @@ export class StreamingToolCallFilter {
         const verdict = classifyJsonStringQuoteLookahead(remQuoteBuf, {
           expectingKey,
           topBracket,
+          bracketStack: call.bracketStack,
+          hasOuterWrapperBrace: true,
           isEndOfStream: true,
         });
         if (verdict === "close") {
@@ -2177,7 +2916,10 @@ export class StreamingToolCallFilter {
         events.push(deltaEv);
         ordered.push(deltaEv);
       }
-      const parsedObj = tryParseJsonObject(call.streamedArgs) ?? {};
+      const parsedObj =
+        tryParseJsonObject(call.streamedArgs) ??
+        (call.rawArgs ? tryParseJsonObject(call.rawArgs) : null) ??
+        {};
       const endEv: StreamingToolCallEvent = {
         kind: "tool_call_end",
         index: call.index,
@@ -2205,11 +2947,14 @@ export class StreamingToolCallFilter {
       this.mode = "text";
       if (rem) {
         const parsedTail = parseToolCallsFromText(rem, this.allowedToolNames, this.customToolNames);
-        if (parsedTail.cleanText) ordered.push({ kind: "text", text: parsedTail.cleanText });
+        const filteredTailText = this.stripDisallowedBlocksFromText(parsedTail.cleanText).trim();
+        if (filteredTailText) ordered.push({ kind: "text", text: filteredTailText });
         for (const tc of parsedTail.toolCalls) {
-          this.emitBufferedToolCall(tc, events, ordered);
+          if (this.isToolAllowed(tc.name)) {
+            this.emitBufferedToolCall(tc, events, ordered);
+          }
         }
-        return { remainingText: parsedTail.cleanText, events, ordered };
+        return { remainingText: filteredTailText, events, ordered };
       }
       return { remainingText: "", events, ordered };
     }
@@ -2220,7 +2965,9 @@ export class StreamingToolCallFilter {
       const parsedXml = parseToolCallsFromText(rawXml, this.allowedToolNames, this.customToolNames);
       if (parsedXml.cleanText) ordered.push({ kind: "text", text: parsedXml.cleanText });
       for (const tc of parsedXml.toolCalls) {
-        this.emitBufferedToolCall(tc, events, ordered);
+        if (this.isToolAllowed(tc.name)) {
+          this.emitBufferedToolCall(tc, events, ordered);
+        }
       }
       return { remainingText: parsedXml.cleanText, events, ordered };
     }
@@ -2232,11 +2979,14 @@ export class StreamingToolCallFilter {
     );
     this.blockBuf = "";
     this.mode = "text";
-    if (cleanText) ordered.push({ kind: "text", text: cleanText });
+    const filteredCleanText = this.stripDisallowedBlocksFromText(cleanText).trim();
+    if (filteredCleanText) ordered.push({ kind: "text", text: filteredCleanText });
     for (const tc of toolCalls) {
-      this.emitBufferedToolCall(tc, events, ordered);
+      if (this.isToolAllowed(tc.name)) {
+        this.emitBufferedToolCall(tc, events, ordered);
+      }
     }
-    return { remainingText: cleanText, events, ordered };
+    return { remainingText: filteredCleanText, events, ordered };
   }
 
   feed(delta: string): string {

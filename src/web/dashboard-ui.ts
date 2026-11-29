@@ -204,11 +204,12 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     }
     .login-box {
       width: 100%;
-      max-width: 360px;
+      max-width: 380px;
       background: var(--panel);
       border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 28px 24px;
+      border-radius: 10px;
+      padding: 28px 24px 22px;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.06);
     }
     .login-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
     .login-mark {
@@ -216,11 +217,23 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       border-radius: 5px; display: flex; align-items: center; justify-content: center;
     }
     .login-head h1 { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
-    .login-desc { color: var(--fg-muted); font-size: 12px; margin-bottom: 20px; }
+    .login-desc { color: var(--fg-muted); font-size: 12px; margin-bottom: 18px; line-height: 1.55; }
     .login-form { display: flex; flex-direction: column; gap: 12px; }
-    .login-form input { width: 100%; padding: 8px 11px; }
-    .login-form button { width: 100%; padding: 8px 12px; font-size: 13px; }
-    .login-err { color: var(--err); font-size: 12px; min-height: 18px; }
+    .login-form input { width: 100%; padding: 8px 11px; height: 36px; }
+    .login-form button[type="submit"] { width: 100%; padding: 8px 12px; height: 36px; font-size: 13px; }
+    .pwd-wrap { position: relative; display: flex; align-items: center; }
+    .pwd-wrap input { padding-right: 36px; }
+    .pwd-eye-btn {
+      position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+      width: 28px; height: 28px; padding: 0; border: none; background: transparent;
+      color: var(--fg-muted); border-radius: 5px;
+    }
+    .pwd-eye-btn:hover { background: var(--panel-hover); color: var(--fg); border-color: transparent; }
+    .login-err { color: var(--err); font-size: 12px; min-height: 16px; }
+    .login-foot {
+      margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);
+      font-size: 11px; color: var(--fg-faint); text-align: center; line-height: 1.5;
+    }
 
     /* App Shell */
     #appShell {
@@ -232,7 +245,54 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     }
     @media (max-width: 860px) {
       #appShell { grid-template-columns: 1fr; }
-      aside { position: static !important; height: auto !important; border-right: none !important; border-bottom: 1px solid var(--border); }
+      aside {
+        position: static !important;
+        height: auto !important;
+        border-right: none !important;
+        border-bottom: 1px solid var(--border);
+        padding: 10px 14px 10px !important;
+      }
+      .brand-row {
+        padding: 0 2px 8px !important;
+        margin-bottom: 8px !important;
+      }
+      .nav-list {
+        flex-direction: row !important;
+        overflow-x: auto;
+        gap: 6px !important;
+        padding-bottom: 2px;
+        scrollbar-width: none;
+      }
+      .nav-list::-webkit-scrollbar { display: none; }
+      .nav-item {
+        width: auto !important;
+        flex-shrink: 0;
+        padding: 6px 10px !important;
+        font-size: 12px !important;
+        height: 32px;
+      }
+      .topbar {
+        height: auto !important;
+        min-height: 48px;
+        padding: 8px 14px !important;
+        flex-wrap: wrap;
+        gap: 6px 10px !important;
+      }
+      .topbar-left { white-space: nowrap; flex-shrink: 0; font-size: 13.5px !important; }
+      .topbar-right { flex-wrap: nowrap; gap: 2px !important; margin-left: auto; }
+      .tb-icon-btn { min-width: 38px !important; height: 34px !important; padding: 2px 6px !important; }
+      .tb-lbl { font-size: 10px !important; }
+      .workspace { padding: 14px 12px !important; }
+      th.ops-cell, td.ops-cell {
+        position: static !important;
+        box-shadow: none !important;
+        border-left: 1px solid var(--border);
+      }
+    }
+    @media (max-width: 560px) {
+      .sync-time { display: none; }
+      .tb-lbl { display: none; }
+      .tb-icon-btn { min-width: 32px !important; width: 32px; padding: 0 !important; }
     }
 
     aside {
@@ -326,11 +386,20 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
     }
     @media (max-width: 1120px) { .metric-strip { grid-template-columns: repeat(3, 1fr); } }
-    @media (max-width: 720px) { .metric-strip { grid-template-columns: repeat(2, 1fr); } }
-    .metric-cell { background: var(--panel); padding: 15px 18px; }
-    .metric-k { font-size: 12px; color: var(--fg-muted); margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }
-    .metric-v { font-size: 23px; font-weight: 600; letter-spacing: -0.025em; line-height: 1.2; font-variant-numeric: tabular-nums; }
-    .metric-s { font-size: 11.5px; color: var(--fg-muted); margin-top: 6px; font-variant-numeric: tabular-nums; }
+    @media (max-width: 720px) {
+      .metric-strip { grid-template-columns: repeat(2, 1fr); }
+      .metric-strip .metric-cell:last-child:nth-child(odd) { grid-column: 1 / -1; }
+    }
+    .metric-cell { background: var(--panel); padding: 15px 16px; min-width: 0; }
+    .metric-k { font-size: 12px; color: var(--fg-muted); margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; gap: 6px; white-space: nowrap; }
+    .metric-v { font-size: 22px; font-weight: 600; letter-spacing: -0.025em; line-height: 1.2; font-variant-numeric: tabular-nums; }
+    .metric-s { font-size: 11.5px; color: var(--fg-muted); margin-top: 6px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .metric-link {
+      display: inline; height: auto; padding: 0; border: none; background: transparent;
+      color: var(--err); font-size: inherit; font-weight: 600; cursor: pointer;
+      text-decoration: underline dotted; text-underline-offset: 2px;
+    }
+    .metric-link:hover { background: transparent; border: none; opacity: 0.85; }
 
     /* Overview charts (inline SVG, no external libs) */
     .ov-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
@@ -458,16 +527,21 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       font-size: 12.5px;
     }
     th {
-      text-align: left; padding: 9px 11px; font-size: 11px; font-weight: 500;
+      text-align: left; padding: 9px 10px; font-size: 11px; font-weight: 500;
       color: var(--fg-muted); background: var(--subtle); border-bottom: 1px solid var(--border);
       white-space: nowrap;
     }
     td {
-      padding: 10px 11px; border-bottom: 1px solid var(--border); vertical-align: middle;
+      padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle;
       white-space: nowrap; background: var(--panel);
     }
+    table.logs-table { width: 100%; }
+    table.logs-table th, table.logs-table td { padding: 9px 9px; }
+    table.cred-table { width: 100%; }
     tr:last-child td { border-bottom: none; }
-    tr.row-disabled td:not(.ops-cell) { opacity: 0.52; }
+    tr.row-disabled td { background: color-mix(in srgb, var(--panel) 94%, var(--subtle) 6%); }
+    tr.row-disabled .acct-title, tr.row-disabled .acct-meta { opacity: 0.68; }
+    tr.row-disabled td:not(.ops-cell) .muted-on-off { opacity: 0.58; }
     tr.clickable-row { cursor: pointer; transition: background-color 0.1s; }
     tr.clickable-row:hover td, tr:hover td { background: var(--panel-hover); }
     tr.row-picked td { background: var(--subtle); }
@@ -477,7 +551,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       z-index: 3;
       background: var(--panel);
       border-left: 1px solid var(--border);
-      box-shadow: -8px 0 12px -8px rgba(0, 0, 0, 0.18);
+      box-shadow: -8px 0 12px -8px rgba(0, 0, 0, 0.14);
     }
     :root[data-theme="dark"] th.ops-cell, :root[data-theme="dark"] td.ops-cell {
       box-shadow: -8px 0 12px -8px rgba(0, 0, 0, 0.55);
@@ -487,24 +561,44 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     tr.row-picked td.ops-cell { background: var(--subtle); }
     .ops-stack { display: flex; flex-wrap: nowrap; gap: 4px; width: max-content; }
     .ops-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; width: max-content; }
-    .bill-cell, .run-cell { white-space: normal; max-width: 220px; }
+    .bill-cell, .run-cell { white-space: normal; max-width: 215px; }
     .bill-cell > div, .run-cell > div { white-space: normal; }
 
     .status-line { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }
     .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
     .dot-ok { background: var(--ok); }
     .dot-warn { background: var(--warn); }
+    .dot-orange { background: #ea580c; }
+    .dot-revoked { background: #9333ea; }
     .dot-err { background: var(--err); }
     .dot-off { background: var(--fg-faint); }
     @keyframes pulseOp { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
     .dot-pulse { background: var(--warn); animation: pulseOp 1.2s infinite; }
 
-    .tag {
-      display: inline-block; white-space: nowrap; padding: 2px 7px; font-size: 11px; font-weight: 500;
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+      padding: 2px 8px; font-size: 11.5px; font-weight: 600; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--subtle); color: var(--fg-muted);
+    }
+    .status-pill.st-healthy { color: var(--ok); background: rgba(16,185,129,0.10); border-color: rgba(16,185,129,0.32); }
+    .status-pill.st-cooldown { color: #b45309; background: rgba(245,158,11,0.12); border-color: rgba(245,158,11,0.38); }
+    :root[data-theme="dark"] .status-pill.st-cooldown { color: #fbbf24; }
+    .status-pill.st-monthly { color: #c2410c; background: rgba(234,88,12,0.11); border-color: rgba(234,88,12,0.36); }
+    :root[data-theme="dark"] .status-pill.st-monthly { color: #fb923c; }
+    .status-pill.st-revoked { color: #7e22ce; background: rgba(147,51,234,0.10); border-color: rgba(147,51,234,0.34); }
+    :root[data-theme="dark"] .status-pill.st-revoked { color: #c084fc; }
+    .status-pill.st-suspended { color: #b91c1c; background: rgba(220,38,38,0.12); border-color: rgba(220,38,38,0.44); }
+    :root[data-theme="dark"] .status-pill.st-suspended { color: #f87171; background: rgba(239,68,68,0.18); border-color: rgba(239,68,68,0.48); }
+    .status-pill.st-disabled { color: var(--fg-muted); background: var(--subtle); border-color: var(--border); }
+
+    .tag, .badge {
+      display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+      padding: 2px 7px; font-size: 11px; font-weight: 500;
       border: 1px solid var(--border); border-radius: 4px; color: var(--fg-muted);
       background: var(--subtle);
     }
     .tag-ok { color: var(--ok); border-color: rgba(16,185,129,0.35); }
+    .tag-err { color: var(--err); background: rgba(239,68,68,0.10); border-color: rgba(239,68,68,0.38); }
     .tag-info { color: #1d4ed8; background: #eff6ff; border-color: rgba(59,130,246,0.32); }
     [data-theme="dark"] .tag-info { color: #93c5fd; background: rgba(59,130,246,0.16); border-color: rgba(96,165,250,0.32); }
     .tag-group {
@@ -521,6 +615,111 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     }
     .tag-group-empty:hover { opacity: 1; color: var(--fg); border-color: var(--border-strong); }
     .tag-warn { color: var(--warn); border-color: rgba(245,158,11,0.35); }
+
+    /* Form field wrapper (used by Assign Group, Batch Proxy, etc.) */
+    .field { display: flex; flex-direction: column; gap: 6px; }
+    .field > label { font-size: 12px; font-weight: 500; color: var(--fg); }
+
+    /* Multi-select Status Filter Dropdown */
+    .ms-dd { position: relative; display: inline-flex; align-items: center; }
+    .ms-trigger {
+      height: 32px; min-width: 142px; max-width: 240px; padding: 0 28px 0 10px;
+      background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px;
+      font: inherit; font-size: 12.5px; font-weight: 400;
+      display: inline-flex; align-items: center; justify-content: flex-start; gap: 6px;
+      cursor: pointer; white-space: nowrap; text-align: left; position: relative;
+      transition: border-color 0.12s, background-color 0.12s;
+    }
+    .ms-trigger:hover { border-color: var(--border-strong); background: var(--panel-hover); }
+    .ms-dd.open .ms-trigger { border-color: var(--fg-muted); }
+    .ms-dd.has-filter .ms-trigger { border-color: var(--fg); font-weight: 500; }
+    .ms-trigger-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+    .ms-chev {
+      position: absolute; right: 9px; top: 50%; transform: translateY(-50%);
+      width: 12px; height: 12px; color: var(--fg-muted); pointer-events: none; transition: transform 0.14s ease;
+    }
+    .ms-dd.open .ms-chev { transform: translateY(-50%) rotate(180deg); }
+    .ms-menu {
+      position: fixed; z-index: 125; display: none;
+      width: 248px; padding: 6px;
+      background: var(--panel); color: var(--fg);
+      border: 1px solid var(--border-strong); border-radius: 8px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
+    }
+    .ms-dd.open .ms-menu { display: block; }
+    .ms-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 3px 4px 6px; margin-bottom: 4px; border-bottom: 1px solid var(--border);
+    }
+    .ms-preset {
+      height: 22px; padding: 0 7px; font-size: 11px; border-radius: 4px;
+      background: var(--subtle); border: 1px solid var(--border); color: var(--fg-muted);
+    }
+    .ms-preset:hover { color: var(--fg); border-color: var(--border-strong); }
+    .ms-item {
+      display: flex; align-items: center; gap: 8px;
+      padding: 6px 7px; border-radius: 5px; cursor: pointer; font-size: 12px;
+      user-select: none; transition: background-color 0.1s;
+    }
+    .ms-item:hover { background: var(--panel-hover); }
+    .ms-item input[type="checkbox"] { flex-shrink: 0; margin: 0; }
+    .ms-item-lbl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ms-count {
+      font-size: 11px; color: var(--fg-muted); background: var(--subtle);
+      border: 1px solid var(--border); border-radius: 99px; padding: 0 6px; min-width: 22px; text-align: center;
+    }
+
+    /* Split Quota Sync Button */
+    .sync-split { position: relative; display: inline-flex; align-items: stretch; }
+    .sync-split-main { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+    .sync-split-caret {
+      border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: none;
+      padding: 0 7px; min-width: 28px;
+    }
+    .sync-split.open .sync-split-caret { border-color: var(--fg-muted); background: var(--panel-hover); }
+    .sync-split-menu {
+      position: fixed; z-index: 125; display: none; min-width: 210px; padding: 4px;
+      background: var(--panel); color: var(--fg); border: 1px solid var(--border-strong);
+      border-radius: 8px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
+    }
+    .sync-split.open .sync-split-menu { display: block; }
+
+    /* Auto-save status indicator & ENV chip & Help tip */
+    .autosave-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      height: 26px; padding: 0 10px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
+      border: 1px solid var(--border); background: var(--subtle); color: var(--fg-muted);
+      transition: color 0.15s, border-color 0.15s, background-color 0.15s;
+    }
+    .autosave-pill.saved { color: var(--ok); border-color: rgba(16,185,129,0.34); background: rgba(16,185,129,0.08); }
+    .autosave-pill.saving { color: var(--fg); border-color: var(--border-strong); }
+    .autosave-pill.err { color: var(--err); border-color: rgba(239,68,68,0.38); background: rgba(239,68,68,0.08); }
+    .env-chip {
+      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px; font-weight: 400; color: var(--fg-faint);
+      background: var(--subtle); border: 1px solid var(--border); border-radius: 4px;
+      padding: 1px 5px; margin-left: 6px; vertical-align: middle;
+    }
+    .help-tip {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 15px; height: 15px; border-radius: 999px; margin-left: 4px;
+      font-size: 10px; font-weight: 600; color: var(--fg-muted);
+      border: 1px solid var(--border-strong); background: var(--panel);
+      cursor: help; vertical-align: middle;
+    }
+
+    /* Plain-language Diagnostic Banner in Trace Drawer */
+    .diag-banner {
+      padding: 10px 12px; border-radius: 8px; font-size: 12px; line-height: 1.55;
+      border: 1px solid var(--border); background: var(--subtle); color: var(--fg);
+    }
+    .diag-banner.err {
+      border-color: rgba(220,38,38,0.42); background: rgba(220,38,38,0.08); color: var(--fg);
+    }
+    .diag-banner.warn {
+      border-color: rgba(245,158,11,0.42); background: rgba(245,158,11,0.09); color: var(--fg);
+    }
+    .diag-banner strong { display: block; margin-bottom: 3px; font-size: 12.5px; }
 
     .qbar-cell { width: 128px; min-width: 128px; max-width: 128px; }
     .qbar-top { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; font-size: 11.5px; margin-bottom: 4px; min-width: 0; }
@@ -637,7 +836,9 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     .ck-card-id { font-weight: 600; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .ck-card-name { font-size: 11px; color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .preset-pills { display: flex; gap: 4px; flex-wrap: nowrap; margin-top: 6px; }
-    .preset-pills .btn-xs { padding: 3px 8px; font-size: 11px; white-space: nowrap; }
+    .preset-pills .btn-xs { padding: 3px 8px; font-size: 11px; white-space: nowrap; transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease; }
+    .preset-pills .btn-xs.active { background: var(--fg); color: var(--bg); border-color: var(--fg); font-weight: 500; }
+    .preset-pills .btn-xs.active:hover { background: var(--fg); color: var(--bg); border-color: var(--fg); opacity: 0.92; }
     .field-lbl { font-size: 12px; font-weight: 500; color: var(--fg); display: block; margin-bottom: 5px; }
     .ck-preset-bar {
       display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
@@ -647,10 +848,12 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     .ck-preset-btn {
       padding: 4px 10px; font-size: 11.5px; border-radius: 6px; cursor: pointer;
       border: 1px solid var(--border); background: var(--panel); color: var(--fg);
-      transition: background-color 140ms ease, border-color 140ms ease;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
     }
     .ck-preset-btn:hover { background: var(--panel-hover); border-color: var(--border-strong); }
-    .ck-preset-btn.recommended { border-color: var(--fg); font-weight: 500; }
+    .ck-preset-btn.recommended:not(.active) { border-style: dashed; border-color: var(--border-strong); font-weight: 500; }
+    .ck-preset-btn.active { background: var(--fg); color: var(--bg); border-color: var(--fg); font-weight: 500; }
+    .ck-preset-btn.active:hover { background: var(--fg); color: var(--bg); border-color: var(--fg); opacity: 0.92; }
     .ck-section {
       padding: 13px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--subtle);
     }
@@ -881,7 +1084,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
 
     /* Per-row compact quota refresh button */
     .quota-cell-wrap {
-      display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 195px;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 178px;
     }
     .quota-cell-main { flex: 1; min-width: 0; }
     .quota-refresh-btn {
@@ -912,15 +1115,24 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           </div>
           <h1 id="loginGateTitle">aws-quick-admin</h1>
         </div>
-        <button type="button" class="btn-xs btn-ghost" id="loginLangBtn">EN</button>
+        <div style="display:flex;align-items:center;gap:4px;">
+          <button type="button" class="btn-xs btn-ghost" id="loginThemeBtn" aria-label="切换主题" title="切换主题">浅色</button>
+          <button type="button" class="btn-xs btn-ghost" id="loginLangBtn" aria-label="切换语言">EN</button>
+        </div>
       </div>
       <p class="login-desc" id="loginGateDesc">输入管理员访问密码以解锁多账号调度、模型权限、实时日志与额度中心。</p>
       <form class="login-form" id="loginForm">
-        <input id="loginPwdInput" type="password" placeholder="管理员密码" autocomplete="current-password" required />
-        <input id="loginPwdConfirmInput" type="password" placeholder="再次确认管理员密码（至少 8 位）" autocomplete="new-password" style="display:none;" />
-        <div class="login-err" id="loginErrText"></div>
+        <div class="pwd-wrap">
+          <input id="loginPwdInput" type="password" placeholder="管理员密码" aria-label="管理员密码" autocomplete="current-password" required />
+          <button type="button" class="pwd-eye-btn" id="loginPwdToggleBtn" aria-label="显示或隐藏密码" title="显示/隐藏密码">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+        <input id="loginPwdConfirmInput" type="password" placeholder="再次确认管理员密码（至少 8 位）" aria-label="确认管理员密码" autocomplete="new-password" style="display:none;" />
+        <div class="login-err" id="loginErrText" role="alert"></div>
         <button type="submit" class="btn-solid" id="loginSubmitBtn">验证并进入控制台</button>
       </form>
+      <div class="login-foot" id="loginFootNote">本地私有部署 · 仅保存凭据与统计元数据，不留存任何对话内容</div>
     </div>
   </div>
 
@@ -1026,7 +1238,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
             <div class="metric-cell">
               <div class="metric-k"><span>Token 总量</span></div>
               <div class="metric-v" id="ovTok">0</div>
-              <div class="metric-s" id="ovTokSub">输入 0 · 缓存 0 · 输出 0</div>
+              <div class="metric-s" id="ovTokSub">入 0 · 缓 0 · 出 0</div>
             </div>
             <div class="metric-cell">
               <div class="metric-k"><span>缓存命中率</span></div>
@@ -1036,12 +1248,12 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
             <div class="metric-cell">
               <div class="metric-k"><span>可用账号</span><span class="mono" id="mStrategyTag">quota-aware</span></div>
               <div class="metric-v" id="mActiveKeys">0 / 0</div>
-              <div class="metric-s" id="mInflightSub">活跃并发流: 0 · 自动熔断: 0</div>
+              <div class="metric-s" id="mInflightSub">并发 0 · 异常熔断 0</div>
             </div>
-            <div class="metric-cell" id="ovWarmPoolCard">
-              <div class="metric-k"><span>预热池 &amp; 热会话</span><span class="mono" id="ovStandbyTag">待命 0</span></div>
+            <div class="metric-cell" id="ovWarmPoolCard" title="预热待命连接用于首包零冷启动；复用会话可增量续聊大幅节省上下文重传">
+              <div class="metric-k"><span>热连接加速</span><span class="mono" id="ovStandbyTag">待命 0</span></div>
               <div class="metric-v" id="ovWarmPoolVal">0 / 0</div>
-              <div class="metric-s" id="ovWarmPoolSub">预热待命 WS: 0 · 停泊热会话: 0</div>
+              <div class="metric-s" id="ovWarmPoolSub">待命连接 0 · 复用会话 0</div>
             </div>
           </div>
 
@@ -1067,7 +1279,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           <div class="panel-box">
             <div class="panel-hdr">
               <div>
-                <h2>账号池实时额度速览</h2>
+                <h2>凭证池实时额度速览</h2>
                 <p>点击任意账号行可直接跳转查看该账号的专属实时请求日志</p>
               </div>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -1147,16 +1359,16 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
               </div>
             </div>
             <div class="table-wrap">
-              <table>
+              <table class="logs-table">
                 <thead>
                   <tr>
                     <th>时间</th>
                     <th>状态</th>
                     <th>模型 / 协议</th>
                     <th>执行账号 / 模式</th>
-                    <th>输出与上下文规模</th>
-                    <th>首包 / 总耗时</th>
-                    <th>新发 / 缓存 / 输出</th>
+                    <th>输出与上下文</th>
+                    <th>首包 / 耗时</th>
+                    <th>入 / 缓 / 出</th>
                   </tr>
                 </thead>
                 <tbody id="logsTableBody"></tbody>
@@ -1175,7 +1387,16 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
               </div>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                 <button type="button" id="credManageGroupsBtn">分组管理</button>
-                <button id="credSyncQuotaBtn" data-sync-quota title="仅拉取最新 5h / 月度额度余量，不修改账号启停或冷却状态">刷新最新额度</button>
+                <div class="sync-split" id="credSyncSplit">
+                  <button type="button" class="sync-split-main" id="credSyncQuotaBtn" data-sync-quota title="默认同步已启用账号与待恢复探测号的最新额度；勾选或筛选后仅同步目标范围">刷新已启用</button>
+                  <button type="button" class="sync-split-caret" id="credSyncMoreBtn" aria-haspopup="true" aria-expanded="false" aria-label="更多额度同步范围" title="选择其他同步范围">
+                    <svg class="act-dd-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
+                  <div class="sync-split-menu" id="credSyncMenu" role="menu">
+                    <button type="button" class="act-dd-item" id="credSyncEnabledOnlyBtn" role="menuitem">仅刷新已启用账号</button>
+                    <button type="button" class="act-dd-item" id="credSyncAllIncludeDisabledBtn" role="menuitem">刷新全部账号（含停用）</button>
+                  </div>
+                </div>
                 <button class="btn-solid" data-open-add-modal>+ 添加凭证</button>
               </div>
             </div>
@@ -1186,25 +1407,38 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
                   <option value="all">全部分组</option>
                   <option value="__ungrouped__">未分组</option>
                 </select>
-                <select id="credStatusFilter">
+                <select id="credStatusFilter" data-no-enhance="1" style="display:none;" aria-hidden="true" tabindex="-1">
                   <option value="all">全部状态</option>
-                  <option value="healthy">正常在线</option>
+                  <option value="healthy">在线可用</option>
+                  <option value="cooldown">短时冷却</option>
+                  <option value="monthly_exhausted">月度耗尽</option>
+                  <option value="token_revoked">令牌失效 · 可重登</option>
+                  <option value="account_suspended">风控冻结 · 可删</option>
+                  <option value="manual_disabled">手动停用</option>
                   <option value="abnormal">异常 / 耗尽 / 冷却</option>
                   <option value="disabled">已停用</option>
                 </select>
+                <div class="ms-dd" id="credStatusMs">
+                  <button type="button" class="ms-trigger" id="credStatusMsTrigger" aria-haspopup="true" aria-expanded="false">
+                    <span class="ms-trigger-lbl" id="credStatusMsLabel">全部状态</span>
+                    <svg class="ms-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
+                  <div class="ms-menu" id="credStatusMsMenu" role="group" aria-label="按账号状态多选筛选"></div>
+                </div>
                 <select id="credSortFilter">
                   <option value="newest">最新导入优先</option>
                   <option value="oldest">最早导入优先</option>
                   <option value="quota">剩余额度最多</option>
                   <option value="requests">调度次数最多</option>
                 </select>
+                <button type="button" class="btn-xs btn-ghost" id="credResetFiltersBtn" style="display:none;">重置筛选</button>
                 <span style="font-size:12px;color:var(--fg-muted);" id="credSelSummary">已选 0 项</span>
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
                 <button type="button" id="credBatchGroupBtn">批量分组</button>
                 <button type="button" id="credSyncAgentsBtn" title="批量为勾选或已启用账号新增/同步 AWS Quick 云端智能体并设为默认">同步云端智能体</button>
                 <div class="act-dd">
-                  <button type="button" class="act-dd-trigger" aria-haspopup="true">
+                  <button type="button" class="act-dd-trigger" aria-haspopup="true" aria-expanded="false">
                     <span>检测与维护</span>
                     <svg class="act-dd-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
                   </button>
@@ -1214,7 +1448,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
                   </div>
                 </div>
                 <div class="act-dd">
-                  <button type="button" class="act-dd-trigger" aria-haspopup="true">
+                  <button type="button" class="act-dd-trigger" aria-haspopup="true" aria-expanded="false">
                     <span>导入 / 导出</span>
                     <svg class="act-dd-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
                   </button>
@@ -1225,7 +1459,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
                 </div>
                 <input type="file" id="credBatchImportFile" accept=".json,application/json" style="display:none;" />
                 <div class="act-dd">
-                  <button type="button" class="act-dd-trigger" aria-haspopup="true">
+                  <button type="button" class="act-dd-trigger" aria-haspopup="true" aria-expanded="false">
                     <span>批量操作</span>
                     <svg class="act-dd-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
                   </button>
@@ -1241,14 +1475,13 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
               </div>
             </div>
             <div class="table-wrap">
-              <table>
+              <table class="cred-table">
                 <thead>
                   <tr>
-                    <th style="width:36px;"><input type="checkbox" id="credSelectAllCb" title="全选当前筛选列表" /></th>
-                    <th style="width:52px;">启用</th>
+                    <th style="width:34px;"><input type="checkbox" id="credSelectAllCb" title="全选当前筛选列表" aria-label="全选当前筛选列表" /></th>
+                    <th style="width:48px;">启用</th>
                     <th>账号信息</th>
-                    <th style="min-width:170px;">额度余量</th>
-                    <th style="min-width:110px;">导入时间</th>
+                    <th style="min-width:178px;">额度余量</th>
                     <th style="min-width:175px;">运行状态</th>
                     <th class="ops-cell">操作</th>
                   </tr>
@@ -1344,12 +1577,12 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         <!-- TAB 4: MODEL ACCESS CONTROL -->
         <div class="view-pane" id="pane-models">
           <div class="panel-box">
-            <div class="panel-hdr">
-              <div>
+            <div class="panel-hdr" style="flex-wrap:nowrap;align-items:flex-start;">
+              <div style="min-width:0;flex:1;">
                 <h2>对外开放模型列表与启停管理 (Model Access Control)</h2>
-                <p>参数传法：① 模型名后缀如 <span class="mono">quick-balanced[effort=high]</span>、<span class="mono">quick-smart[effort=medium]</span>；② 标准请求体 <span class="mono">reasoning_effort</span> / Claude <span class="mono">thinking</span>（网关会自动映射为 AWS Quick 的 <span class="mono">agent_mode</span> 与 <span class="mono">thinking_effort</span>）</p>
+                <p>思考档位传法：① 模型名后缀如 <span class="mono">quick-balanced[effort=high]</span>；② 标准参数 <span class="mono">reasoning_effort</span> / Claude <span class="mono">thinking</span>（网关自动映射）</p>
               </div>
-              <button id="refreshModelsBtn">刷新上游模型目录</button>
+              <button id="refreshModelsBtn" style="flex-shrink:0;">刷新上游模型目录</button>
             </div>
             <div class="batch-bar">
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -1389,14 +1622,17 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
             <div class="panel-hdr">
               <div>
                 <h2>账号分配与防误拦策略</h2>
-                <p>修改后立即生效并自动保存，无需重启服务</p>
+                <p>所有配置修改后立即热生效并自动持久化保存，无需手动点击保存或重启服务</p>
               </div>
-              <button class="btn-solid" id="saveRoutingBtn">保存配置</button>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span class="autosave-pill saved" id="routingAutoSaveStatus" aria-live="polite">✓ 已自动保存</span>
+                <button class="btn-solid" id="saveRoutingBtn" style="display:none;" aria-hidden="true">保存配置</button>
+              </div>
             </div>
 
             <div class="setting-row">
               <div class="setting-info">
-                <h3>多账号分配方式 (Load Balancing)</h3>
+                <h3>多账号分配方式</h3>
                 <p>决定每次对话交给哪个账号处理。推荐「智能按余量分配」，自动挑额度最充足、当前最空闲的健康账号。</p>
               </div>
               <select id="cfgLbStrategy" style="width:264px;min-width:264px;flex-shrink:0;" aria-label="多账号分配方式">
@@ -1408,47 +1644,47 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
 
             <div class="setting-row">
               <div class="setting-info">
-                <h3>同一对话固定用同一账号 (Sticky Session)</h3>
+                <h3>同一对话固定用同一账号</h3>
                 <p>开启后，同一个聊天窗口在有效期内会一直用同一个账号续聊（响应更快、上下文不断层）；原账号没额度或限流时会自动换到其他健康账号。</p>
               </div>
               <div style="display:flex;align-items:center;gap:12px;">
-                <span style="font-size:12px;color:var(--fg-muted);">保留时长(秒):</span>
+                <label for="cfgAffinityTtl" style="font-size:12px;color:var(--fg-muted);">保留时长(秒):</label>
                 <input id="cfgAffinityTtl" type="number" min="60" max="86400" style="width:90px;" class="mono" />
-                <label class="switch"><input type="checkbox" id="cfgAffinityEnabled" /><span class="slider"></span></label>
+                <label class="switch"><input type="checkbox" id="cfgAffinityEnabled" aria-label="开启粘性会话" /><span class="slider"></span></label>
               </div>
             </div>
 
             <div class="setting-row">
               <div class="setting-info">
-                <h3>账号失效或没额度时自动跳过 (Auto-Disable)</h3>
+                <h3>账号失效或没额度时自动跳过</h3>
                 <p>某个账号额度用完或登录过期时，当前对话会无感切到其他健康账号继续回答，同时自动暂停故障账号（等额度重置后会自动恢复）。</p>
               </div>
-              <label class="switch"><input type="checkbox" id="cfgAutoDisable" /><span class="slider"></span></label>
+              <label class="switch"><input type="checkbox" id="cfgAutoDisable" aria-label="自动熔断故障账号" /><span class="slider"></span></label>
             </div>
 
             <div class="setting-row">
               <div class="setting-info">
-                <h3>无痕隐私模式（不留云端记录） (Incognito)</h3>
+                <h3>无痕隐私模式（不留云端记录）</h3>
                 <p>默认开启。聊天内容不会保存到 AWS Quick 云端历史记录，隐私更安全；如果关闭，对话会留在云端，之后可在「凭证与额度池」一键清空。</p>
               </div>
-              <label class="switch"><input type="checkbox" id="cfgIncognitoMode" checked /><span class="slider"></span></label>
+              <label class="switch"><input type="checkbox" id="cfgIncognitoMode" checked aria-label="无痕隐私模式" /><span class="slider"></span></label>
             </div>
 
             <div class="setting-row">
               <div class="setting-info">
-                <h3>自动配置编程专用助手 (AUTO_ENSURE_CODING_AGENT)</h3>
+                <h3>自动配置编程专用助手 <code class="env-chip" title="对应 .env 配置项">AUTO_ENSURE_CODING_AGENT</code></h3>
                 <p>默认开启。首次使用新账号时自动创建并绑定轻量编程助手，让写代码和调用工具更稳定；点右侧可自定义默认提示词。</p>
               </div>
               <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                <span id="agentPromptStateBadge" class="badge" style="font-size:11px;">默认模板</span>
+                <span id="agentPromptStateBadge" class="tag">默认模板</span>
                 <button type="button" class="btn-xs" id="editAgentPromptBtn">编辑模板</button>
-                <label class="switch"><input type="checkbox" id="cfgAutoEnsureCodingAgent" checked /><span class="slider"></span></label>
+                <label class="switch"><input type="checkbox" id="cfgAutoEnsureCodingAgent" checked aria-label="自动配置编程专用助手" /><span class="slider"></span></label>
               </div>
             </div>
 
             <div class="setting-row">
               <div class="setting-info">
-                <h3>在思考过程顶部显示实际模型 (SHOW_ROUTED_MODEL_IN_THINKING)</h3>
+                <h3>在思考过程顶部显示实际模型 <code class="env-chip" title="对应 .env 配置项">SHOW_ROUTED_MODEL_IN_THINKING</code></h3>
                 <p>默认开启（推荐）。开启深度思考时，会在思考内容第一行标出实际命中的底层模型和思考档位，方便核对有没有走错模型；普通不思考的对话不会额外插字。</p>
               </div>
               <select id="cfgShowRoutedModel" style="width:264px;min-width:264px;flex-shrink:0;" aria-label="在思考过程顶部显示实际模型">
@@ -1460,7 +1696,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
 
             <div class="setting-row">
               <div class="setting-info">
-                <h3>客户端系统提示词兼容模式 (SANITIZE_CLIENT_SYSTEM_PROMPT)</h3>
+                <h3>客户端系统提示词兼容模式 <code class="env-chip" title="对应 .env 配置项">SANITIZE_CLIENT_SYSTEM_PROMPT</code></h3>
                 <p>默认档保持最小改动（纯聊天 100% 原样透传，带工具仅剔除第三方 CLI/IDE 品牌身份撞车句）；重型 IDE（Antigravity / Cursor / Kilo / 带多 Skill 的 Claude Code）建议切换为「深度柔化」。</p>
                 <div id="sanitizeModeHint" class="setting-hint">当前效果：纯聊天 100% 原样透传；带工具时仅剔除第三方 CLI/IDE 品牌身份撞车句，不删任何业务规则（默认 · 最小改动）。</div>
               </div>
@@ -1473,7 +1709,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
 
             <div class="setting-row">
               <div class="setting-info">
-                <h3>被误拦时自动换词重试 (AUTO_REPHRASE_ON_CONTENT_FILTER)</h3>
+                <h3>被误拦时自动换词重试 <code class="env-chip" title="对应 .env 配置项">AUTO_REPHRASE_ON_CONTENT_FILTER</code></h3>
                 <p>正常写代码却被安全审核误拦时，自动把提问里的敏感词换成中性技术表达，再用你选的原模型重新回答 1 次。仅改写当前最后一句，保留文件路径与代码原意，绝不偷偷降级换小模型（默认关闭）。</p>
               </div>
               <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end;">
@@ -1481,9 +1717,9 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
                   <option value="quick-fast">quick-fast（更快 · 推荐）</option>
                   <option value="quick-balanced">quick-balanced（更稳）</option>
                 </select>
-                <span id="rephrasePromptStateBadge" class="badge" style="font-size:11px;display:none;">默认模板</span>
+                <span id="rephrasePromptStateBadge" class="tag" style="display:none;">默认模板</span>
                 <button type="button" class="btn-xs" id="editRephrasePromptBtn" style="display:none;">编辑模板</button>
-                <label class="switch"><input type="checkbox" id="cfgAutoRephraseOnContentFilter" /><span class="slider"></span></label>
+                <label class="switch"><input type="checkbox" id="cfgAutoRephraseOnContentFilter" aria-label="被误拦时自动换词重试" /><span class="slider"></span></label>
               </div>
             </div>
           </div>
@@ -1626,14 +1862,14 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       </div>
       <div class="modal-body" id="addMoreOptionsWrap" style="padding-top:12px;border-top:1px solid var(--border);gap:10px;">
         <div>
-          <label class="field-lbl">备注名称（可选，建议填邮箱或昵称方便区分）</label>
+          <label class="field-lbl" for="modalLabelInput">备注名称（可选，建议填邮箱或昵称方便区分）</label>
           <input id="modalLabelInput" type="text" style="width:100%;" placeholder="例如：user@gmail.com 或 主力 1号（留空自动编号）" />
         </div>
         <details id="addMoreOptions" class="more-opt-details">
-          <summary id="addMoreOptionsSummary">更多选项（独立代理 / 初始状态 / 企业工作区）</summary>
+          <summary id="addMoreOptionsSummary">更多选项（分组 / 独立代理 / 初始状态 / 企业工作区）</summary>
           <div class="more-opt-inner">
             <div id="oauthAccountTypeRow">
-              <label class="field-lbl">账号类型</label>
+              <label class="field-lbl" for="oauthAccountTypeSelect">账号类型</label>
               <select id="oauthAccountTypeSelect" style="width:100%;">
                 <option value="personal">个人版账号（默认，支持各类个人登录方式）</option>
                 <option value="enterprise">企业 SSO 工作区（自定义 Issuer URL / WS Host）</option>
@@ -1643,27 +1879,33 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
               <input id="oauthIssuerInput" type="text" class="mono" style="flex:1;min-width:200px;font-size:11.5px;background:var(--panel);" placeholder="企业 Issuer URL（含 ssoins-...）" />
               <input id="oauthWsHostInput" type="text" class="mono" style="flex:1;min-width:200px;font-size:11.5px;background:var(--panel);" placeholder="企业 WS Host（如 qbs-cell....aws.dev）" />
             </div>
-            <div style="display:flex;gap:10px;">
-              <div style="flex:1;">
-                <label class="field-lbl">独立出口代理（可选，支持 http/https/socks5 及 ip:port:user:pass）</label>
-                <input id="modalProxyInput" type="text" class="mono" style="width:100%;background:var(--panel);" placeholder="如 socks5://user:pass@1.2.3.4:1080 或 1.2.3.4:8080:user:pass" />
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+              <div>
+                <label class="field-lbl" for="modalGroupSelect">归属账号分组（可选）</label>
+                <select id="modalGroupSelect" style="width:100%;background:var(--panel);">
+                  <option value="">未分组（全局凭证池）</option>
+                </select>
               </div>
               <div>
-                <label class="field-lbl">初始状态</label>
-                <select id="modalEnabledSelect" style="background:var(--panel);">
+                <label class="field-lbl" for="modalEnabledSelect">初始状态</label>
+                <select id="modalEnabledSelect" style="width:100%;background:var(--panel);">
                   <option value="true">立即启用</option>
                   <option value="false">停用备用</option>
                 </select>
               </div>
             </div>
             <div>
-              <label class="field-lbl">专属自定义 Agent ID（可选，覆盖全局 chat_agent_id，留空跟随全局设置）</label>
+              <label class="field-lbl" for="modalProxyInput">独立出口代理（可选，支持 http/https/socks5 及 ip:port:user:pass）</label>
+              <input id="modalProxyInput" type="text" class="mono" style="width:100%;background:var(--panel);" placeholder="如 socks5://user:pass@1.2.3.4:1080 或 1.2.3.4:8080:user:pass" />
+            </div>
+            <div>
+              <label class="field-lbl" for="modalChatAgentInput">专属自定义 Agent ID（可选，覆盖全局 chat_agent_id，留空跟随全局设置）</label>
               <input id="modalChatAgentInput" type="text" class="mono" style="width:100%;background:var(--panel);" placeholder="如自定义 Quick Agent UUID / ARN（可选）" />
             </div>
           </div>
         </details>
       </div>
-      <div class="modal-foot" id="addFootCrsr">
+      <div class="modal-foot" id="addModalFoot">
         <button data-click="closeAddModal">关闭</button>
         <button class="btn-solid" id="confirmAddKeyBtn" style="display:none;">确认导入并同步额度</button>
       </div>
@@ -1825,11 +2067,11 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
 
         <div class="ck-grid-2">
           <div>
-            <label class="field-lbl">密钥名称备注</label>
+            <label class="field-lbl" for="ckNameInput">密钥名称备注</label>
             <input id="ckNameInput" type="text" style="width:100%;" placeholder="例如：公益体验站 / 前端组专用 Key" />
           </div>
           <div id="ckTokenFieldWrap">
-            <label class="field-lbl">自定义 Token（留空自动生成）</label>
+            <label class="field-lbl" for="ckTokenInput">自定义 Token（留空自动生成）</label>
             <input id="ckTokenInput" type="text" class="mono" style="width:100%;" placeholder="留空自动生成 sk-aq-... 高强度密钥" />
           </div>
         </div>
@@ -1841,7 +2083,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           </div>
           <div class="ck-grid-2">
             <div>
-              <label class="field-lbl">单 IP 最大并发</label>
+              <label class="field-lbl" for="ckPerIpConcInput">单 IP 最大并发 <span class="help-tip" title="本机反代默认识别客户端真实 IP；若部署在 Docker 桥接、跨机反代或 Cloudflare CDN 后，请在 .env 配置 TRUST_PROXY=all（CF-Connecting-IP 仅信任 Cloudflare 网段）">?</span></label>
               <input id="ckPerIpConcInput" type="number" min="0" step="1" class="mono" style="width:100%;" placeholder="不限（公益站建议 2）" />
               <div class="preset-pills">
                 <button type="button" class="btn-xs" data-click="setCkPerIpConc" data-arg="">不限</button>
@@ -1849,10 +2091,10 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
                 <button type="button" class="btn-xs" data-click="setCkPerIpConc" data-arg="2">2 并发</button>
                 <button type="button" class="btn-xs" data-click="setCkPerIpConc" data-arg="4">4 并发</button>
               </div>
-              <div class="ck-hint">防单人多开窗口或子代理占满全池（自动放行 /v1/models 与 count_tokens）；本机反代默认生效，Docker 桥接/跨机反代或 CDN 需配 TRUST_PROXY=all（CF-Connecting-IP 仅信任 Cloudflare 网段）。</div>
+              <div class="ck-hint">防单人多开窗口占满全池，自动放行模型列表与计数接口。</div>
             </div>
             <div>
-              <label class="field-lbl">整 Key 总并发上限</label>
+              <label class="field-lbl" for="ckMaxConcInput">整 Key 总并发上限</label>
               <input id="ckMaxConcInput" type="number" min="0" step="1" class="mono" style="width:100%;" placeholder="不限总并发" />
               <div class="preset-pills">
                 <button type="button" class="btn-xs" data-click="setCkMaxConc" data-arg="">不限</button>
@@ -1864,7 +2106,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
             </div>
           </div>
           <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
-            <label class="field-lbl">到期失效时间（留空 = 永不过期）</label>
+            <label class="field-lbl" for="ckExpiresInput">到期失效时间（留空 = 永不过期）</label>
             <div class="ck-exp-row">
               <input id="ckExpiresInput" type="datetime-local" class="mono" />
               <div class="preset-pills">
@@ -1886,19 +2128,19 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
 
         <div class="ck-grid-2">
           <div>
-            <label class="field-lbl">绑定账号分组（留空 = 全局号池）</label>
+            <label class="field-lbl" for="ckGroupSelect">绑定账号分组（留空 = 全局凭证池）</label>
             <select id="ckGroupSelect" style="width:100%;">
-              <option value="">全局号池（不限制分组）</option>
+              <option value="">全局凭证池（不限制分组）</option>
             </select>
             <div id="ckGroupWarnBox" style="display:none;margin-top:6px;"></div>
             <div class="ck-hint">严格隔离：仅调度组内账号，绝不跨组或回退全局池。</div>
           </div>
 
           <div>
-            <label class="field-lbl">模型访问权限策略</label>
+            <label class="field-lbl" for="ckScopeSelect">模型访问权限策略</label>
             <select id="ckScopeSelect" style="width:100%;">
-              <option value="all">允许访问全部全局已启用模型 (无单独模型限制)</option>
-              <option value="custom">仅允许访问下方勾选的指定模型 (自定义模型白名单)</option>
+              <option value="all">允许全部已启用模型（不限）</option>
+              <option value="custom">仅限下方勾选模型（白名单）</option>
             </select>
           </div>
         </div>
@@ -1929,7 +2171,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       </div>
       <div class="modal-body">
         <div style="font-size:12px;color:var(--fg-muted);line-height:1.5;">
-          将上游账号归入不同分组，并在「网关子密钥」中绑定对应分组，即可在单实例内实现严格号池隔离（绝不跨组回退）。
+          将上游账号归入不同分组，并在「网关子密钥」中绑定对应分组，即可在单实例内实现严格分组隔离（绝不跨组回退）。
         </div>
         <div style="display:flex;gap:8px;align-items:center;">
           <input id="newGroupNameInput" type="text" style="flex:1;" maxlength="48" placeholder="输入新分组名称，例如：研发一组 / team-a / vip" />
@@ -1984,6 +2226,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         <div class="field">
           <label for="batchProxyTextarea">代理地址列表（每行一个）</label>
           <textarea id="batchProxyTextarea" rows="4" class="mono" style="width:100%;resize:vertical;line-height:1.5;font-size:12px;" placeholder="http://127.0.0.1:10819&#10;http://127.0.0.1:10829&#10;direct"></textarea>
+          <div id="batchProxyPreview" style="font-size:11.5px;color:var(--fg-muted);min-height:17px;"></div>
         </div>
       </div>
       <div class="modal-foot" style="justify-content:space-between;">
@@ -2035,10 +2278,9 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "暂无活跃的粘性会话（请求发起后会自动在此建立绑定）": "No active sticky sessions (bindings are established automatically upon request)",
       "展示会话指纹与上游账号的实时绑定关系": "Live mapping between conversation hashes and upstream account slots",
       "多账号调度、亲和性与熔断策略": "Routing, Sticky Affinity & Circuit Breakers",
-      "对齐 CPA 生产级路由机制，修改后立即生效并自动持久化写回服务器 .env": "Changes take effect immediately and persist to .env",
+      "所有配置修改后立即热生效并自动持久化保存，无需手动点击保存或重启服务": "Every setting takes effect immediately and saves automatically — no manual save or restart needed",
+      "✓ 已自动保存": "✓ Auto-saved",
       "保存路由配置": "Save Routing",
-      "内容过滤触发时自动防御性重述重试 (AUTO_REPHRASE_ON_CONTENT_FILTER)": "Auto Defensive Rephrase on Content Filter (AUTO_REPHRASE_ON_CONTENT_FILTER)",
-      "在思考过程顶部显示实际模型 (SHOW_ROUTED_MODEL_IN_THINKING)": "Show Actual Model in Thinking Header (SHOW_ROUTED_MODEL_IN_THINKING)",
       "在思考过程顶部显示实际模型": "Show Actual Model in Thinking Header",
       "搜邮箱 / 备注 / 分组 / 代理...": "Search email / note / group / proxy...",
       "输入新分组名称，例如：研发一组 / team-a / vip": "Enter new group name, e.g. team-a / vip",
@@ -2049,6 +2291,8 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "分组管理": "Manage Groups",
       "全部分组": "All Groups",
       "未分组": "Ungrouped",
+      "未分组（全局凭证池）": "Ungrouped (Global Pool)",
+      "归属账号分组（可选）": "Account Group (optional)",
       "批量分组": "Set Group",
       "批量设置代理": "Set Proxy (Batch)",
       "一键清空为直连": "Clear to Direct",
@@ -2056,11 +2300,10 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "代理地址列表（每行一个）": "Proxy URLs (one per line)",
       "账号分组管理 (Account Groups)": "Account Groups",
       "+ 创建分组": "+ Create Group",
-      "将上游账号归入不同分组，并在「网关子密钥」中绑定对应分组，即可在单实例内实现严格号池隔离（绝不跨组回退）。": "Assign accounts into groups and bind sub-keys to a group for strict single-instance pool isolation (never falls back to global pool).",
-      "绑定账号分组（留空 = 全局号池）": "Bound Account Group (Blank = Global Pool)",
-      "全局号池（不限制分组）": "Global Pool (Unrestricted)",
-      "严格号池隔离：仅调度组内账号，组内全不可用时直接返回 503/429，绝不跨组或回退全局池。": "Strict pool isolation: schedules only accounts in this group; returns 503/429 when unavailable and never falls back to global pool.",
-      "客户端系统提示词兼容模式 (SANITIZE_CLIENT_SYSTEM_PROMPT)": "Client System Prompt Compatibility (SANITIZE_CLIENT_SYSTEM_PROMPT)",
+      "将上游账号归入不同分组，并在「网关子密钥」中绑定对应分组，即可在单实例内实现严格分组隔离（绝不跨组回退）。": "Assign accounts into groups and bind sub-keys to a group for strict single-instance pool isolation (never falls back to global pool).",
+      "绑定账号分组（留空 = 全局凭证池）": "Bound Account Group (Blank = Global Pool)",
+      "全局凭证池（不限制分组）": "Global Pool (Unrestricted)",
+      "严格分组隔离：仅调度组内账号，组内全不可用时直接返回 503/429，绝不跨组或回退全局池。": "Strict pool isolation: schedules only accounts in this group; returns 503/429 when unavailable and never falls back to global pool.",
       "客户端系统提示词兼容模式": "Client System Prompt Compatibility",
       "默认档保持最小改动（纯聊天 100% 原样透传，带工具仅剔除第三方 CLI/IDE 品牌身份撞车句）；重型 IDE（Antigravity / Cursor / Kilo / 带多 Skill 的 Claude Code）建议切换为「深度柔化」。": "Default keeps minimal changes (100% verbatim on plain chat; only removes conflicting 3rd-party CLI/IDE identity lines on tool turns). Heavy IDEs (Antigravity, Cursor, Kilo, skill-heavy Claude Code) are recommended to use Deep Soften.",
       "标准兼容（默认 · 最小改动）": "Standard Compat (Default · Minimal)",
@@ -2078,14 +2321,15 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "高级：查看 / 微调智能体系统指令（默认套用全局推荐模板）": "Advanced: View / customize agent instructions (uses global template by default)",
       "恢复内置推荐模板": "Reset Built-in Template",
       "开始同步并发布": "Sync & Publish",
-      "默认关闭。开启后，仅当上游返回 content_filtered 且尚未向客户端输出正文时，由辅助模型将最后一条用户提问自动重述为防御性工程措辞，并死守用户请求的原模型重试 1 次（热会话优先使用原生 edit_message 分支保留前文缓存，绝不降级偷换主回答模型）。": "Off by default. When enabled, ONLY if upstream returns content_filtered before any answer text is emitted, a lightweight helper model rephrases the latest user prompt into defensive engineering phrasing and retries once on the exact same user-requested model (using native edit_message on warm threads; never downgrading the answering model).",
-      "防御性重述提示词模板与辅助模型 (CONTENT_FILTER_REPHRASE_PROMPT)": "Defensive Rephrase Prompt Template & Helper Model (CONTENT_FILTER_REPHRASE_PROMPT)",
-      "仅用于重述被误拦的提问本身，绝不替代最终回答模型；留空或点击「恢复默认」将使用内置模板。": "Used strictly to rephrase the blocked prompt, never to replace the answering model. Leave empty or click Reset to use the built-in template.",
       "恢复默认": "Reset Default",
 
       "输入管理员访问密码以解锁多账号调度、模型权限、实时日志与额度中心。": "Enter the admin password to unlock account pool routing, model access, live logs, and quota telemetry.",
       "管理员密码": "Admin password",
       "验证并进入控制台": "Sign In to Console",
+      "本地私有部署 · 仅保存凭据与统计元数据，不留存任何对话内容": "Self-hosted gateway · stores credentials & metadata only, never chat content",
+      "显示/隐藏密码": "Show / hide password",
+      "切换主题": "Toggle theme",
+      "切换语言": "Switch language",
       "总览监控": "Overview",
       "实时请求日志": "Request Logs",
       "凭证与额度池": "Credentials & Quotas",
@@ -2096,6 +2340,10 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "改密": "Password",
       "退出": "Sign Out",
       "同步最新额度": "Sync Quotas",
+      "刷新已启用": "Sync Enabled",
+      "仅刷新已启用账号": "Sync Enabled Only",
+      "刷新全部账号（含停用）": "Sync All (incl. Disabled)",
+      "重置筛选": "Reset",
       "+ 添加凭证": "+ Add Key",
       "关闭": "Close",
       "今天": "Today",
@@ -2106,54 +2354,46 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "错误 0": "Errors 0",
       "成功率 —": "Success Rate —",
       "Token 总量": "Total Tokens",
-      "输入 0 · 缓存 0 · 输出 0": "In 0 · Cache 0 · Out 0",
+      "入 0 · 缓 0 · 出 0": "In 0 · Cache 0 · Out 0",
       "缓存命中率": "Cache Hit Rate",
       "缓存读取占输入侧比例": "Cached reads as share of input",
       "可用账号": "Active Accounts",
-      "活跃并发流: 0 · 自动熔断: 0": "In-flight: 0 · Auto-tripped: 0",
-      "预热池 & 热会话": "Warm & Standby Pool",
+      "并发 0 · 异常熔断 0": "In-flight 0 · Tripped 0",
+      "热连接加速": "Warm & Standby Pool",
       "待命 0": "Ready 0",
-      "预热待命 WS: 0 · 停泊热会话: 0": "Standby WS: 0 · Parked Warm: 0",
+      "待命连接 0 · 复用会话 0": "Standby 0 · Warm 0",
       "模型分布（按 Token）": "Model Breakdown (by Tokens)",
       "Token 趋势": "Token Trend",
       "2 步快速开始使用": "Quick Start in 2 Steps",
       "查看调用密钥 →": "View API Keys →",
+      "请求模型": "Requested",
+      "实际路由": "Routed",
       "按模型": "Models",
       "按账号": "Accounts",
       "按子密钥": "Sub-Keys",
       "查看全部日志 →": "All Logs →",
-      "子密钥消耗 Top": "Top Sub-Keys",
-      "账号池实时额度速览 (Session 池 & Monthly 10h 池)": "Account Pool Quota Snapshot (Session & Monthly 10h Pools)",
-      "Session 池已用": "Session Pool Used",
-      "Monthly 10h 池已用": "Monthly 10h Used",
-      "AWS Quick 凭证管理": "AWS Quick Credential Pool",
-      "绑定账号、Token 剩余与云端会话": "Account, Token TTL & Cloud Sessions",
+      "管理凭证 →": "Manage Keys →",
+      "凭证池实时额度速览": "Credential Pool Quota Snapshot",
+      "AWS Quick 凭证管理": "AWS Quick Credentials",
       "添加 AWS Quick 账号凭证": "Add AWS Quick Credentials",
       "点击任意账号行可直接跳转查看该账号的专属实时请求日志": "Click any account row to filter live request logs for that account",
       "状态": "Status",
-      "账号标识 / 邮箱": "Account / Email",
-      "套餐": "Plan",
-      "Session 池已用": "Session Pool Used",
-      "高级 API 已用额度": "Premium API Used",
-      "Bot 额度": "Bot Quota",
-      "总额度池 / 按需支出": "Included / On-Demand",
       "运行与调度": "Status & Dispatch",
-      "批量检测": "Batch Check",
       "最近请求": "Recent Requests",
-      "仅元数据，网关不保存任何对话内容": "Metadata only; conversation text is never retained",
+      "仅元数据，默认展示最近 10 条（不保存任何对话内容）": "Metadata only · latest 10 requests (no conversation text stored)",
       "全部 IP": "All IPs",
       "全部子密钥": "All Sub-Keys",
       "全部客户端": "All Clients",
       "时间": "Time",
-      "模型": "Model",
+      "模型 / 实际路由": "Model / Routed",
       "子密钥": "Sub-Key",
-      "客户端 IP": "Client IP",
-      "客户端": "Client",
-      "账号": "Account",
-      "耗时": "Duration",
+      "客户端 / IP": "Client / IP",
+      "首包 / 总耗时": "TTFT / Total",
+      "首包 / 耗时": "TTFT / Total",
       "输入 / 缓存 / 输出": "In / Cache / Out",
+      "入 / 缓 / 出": "In / Cache / Out",
       "实时请求日志（仅元数据，点击任意行查看复用诊断）": "Live Request Logs (metadata only; click a row for trace diagnostics)",
-      "网关不保存任何对话内容：只记录模型、账号、耗时、token、字符数与单向指纹；「工具热续跑」仅发送新增工具结果增量": "No conversation text is saved: only model, account, latency, tokens, char counts, and one-way hashes.",
+      "网关不保存对话内容，仅记录模型、账号、耗时、Token 与单向指纹": "Metadata only: records model, account, latency, tokens, and one-way hashes (never chat content)",
       "全部执行账号": "All Accounts",
       "全部请求类型": "All Types",
       "生成中": "Running",
@@ -2166,18 +2406,8 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "清空": "Clear",
       "模型 / 协议": "Model / Protocol",
       "执行账号 / 模式": "Account / Mode",
-      "输出与上下文规模": "Output & Context Size",
-      "首包 / 总耗时": "TTFT / Total",
-      "新发 / 缓存 / 输出": "In / Cache / Out",
-      "AWS Quick 凭证管理": "AWS Quick Credentials",
-      "支持多账号自动轮询、限流指数退避冷却、额度归零自动熔断关停与热启停": "Multi-account load balancing, rate-limit cooldowns, quota auto-circuit-breaker, and hot toggling",
+      "输出与上下文": "Output & Context",
       "启用": "Enabled",
-      "备注 / 掩码凭证": "Label / Masked Key",
-      "绑定账号与周期": "Account & Billing Cycle",
-      "Auto 池已用": "Auto Pool Used",
-      "API 池已用": "API Pool Used",
-      "账单详情": "Billing",
-      "运行状态与统计": "Runtime Status & Stats",
       "操作": "Actions",
       "网关对外调用密钥管理 (Client Gateway Sub-Keys)": "Client Gateway Sub-Keys",
       "支持创建多把网关子密钥分发给不同客户端或同事，每把密钥可独立勾选允许访问的模型白名单并统计用量": "Issue client sub-keys with independent model allowlists, request/concurrency caps, and expiration",
@@ -2189,43 +2419,34 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "累计 Token / 最近调用": "Tokens / Last Used",
       "对外开放模型列表与启停管理 (Model Access Control)": "Model Access Control",
       "刷新上游模型目录": "Refresh Catalog",
-      "搜索模型 ID 或名称...": "Search model ID or name (e.g. quick-balanced, quick-smart)...",
-      "全部额度池": "All Pools",
-      "全部模型": "All Models",
-      "仅已启用": "Enabled Only",
-      "仅已禁用": "Disabled Only",
+      "搜索模型 ID 或名称...": "Search model ID or name...",
       "已勾选 0 项": "0 selected",
       "批量启用勾选": "Enable Selected",
       "批量禁用勾选": "Disable Selected",
       "仅启用勾选项(白名单)": "Whitelist Selected",
       "仅保留当前勾选的模型启用，其余全部禁用": "Keep only selected models enabled and disable all others",
-      "一键禁用全部 API 池模型": "Disable All API Pool",
-      "一键禁用所有消耗外部 API 池的 Claude/GPT/Gemini 模型": "Disable all Claude/GPT/Gemini models that consume the Premium API pool",
       "全部恢复启用": "Enable All",
-      "全选当前筛选列表": "Select all filtered models",
+      "全选当前筛选列表": "Select all filtered items",
       "对外状态": "Enabled",
       "模型 ID (Model ID)": "Model ID",
       "显示名称": "Display Name",
-      "所属扣费池": "Quota Pool",
       "支持调节参数": "Supported Params",
       "点击左侧菜单自动加载实时模型目录...": "Loading live model catalog...",
       "账号分配与防误拦策略": "Account Routing & Safety Policies",
-      "修改后立即生效并自动保存，无需重启服务": "Changes take effect immediately and save automatically",
       "保存配置": "Save Settings",
-      "多账号分配方式 (Load Balancing)": "Account Distribution (Load Balancing)",
       "多账号分配方式": "Account Distribution",
       "决定每次对话交给哪个账号处理。推荐「智能按余量分配」，自动挑额度最充足、当前最空闲的健康账号。": "Controls which account handles each request. Smart Quota-Aware (recommended) picks the healthiest account with the most headroom and lowest concurrency.",
       "智能按余量分配（推荐 · 最空闲）": "Smart Quota-Aware (Recommended)",
       "按空闲优先（谁最闲给谁）": "Least Busy First",
       "依次轮流使用（均匀轮询）": "Round-Robin",
-      "同一对话固定用同一账号 (Sticky Session)": "Pin Conversation to Same Account (Sticky Session)",
+      "同一对话固定用同一账号": "Pin Conversation to Same Account",
       "开启后，同一个聊天窗口在有效期内会一直用同一个账号续聊（响应更快、上下文不断层）；原账号没额度或限流时会自动换到其他健康账号。": "Keeps the same chat window pinned to one healthy account within TTL for faster warm turns; fails over automatically on exhaustion or rate limits.",
       "保留时长(秒):": "TTL (s):",
-      "账号失效或没额度时自动跳过 (Auto-Disable)": "Auto-Skip Exhausted or Expired Accounts",
+      "账号失效或没额度时自动跳过": "Auto-Skip Exhausted or Expired Accounts",
       "某个账号额度用完或登录过期时，当前对话会无感切到其他健康账号继续回答，同时自动暂停故障账号（等额度重置后会自动恢复）。": "Seamlessly fails over mid-request to another healthy account when an account runs out of quota or expires, and pauses it until reset.",
-      "无痕隐私模式（不留云端记录） (Incognito)": "Incognito Privacy Mode (No Cloud History)",
+      "无痕隐私模式（不留云端记录）": "Incognito Privacy Mode (No Cloud History)",
       "默认开启。聊天内容不会保存到 AWS Quick 云端历史记录，隐私更安全；如果关闭，对话会留在云端，之后可在「凭证与额度池」一键清空。": "On by default. Keeps chats out of AWS Quick cloud history; when disabled, chats stay in cloud history until cleared from Credentials.",
-      "自动配置编程专用助手 (AUTO_ENSURE_CODING_AGENT)": "Auto-Configure Coding Assistant (AUTO_ENSURE_CODING_AGENT)",
+      "自动配置编程专用助手": "Auto-Configure Coding Assistant",
       "默认开启。首次使用新账号时自动创建并绑定轻量编程助手，让写代码和调用工具更稳定；点右侧可自定义默认提示词。": "On by default. Automatically creates and binds a lightweight coding assistant for new accounts to improve coding & tool-call reliability.",
       "当前固定绑定的活跃对话": "Active Pinned Conversations",
       "查看哪些对话窗口正在固定复用哪个账号，清空后会重新自由分配": "See which conversations are currently pinned to which account slots; clearing re-enables free routing",
@@ -2235,27 +2456,52 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "复用次数": "Reuse Hits",
       "最近活跃": "Last Active",
       "剩余时间": "Remaining TTL",
-      "在线拨测台 (Live Request Tester)": "Live Request Playground",
-      "发送测试消息后，可切到左侧「实时请求日志」查看该请求的执行模式、耗时与 token": "Send a test prompt, then inspect its execution mode, TTFT, and tokens in Request Logs",
       "发送测试": "Send Test",
-      "点击「发送测试」查看实时返回结果与思考链...": "Click Send Test to inspect live response and reasoning...",
-      "标准协议接入端点": "Client Integration Endpoints",
-      "OpenAI 兼容客户端 (Kilo / Kiro / Roo Code / Cline / NextChat)": "OpenAI-Compatible Clients (Kilo / Roo Code / Cline / Codex / NextChat)",
-      "Anthropic Claude 原生协议 (Claude Code CLI / @ai-sdk/anthropic)": "Anthropic Claude Native Clients (Claude Code CLI / @ai-sdk/anthropic)",
+      "点击「发送测试」查看实时返回结果与实际路由模型...": "Click Send Test to inspect live response and routed model...",
       "请求诊断（仅元数据）": "Trace Diagnostics (Metadata Only)",
       "刷新详情": "Refresh",
       "✕ 关闭": "✕ Close",
       "关闭诊断抽屉": "Close diagnostics drawer",
-      "添加 AWS Quick 账号凭证": "Add AWS Quick Credentials",
       "关闭弹窗": "Close modal",
-      "AWS Quick 凭证 (填入 local-outpost 或直接粘贴 id_token，支持每行一条)": "AWS Quick Credentials (local-outpost or id_token, one per line)",
-      "备注名称 (可选，如：主力 Pro 号)": "Label (optional, e.g. Primary Pro)",
-      "例如：主力 Pro 2号": "e.g. Primary Pro #2",
+      "网页授权（推荐 · 90天）": "Web OAuth (Recommended · 90d)",
+      "Cookie 导入": "Cookie Import",
+      "批量导入": "Batch JSON",
+      "识别账号": "Identify Account",
+      "同意授权": "Approve Access",
+      "第 1 步 · 识别账号归属": "Step 1 · Identify Account Region",
+      "先识别你的账号所在区域：复制下方链接到已登录 AWS Quick 的浏览器打开，页面跳转报错后，把地址栏 URL 粘贴回来。": "First identify your account region: copy the URL below, open it in a browser signed into AWS Quick, and paste back the redirected localhost URL.",
+      "复制第 1 步链接（识别账号）": "Copy Step 1 URL (Identify Account)",
+      "粘贴 localhost:18080/callback?... 地址（粘贴自动进第 2 步）": "Paste localhost:18080/callback?... URL (auto-advances to Step 2)",
+      "下一步": "Next",
+      "第 1 步已完成": "Step 1 completed",
+      "← 返回上一步": "← Back to Step 1",
+      "最后一步 · 获取 90 天授权": "Step 2 · Grant 90-Day Authorization",
+      "复制授权链接（去点 Allow access）": "Copy Auth URL (Click Allow access)",
+      "粘贴 127.0.0.1:18080/?code=... 地址（粘贴自动完成）": "Paste 127.0.0.1:18080/?code=... URL (auto-completes)",
+      "完成授权": "Complete",
+      "网页 Cookie / 凭证导入": "Web Cookie / Credential Import",
+      "短期备用": "Short-term Fallback",
+      "粘贴包含 Cookie 的请求（Copy as cURL）或已有凭证字符串...": "Paste Copy-as-cURL request with Cookie or existing oauth:/web: credential...",
+      "JSON 备份批量恢复": "Batch Restore from JSON Backup",
+      "保留备注与代理": "Preserves Labels & Proxies",
+      "上传 JSON 备份文件": "Upload JSON backup file",
+      "支持「导出 JSON」生成的备份，自动还原备注、独立代理与启停状态": "Supports files from Export JSON; restores labels, proxies, groups, and enabled states",
+      "选择文件": "Choose File",
+      "备注名称（可选，建议填邮箱或昵称方便区分）": "Label (optional, e.g. email or nickname)",
+      "例如：user@gmail.com 或 主力 1号（留空自动编号）": "e.g. user@example.com or Primary #1 (auto-numbered if blank)",
+      "更多选项（分组 / 独立代理 / 初始状态 / 企业工作区）": "More options (Group / Proxy / Status / Enterprise)",
+      "账号类型": "Account Type",
+      "个人版账号（默认，支持各类个人登录方式）": "Personal Account (Default)",
+      "企业 SSO 工作区（自定义 Issuer URL / WS Host）": "Enterprise SSO Workspace (Custom Issuer URL / WS Host)",
+      "企业 Issuer URL（含 ssoins-...）": "Enterprise Issuer URL (contains ssoins-...)",
+      "企业 WS Host（如 qbs-cell....aws.dev）": "Enterprise WS Host (e.g. qbs-cell....aws.dev)",
+      "独立出口代理（可选，支持 http/https/socks5 及 ip:port:user:pass）": "Per-Account Proxy (optional, http/https/socks5 or host:port:user:pass)",
+      "如 socks5://user:pass@1.2.3.4:1080 或 1.2.3.4:8080:user:pass": "e.g. socks5://user:pass@1.2.3.4:1080 or 1.2.3.4:8080:user:pass",
+      "专属自定义 Agent ID（可选，覆盖全局 chat_agent_id，留空跟随全局设置）": "Custom Agent ID (optional, overrides global chat_agent_id)",
+      "如自定义 Quick Agent UUID / ARN（可选）": "Custom Quick Agent UUID / ARN (optional)",
       "初始状态": "Initial State",
-      "立即启用负载": "Enabled (Active)",
-      "停用封存备用": "Disabled (Standby)",
-      "检查该账号已有 Key": "Check Existing Keys",
-      "确认创建新 Key 并导入": "Create & Import New Key",
+      "立即启用": "Enabled",
+      "停用备用": "Disabled (Standby)",
       "取消": "Cancel",
       "确认导入并同步额度": "Import & Sync Quotas",
       "创建网关子密钥": "Create Client Sub-Key",
@@ -2276,7 +2522,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "1 并发": "1",
       "2 并发": "2",
       "4 并发": "4",
-      "防单人多开窗口或子代理占满全池（自动放行 /v1/models 与 count_tokens）；本机反代默认生效，Docker 桥接/跨机反代或 CDN 需配 TRUST_PROXY=all（CF-Connecting-IP 仅信任 Cloudflare 网段）。": "Stops one user from saturating the pool (/v1/models & count_tokens exempt); loopback proxies work automatically, while Docker bridge, remote proxies, or CDNs require TRUST_PROXY=all (CF-Connecting-IP requires a Cloudflare edge hop).",
+      "防单人多开窗口占满全池，自动放行模型列表与计数接口。": "Prevents one client from saturating the pool (/v1/models & count_tokens exempt).",
       "保存时解除旧版次数限制": "Clear legacy request-count cap on save",
       "整 Key 总并发上限": "Key-Wide Max Concurrency",
       "不限总并发": "Unlimited",
@@ -2288,20 +2534,21 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "+30天": "+30d",
       "严格隔离：仅调度组内账号，绝不跨组或回退全局池。": "Strict isolation: schedules only accounts in this group, never falls back.",
       "模型访问权限策略": "Model Access Policy",
-      "允许访问全部全局已启用模型 (无单独模型限制)": "Allow all globally enabled models (unrestricted)",
-      "仅允许访问下方勾选的指定模型 (自定义模型白名单)": "Allow only checked models below (custom allowlist)",
-      "搜索模型 ID 或名称...": "Search model ID or name...",
+      "允许全部已启用模型（不限）": "All enabled models (unrestricted)",
+      "仅限下方勾选模型（白名单）": "Checked models only (allowlist)",
       "已选 0 项": "0 picked",
-      "仅勾 Auto 免费池": "Auto Pool Only",
       "全选": "Select All",
       "保存网关密钥配置": "Save Sub-Key",
       "版本信息与更新指南": "Version & Updates",
       "重新检查更新": "Check Updates",
       "支持网页 OAuth 授权（90天自动续期）、Cookie 导入、独立出口代理与云端会话一键清理": "Web OAuth (90-day auto-refresh), Cookie import, per-account proxy, and one-click cloud session cleanup",
       "全部状态": "All Statuses",
-      "正常在线": "Healthy",
-      "异常 / 耗尽 / 冷却": "Abnormal / Exhausted / Cooldown",
-      "已停用": "Disabled",
+      "在线可用": "Healthy",
+      "短时冷却": "Cooldown",
+      "月度耗尽": "Monthly Exhausted",
+      "令牌失效 · 可重登": "Token Revoked",
+      "风控冻结 · 可删": "Suspended · Deletable",
+      "手动停用": "Manual Disabled",
       "最新导入优先": "Newest First",
       "最早导入优先": "Oldest First",
       "剩余额度最多": "Most Quota Left",
@@ -2315,7 +2562,6 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "检测与维护": "Maintenance",
       "导入 / 导出": "Import / Export",
       "批量操作": "Bulk Actions",
-      "刷新最新额度": "Refresh Quotas",
       "重测复活异常号": "Recheck & Revive",
       "选择目标分组、移回全局池，或直接新建分组并分配。": "Choose an existing group, move back to the global pool, or create a new group.",
       "目标分组": "Target Group",
@@ -2324,7 +2570,6 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "确认分组": "Apply Group",
       "账号信息": "Account Info",
       "额度余量": "Quota Remaining",
-      "导入时间": "Added",
       "运行状态": "Runtime Status",
       "快捷接入、分享与在线测试": "Quick Connect, Share & Live Test",
       "点击上方任意子密钥的「接入」按钮（或点击 Token），自动填入真实接口地址与 API Key，可直接复制发给他人或在线测一下": "Click Connect (or Token) on any sub-key above to populate the live Base URL and API Key for sharing or testing",
@@ -2335,17 +2580,9 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "复制代码": "Copy Code",
       "加载中...": "Loading...",
       "模型定位": "Model Role",
-      "修改后立即生效并自动持久化写回服务器 .env": "Changes take effect immediately and persist automatically",
-      "Quota-Aware 会综合检测账号剩余月度额度与短时限额，优先分配给余量充足且当前并发最少的健康账号。": "Quota-Aware evaluates both monthly and burst quotas, dispatching to healthy accounts with the most headroom and lowest concurrency.",
-      "额度耗尽 / 鉴权失效自动停用 (Auto-Disable on Exhaustion)": "Auto-Disable on Exhaustion / 401",
-      "当某个账号额度耗尽或返回 401 鉴权失效时，当场无缝切流至其他健康账号完成回复，并自动暂停该账号（周期重置后自动唤醒）。": "Seamlessly fails over mid-request when an account hits quota exhaustion or 401, and auto-pauses it until cycle reset.",
-      "无痕隐私模式 (Incognito Privacy Mode)": "Incognito Privacy Mode",
-      "默认开启。使用 AWS Quick 官方原生无痕模式（incognito），不写入云端历史且不产生高频删会话请求；关闭后对话将保留在 AWS Quick 云端记录中，可随时在凭证页一键清理。": "On by default. Uses native AWS Quick incognito mode so zero cloud history is stored; when disabled, chats stay in AWS Quick cloud history until cleared.",
-      "自动创建 / 绑定极简编程 Agent (AUTO_ENSURE_CODING_AGENT)": "Auto-Ensure Minimal Coding Agent (AUTO_ENSURE_CODING_AGENT)",
-      "默认开启。首次调用未绑定 Agent 的账号时自动创建并绑定极简编程 Agent，提升工具调用稳定性；支持自定义新建 Agent 的默认提示词模板。": "On by default. Automatically creates and binds a minimal Coding Agent on first use to improve tool-call reliability; supports custom default instructions.",
       "默认模板": "Default",
       "编辑模板": "Edit Template",
-      "被误拦时自动换词重试 (AUTO_REPHRASE_ON_CONTENT_FILTER)": "Auto-Rephrase Retry on False Block (AUTO_REPHRASE_ON_CONTENT_FILTER)",
+      "被误拦时自动换词重试": "Auto-Rephrase Retry on False Block",
       "正常写代码却被安全审核误拦时，自动把提问里的敏感词换成中性技术表达，再用你选的原模型重新回答 1 次。仅改写当前最后一句，保留文件路径与代码原意，绝不偷偷降级换小模型（默认关闭）。": "Off by default. If a normal coding prompt gets blocked by content moderation, automatically rewrites only the latest user turn into neutral engineering phrasing—keeping file paths and intent—and retries once on your exact chosen model (never downgrades).",
       "quick-fast（更快 · 推荐）": "quick-fast (Faster · Recommended)",
       "quick-balanced（更稳）": "quick-balanced (Steadier)",
@@ -2358,7 +2595,11 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     let cSelActive = null;
     function closeCSelMenu() {
       if (cSelMenu) cSelMenu.classList.remove("open");
-      if (cSelActive) { cSelActive.trigger.classList.remove("open"); cSelActive = null; }
+      if (cSelActive) {
+        cSelActive.trigger.classList.remove("open");
+        cSelActive.trigger.setAttribute("aria-expanded", "false");
+        cSelActive = null;
+      }
     }
     function syncSelectUi(sel) {
       if (!sel || !sel._cSelTrigger) return;
@@ -2367,7 +2608,8 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       if (sel.classList.contains("mono")) sel._cSelTrigger.classList.add("mono");
     }
     function enhanceSelect(sel) {
-      if (!sel || sel._cSelWrap) { syncSelectUi(sel); return; }
+      if (!sel || (sel.getAttribute && sel.getAttribute("data-no-enhance") === "1")) return;
+      if (sel._cSelWrap) { syncSelectUi(sel); return; }
       const wrap = document.createElement("div");
       wrap.className = "c-sel-wrap";
       if (sel.style.minWidth) wrap.style.minWidth = sel.style.minWidth;
@@ -2375,6 +2617,9 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       const trigger = document.createElement("button");
       trigger.type = "button";
       trigger.className = "c-sel-trigger" + (sel.classList.contains("mono") ? " mono" : "");
+      trigger.setAttribute("aria-haspopup", "listbox");
+      trigger.setAttribute("aria-expanded", "false");
+      if (sel.getAttribute("aria-label")) trigger.setAttribute("aria-label", sel.getAttribute("aria-label"));
       const lbl = document.createElement("span");
       lbl.className = "c-sel-trigger-lbl";
       trigger.appendChild(lbl);
@@ -2384,26 +2629,30 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       chev.setAttribute("stroke", "currentColor");
       chev.setAttribute("stroke-width", "2");
       chev.setAttribute("class", "c-sel-chev");
+      chev.setAttribute("aria-hidden", "true");
       chev.innerHTML = '<polyline points="6 9 12 15 18 9"/>';
       sel.parentNode.insertBefore(wrap, sel);
       wrap.appendChild(sel);
       wrap.appendChild(trigger);
       wrap.appendChild(chev);
       sel.classList.add("c-sel-native");
+      sel.tabIndex = -1;
+      sel.setAttribute("aria-hidden", "true");
       sel._cSelWrap = wrap;
       sel._cSelTrigger = trigger;
       sel._cSelLbl = lbl;
       syncSelectUi(sel);
-      trigger.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        if (cSelActive && cSelActive.sel === sel) { closeCSelMenu(); return; }
+      const openMenu = () => {
         closeCSelMenu();
         cSelActive = { sel, trigger };
         trigger.classList.add("open");
+        trigger.setAttribute("aria-expanded", "true");
         cSelMenu.innerHTML = "";
         Array.from(sel.options).forEach((o) => {
           const item = document.createElement("button");
           item.type = "button";
+          item.setAttribute("role", "option");
+          item.setAttribute("aria-selected", o.value === sel.value ? "true" : "false");
           item.className = "c-sel-opt" + (o.value === sel.value ? " active" : "") + (sel.classList.contains("mono") ? " mono" : "");
           const t = document.createElement("span");
           t.textContent = o.textContent;
@@ -2423,6 +2672,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
             }
             syncSelectUi(sel);
             closeCSelMenu();
+            trigger.focus();
           };
           cSelMenu.appendChild(item);
         });
@@ -2435,6 +2685,29 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         const top = rect.bottom + mh + 12 > window.innerHeight ? Math.max(12, rect.top - mh - 4) : rect.bottom + 4;
         cSelMenu.style.left = left + "px";
         cSelMenu.style.top = top + "px";
+      };
+      trigger.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (cSelActive && cSelActive.sel === sel) { closeCSelMenu(); return; }
+        openMenu();
+      });
+      trigger.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+          ev.preventDefault();
+          const idx = sel.selectedIndex;
+          const next = ev.key === "ArrowDown" ? Math.min(sel.options.length - 1, idx + 1) : Math.max(0, idx - 1);
+          if (next !== idx && sel.options[next]) {
+            sel.selectedIndex = next;
+            sel.dispatchEvent(new Event("change", { bubbles: true }));
+            syncSelectUi(sel);
+          }
+        } else if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          if (cSelActive && cSelActive.sel === sel) closeCSelMenu();
+          else openMenu();
+        } else if (ev.key === "Escape") {
+          closeCSelMenu();
+        }
       });
     }
     function syncAllSelects() { document.querySelectorAll("select").forEach(enhanceSelect); }
@@ -2498,6 +2771,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       if ($("onboardSteps")) $("onboardSteps").innerHTML = currentLang === "en" ? '1. Click <strong>+ Add Credential</strong> on the right and sign in once via browser (90-day auto-refresh).<br/>2. Click <strong>View API Keys →</strong> to copy your Base URL &amp; API Key into Claude Code, Cherry Studio, Cline, or any OpenAI/Anthropic client.' : '① 点击右侧「+ 添加凭证」，通过浏览器完成一次授权登录（支持 90 天自动续期）。<br/>② 点击「查看调用密钥 →」复制接口地址和 API Key，填进 Claude Code / Cherry Studio / Cline 等客户端即可对话。';
       if (lastConsoleData) renderAll(lastConsoleData);
       if (lastOverviewData) renderOverview(lastOverviewData);
+      if (typeof renderCredStatusMs === "function") renderCredStatusMs();
       if (logsCache.length) renderLogsTable();
       if (openTraceDetail) renderDrawerContent();
       if (modelsCatalogCache.length) renderModelsTable();
@@ -2513,16 +2787,33 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     function applyTheme(t) {
       document.documentElement.setAttribute("data-theme", t);
       localStorage.setItem(THEME_KEY, t);
-      $("themeToggleBtn").querySelector(".tb-lbl").textContent = t === "dark" ? tr("深色", "Dark") : tr("浅色", "Light");
+      const lbl = t === "dark" ? tr("深色", "Dark") : tr("浅色", "Light");
+      if ($("themeToggleBtn") && $("themeToggleBtn").querySelector(".tb-lbl")) {
+        $("themeToggleBtn").querySelector(".tb-lbl").textContent = lbl;
+      }
+      if ($("loginThemeBtn")) $("loginThemeBtn").textContent = lbl;
     }
     applyTheme(localStorage.getItem(THEME_KEY) || "light");
     syncAllSelects();
-    $("themeToggleBtn").onclick = () => {
+    const toggleThemeAction = () => {
       const cur = document.documentElement.getAttribute("data-theme");
       applyTheme(cur === "dark" ? "light" : "dark");
     };
-    $("langToggleBtn").onclick = () => applyLang(currentLang === "zh" ? "en" : "zh");
-    $("loginLangBtn").onclick = () => applyLang(currentLang === "zh" ? "en" : "zh");
+    if ($("themeToggleBtn")) $("themeToggleBtn").onclick = toggleThemeAction;
+    if ($("loginThemeBtn")) $("loginThemeBtn").onclick = toggleThemeAction;
+    if ($("langToggleBtn")) $("langToggleBtn").onclick = () => applyLang(currentLang === "zh" ? "en" : "zh");
+    if ($("loginLangBtn")) $("loginLangBtn").onclick = () => applyLang(currentLang === "zh" ? "en" : "zh");
+    if ($("loginPwdToggleBtn") && $("loginPwdInput")) {
+      $("loginPwdToggleBtn").onclick = () => {
+        const inp = $("loginPwdInput");
+        const show = inp.type === "password";
+        inp.type = show ? "text" : "password";
+        $("loginPwdToggleBtn").setAttribute("aria-pressed", show ? "true" : "false");
+        $("loginPwdToggleBtn").innerHTML = show
+          ? '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>'
+          : '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
+      };
+    }
 
     function notify(msg, isErr = false) {
       const stack = $("toastStack");
@@ -2733,6 +3024,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       });
       sel.innerHTML = html;
       if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+      if (typeof syncSelectUi === "function") syncSelectUi(sel);
     }
 
     function renderQuotaCell(poolObj) {
@@ -2752,20 +3044,73 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       return '<div class="bot-stack">' + renderQuotaCell({ remainingPercent: rem }) + (bot.resetAt ? '<div style="font-size:11px;color:var(--fg-muted);margin-top:2px;">' + esc(tr("重置 ", "Resets ")) + esc(new Date(bot.resetAt).toLocaleDateString()) + '</div>' : '') + '</div>';
     }
 
+    const CRED_STATUS_DEFS = [
+      { key: "healthy", dot: "dot-ok", pill: "st-healthy", zh: "在线可用", en: "Healthy" },
+      { key: "cooldown", dot: "dot-warn", pill: "st-cooldown", zh: "短时冷却", en: "Cooldown" },
+      { key: "monthly_exhausted", dot: "dot-orange", pill: "st-monthly", zh: "月度耗尽", en: "Monthly Exhausted" },
+      { key: "token_revoked", dot: "dot-revoked", pill: "st-revoked", zh: "令牌失效 · 可重登", en: "Token Revoked" },
+      { key: "account_suspended", dot: "dot-err", pill: "st-suspended", zh: "风控冻结 · 可删", en: "Suspended · Deletable" },
+      { key: "manual_disabled", dot: "dot-off", pill: "st-disabled", zh: "手动停用", en: "Manual Disabled" }
+    ];
+
+    function classifySlotStatus(slot) {
+      if (!slot) return "manual_disabled";
+      const reason = String(slot.autoDisabledReason || "");
+      const syncErr = String(slot.lastSyncError || "");
+      const combinedErr = reason + " " + syncErr;
+      if (
+        slot.authFailureCategory === "account_suspended" ||
+        /sso-oauth:CreateToken|anonymous is not authorized to perform:\\s*sso-oauth|account\\s+(?:is\\s+)?(?:suspended|on\\s+hold)/i.test(combinedErr)
+      ) {
+        return "account_suspended";
+      }
+      if (
+        slot.authFailureCategory === "token_revoked" ||
+        slot.autoDisabledKind === "auth" ||
+        /invalid_grant|invalid refresh token|re-?authorize|authorization expired/i.test(combinedErr)
+      ) {
+        return "token_revoked";
+      }
+      const q = slot.quota || {};
+      const monthlyPct = q.premiumApiPool && q.premiumApiPool.usedPercent != null ? Number(q.premiumApiPool.usedPercent) : null;
+      if (
+        q.apiPoolExhausted === true ||
+        (monthlyPct != null && Number.isFinite(monthlyPct) && monthlyPct >= 99.9) ||
+        /Monthly 10h pool/i.test(reason)
+      ) {
+        return "monthly_exhausted";
+      }
+      if (
+        q.autoPoolExhausted === true ||
+        (slot.cooldownRemainingMs || 0) > 0 ||
+        slot.autoDisabledKind === "quota" ||
+        /Session burst pool|usage limit|quota[_ ]exhausted/i.test(reason)
+      ) {
+        return "cooldown";
+      }
+      if (!slot.enabled) return "manual_disabled";
+      return "healthy";
+    }
+
     function renderStatusDot(slot) {
-      if (!slot.enabled) {
-        return slot.autoDisabledKind === "auth"
-          ? '<span class="status-line" style="color:var(--err);"><span class="dot dot-err"></span>' + esc(tr("鉴权失败·已停用", "Auth Failed · Disabled")) + '</span>'
-          : slot.autoDisabledKind === "quota"
-          ? '<span class="status-line" style="color:var(--warn);"><span class="dot dot-err"></span>' + esc(tr("额度耗尽·待恢复", "Exhausted · Waiting Reset")) + '</span>'
-          : slot.autoDisabledReason
-          ? '<span class="status-line" style="color:var(--err);"><span class="dot dot-err"></span>' + esc(tr("自动熔断", "Auto-Tripped")) + '</span>'
-          : '<span class="status-line" style="color:var(--fg-muted);"><span class="dot dot-off"></span>' + esc(tr("备用停用", "Standby")) + '</span>';
+      const cat = classifySlotStatus(slot);
+      if (cat === "account_suspended") {
+        return '<span class="status-pill st-suspended" title="' + esc(tr("AWS 账户已被风控冻结 (403 Account on Hold / sso-oauth:CreateToken)，无法续期，建议直接删除", "AWS Account suspended / on hold (403 sso-oauth:CreateToken). Cannot refresh; safe to delete.")) + '"><span class="dot dot-err"></span>' + esc(tr("风控冻结 · 可删", "Suspended · Deletable")) + '</span>';
       }
-      if (slot.cooldownRemainingMs > 0) {
-        return '<span class="status-line" style="color:var(--warn);"><span class="dot dot-warn"></span>' + esc(tr("冷却 ", "Cooldown ")) + Math.ceil(slot.cooldownRemainingMs / 1000) + 's</span>';
+      if (cat === "token_revoked") {
+        return '<span class="status-pill st-revoked" title="' + esc(tr("OAuth 刷新令牌已吊销或过期 (400 invalid_grant)，可点击重新授权救活", "OAuth refresh token revoked/expired (400 invalid_grant). Click Re-authorize to recover.")) + '"><span class="dot dot-revoked"></span>' + esc(tr("令牌失效 · 可重登", "Token Revoked")) + '</span>';
       }
-      return '<span class="status-line"><span class="dot dot-ok"></span>' + esc(tr("在线负载", "Active")) + '</span>';
+      if (cat === "monthly_exhausted") {
+        return '<span class="status-pill st-monthly" title="' + esc(tr("月度 10h 额度池已用尽，等待计费周期重置后自动恢复", "Monthly 10h quota pool exhausted; waiting for cycle reset.")) + '"><span class="dot dot-orange"></span>' + esc(tr("月度耗尽", "Monthly Exhausted")) + '</span>';
+      }
+      if (cat === "cooldown") {
+        const cdStr = slot.cooldownRemainingMs > 0 ? (" " + Math.ceil(slot.cooldownRemainingMs / 1000) + "s") : "";
+        return '<span class="status-pill st-cooldown" title="' + esc(tr("短时 5h 窗口限额或 429 限流冷却中，结束后自动恢复", "5h burst window or rate-limit cooldown; recovers automatically.")) + '"><span class="dot dot-warn"></span>' + esc(tr("短时冷却", "Cooldown") + cdStr) + '</span>';
+      }
+      if (cat === "manual_disabled") {
+        return '<span class="status-pill st-disabled" title="' + esc(tr("管理员手动停用，当前不参与调度", "Manually disabled by admin; excluded from routing.")) + '"><span class="dot dot-off"></span>' + esc(tr("手动停用", "Manual Disabled")) + '</span>';
+      }
+      return '<span class="status-pill st-healthy"><span class="dot dot-ok"></span>' + esc(tr("在线可用", "Healthy")) + '</span>';
     }
 
     // ==================== OVERVIEW (ledger-backed charts) ====================
@@ -3080,8 +3425,8 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       }
       $("ovWarmPoolVal").textContent = standby + " / " + warmIdle;
       $("ovWarmPoolSub").textContent =
-        tr("预热待命 WS: ", "Standby WS: ") + standby +
-        tr(" · 停泊热会话: ", " · Parked Warm: ") + warmIdle +
+        tr("待命连接 ", "Standby ") + standby +
+        tr(" · 复用会话 ", " · Warm ") + warmIdle +
         (warmTracked > warmIdle ? tr("（追踪 ", " (Tracked ") + warmTracked + tr("）", ")") : "");
     }
 
@@ -3092,7 +3437,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       $("ovErrTag").textContent = tr("错误 ", "Errors ") + fmt(t.errors);
       $("ovReqSub").textContent = t.requests ? (tr("成功率 ", "Success Rate ") + ((1 - t.errors / t.requests) * 100).toFixed(1) + "%") : tr("成功率 —", "Success Rate —");
       $("ovTok").innerHTML = tokSpan(t.totalTokens);
-      $("ovTokSub").textContent = tr("输入 ", "In ") + fmtTok(t.inputTokens) + tr(" · 缓存 ", " · Cache ") + fmtTok(t.cacheReadTokens) + tr(" · 输出 ", " · Out ") + fmtTok(t.outputTokens);
+      $("ovTokSub").textContent = tr("入 ", "In ") + fmtTok(t.inputTokens) + tr(" · 缓 ", " · Cache ") + fmtTok(t.cacheReadTokens) + tr(" · 出 ", " · Out ") + fmtTok(t.outputTokens);
       $("ovCache").textContent = (t.cacheHitRatePercent || 0) + "%";
       if (o.runtime) renderWarmPoolCard(o.runtime, o.keyPool);
       renderOvDist(o);
@@ -3148,18 +3493,24 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       if (Number.isNaN(d.getTime())) return "";
       return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
     };
-    const formatShortDisableReason = (reason, kind, autoRecoverAt) => {
+    const formatShortDisableReason = (reason, kind, autoRecoverAt, authCat) => {
       const r = String(reason || "");
       const recMs = autoRecoverAt ? Date.parse(autoRecoverAt) : NaN;
       const isShortRecover = Number.isFinite(recMs) && recMs > Date.now() && (recMs - Date.now()) <= 24 * 3600 * 1000;
       const recClock = isShortRecover ? fmtClockHm(recMs) : "";
-      if (/Monthly 10h pool/i.test(r)) return tr("月度 10h 额度已满", "Monthly 10h pool exhausted");
+      if (authCat === "account_suspended" || /sso-oauth:CreateToken|account\\s+(?:is\\s+)?(?:suspended|on\\s+hold)/i.test(r)) {
+        return tr("账户已风控冻结 (403) · 不可救活", "Account on Hold (403) · Delete");
+      }
+      if (authCat === "token_revoked" || /invalid_grant|invalid refresh token/i.test(r)) {
+        return tr("授权令牌失效 (invalid_grant) · 可重登", "Token revoked · Re-authorize");
+      }
+      if (/Monthly 10h pool/i.test(r)) return tr("月度 10h 额度已满 · 等周期重置", "Monthly 10h pool exhausted");
       if (/Session burst pool/i.test(r)) return recClock ? tr("短时已满 · " + recClock + " 自动恢复", "5h full · auto " + recClock) : tr("短时窗口已满 · 待恢复", "5h burst exhausted · waiting");
       if (/usage limit|quota[_ ]exhausted/i.test(r) || kind === "quota") return recClock ? tr("限额熔断 · " + recClock + " 自动恢复", "Limit tripped · auto " + recClock) : tr("触发限额熔断 · 待恢复", "Usage limit tripped · waiting");
       if (kind === "auth" || /auth/i.test(r)) return tr("认证失效 · 请重新授权", "Auth expired · re-authorize");
-      return r.length > 28 ? (r.slice(0, 28) + "…") : r;
+      return r.length > 30 ? (r.slice(0, 30) + "…") : r;
     };
-    const buildAccountInfoHtml = (s) => {
+    const buildAccountInfoHtml = (s, includeAdded) => {
       const q = s.quota || {};
       const idt = s.identity || {};
       const hasQuota = Boolean(q.premiumApiPool && q.premiumApiPool.usedPercent != null);
@@ -3169,7 +3520,19 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       if (realEmail && realEmail !== title) subParts.push(realEmail);
       if (idt.displayName) subParts.push(idt.displayName);
       if (!subParts.length && !hasQuota && !realEmail) subParts.push(tr("等待同步账号信息", "Pending sync"));
+      if (includeAdded && s.addedAt) subParts.push(tr("导入于 ", "Added ") + fmtRelTime(s.addedAt));
       const planStr = shortPlan(q.membershipType);
+      const regionStr = String(s.region || idt.region || "").trim();
+      const caps = s.capabilities || null;
+      const slotModesHint = caps && Array.isArray(caps.modelSlots) && caps.modelSlots.length > 0
+        ? caps.modelSlots.map((m) => m.mode).join(", ")
+        : "";
+      const advTagHtml = caps && caps.advancedModeEnabled
+        ? '<span class="tag tag-ok" title="' + esc(tr("该账号已获 AWS Quick Advanced 高阶模式授权", "Account has AWS Quick Advanced entitlement") + (slotModesHint ? (" · slots: " + slotModesHint) : "")) + '">Advanced</span>'
+        : "";
+      const regionTagHtml = regionStr
+        ? '<span class="tag mono" style="font-size:10px;color:var(--fg-muted);" title="' + esc(tr("账号所属 AWS 区域：", "Account AWS Region: ") + regionStr) + '">' + esc(regionStr) + '</span>'
+        : "";
       const shortAgentId = s.chatAgentId
         ? (s.chatAgentId.length > 16 ? (s.chatAgentId.slice(0, 8) + "…" + s.chatAgentId.slice(-4)) : s.chatAgentId)
         : "";
@@ -3178,20 +3541,23 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         ? (globalAgentId.length > 16 ? (globalAgentId.slice(0, 8) + "…" + globalAgentId.slice(-4)) : globalAgentId)
         : "";
       const agentHintHtml = shortAgentId
-        ? '<div class="mono" style="font-size:10.5px;color:var(--fg-muted);margin-top:2px;" title="Agent: ' + esc(s.chatAgentId) + '">Agent: ' + esc(shortAgentId) + '</div>'
+        ? '<div class="mono acct-meta" style="font-size:10.5px;color:var(--fg-muted);margin-top:2px;" title="Agent: ' + esc(s.chatAgentId) + '">Agent: ' + esc(shortAgentId) + '</div>'
         : shortGlobalAgent
-          ? '<div class="mono" style="font-size:10.5px;color:var(--fg-muted);margin-top:2px;" title="Global Agent: ' + esc(globalAgentId) + '">Agent: ' + esc(tr("全局 ", "Global ") + shortGlobalAgent) + '</div>'
+          ? '<div class="mono acct-meta" style="font-size:10.5px;color:var(--fg-muted);margin-top:2px;" title="Global Agent: ' + esc(globalAgentId) + '">Agent: ' + esc(tr("全局 ", "Global ") + shortGlobalAgent) + '</div>'
           : '<div style="margin-top:3px;"><span class="tag" style="font-size:10px;color:var(--warn);border-color:color-mix(in srgb,var(--warn) 42%,transparent);" title="' + esc(tr("该账号未绑定自定义 Agent，请求将使用 AWS Quick 官方默认助手，可能触发设备锁/身份限制", "No custom Agent bound; requests use AWS Quick default assistant")) + '">' + esc(tr("未绑 Agent (默认助手)", "Unbound Agent")) + '</span></div>';
-      return '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
-          '<span style="font-weight:600;">' + esc(title) + '</span>' +
+      const addedFullTitle = s.addedAt ? (tr("导入时间：", "Added: ") + new Date(s.addedAt).toLocaleString()) : "";
+      return '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">' +
+          '<span class="acct-title" style="font-weight:600;">' + esc(title) + '</span>' +
           renderAuthTag(s) +
           (s.group
             ? '<span class="tag tag-group" style="cursor:pointer;" data-click="editGroup" data-arg="' + esc(s.slotId) + '" data-arg2="' + esc(s.group) + '" title="' + esc(tr("所属分组：" + s.group + "（点击修改或移回未分组）", "Group: " + s.group + " (click to edit or ungroup)")) + '">' + esc(tr("组:", "Grp:") + s.group) + '</span>'
             : '<span class="tag tag-group-empty" style="cursor:pointer;" data-click="editGroup" data-arg="' + esc(s.slotId) + '" data-arg2="" title="' + esc(tr("点击为该账号分配分组", "Click to assign account group")) + '">' + esc(tr("+ 分组", "+ Group")) + '</span>') +
           (planStr ? '<span class="tag">' + esc(planStr) + '</span>' : '') +
+          regionTagHtml +
+          advTagHtml +
         '</div>' +
-        (subParts.length ? '<div style="color:var(--fg-muted);font-size:11.5px;margin-top:2px;">' + esc(subParts.join(" · ")) + '</div>' : '') +
-        (s.maskedProxy ? '<div class="mono" style="font-size:10.5px;color:var(--ok);margin-top:2px;">Proxy: ' + esc(s.maskedProxy) + '</div>' : '') +
+        (subParts.length ? '<div class="acct-meta" style="color:var(--fg-muted);font-size:11.5px;margin-top:2px;" title="' + esc(addedFullTitle) + '">' + esc(subParts.join(" · ")) + '</div>' : '') +
+        (s.maskedProxy ? '<div class="mono acct-meta" style="font-size:10.5px;color:var(--ok);margin-top:2px;">Proxy: ' + esc(s.maskedProxy) + '</div>' : '') +
         agentHintHtml;
     };
     const buildCompactQuotaHtml = (s, isSyncing) => {
@@ -3283,13 +3649,22 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         const target = preserveCkGroup !== undefined ? String(preserveCkGroup || "") : (ckSel.value || "");
         const hasMissingTarget = Boolean(target && !activeNames.includes(target));
         ckSel.innerHTML =
-          '<option value="">' + esc(tr("全局号池（不限制分组）", "Global Pool (Unrestricted)")) + '</option>' +
+          '<option value="">' + esc(tr("全局凭证池（不限制分组）", "Global Pool (Unrestricted)")) + '</option>' +
           (hasMissingTarget
             ? '<option value="' + esc(target) + '">' + esc(tr("仅限分组: ", "Strict Group: ") + target + tr("（已删除）", " (Deleted)")) + '</option>'
             : "") +
           activeNames.map((n) => '<option value="' + esc(n) + '">' + esc(tr("仅限分组: ", "Strict Group: ") + n) + '</option>').join("");
         ckSel.value = target;
         if (typeof syncSelectUi === "function") syncSelectUi(ckSel);
+      }
+      const modalGrpSel = $("modalGroupSelect");
+      if (modalGrpSel) {
+        const curM = modalGrpSel.value || "";
+        modalGrpSel.innerHTML =
+          '<option value="">' + esc(tr("未分组（全局凭证池）", "Ungrouped (Global Pool)")) + '</option>' +
+          activeNames.map((n) => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join("");
+        modalGrpSel.value = activeNames.includes(curM) ? curM : "";
+        if (typeof syncSelectUi === "function") syncSelectUi(modalGrpSel);
       }
     }
 
@@ -3309,12 +3684,18 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
 
       const enabledCount = pool.filter((s) => s.enabled).length;
       if ($("onboardBanner")) $("onboardBanner").classList.toggle("show", pool.length === 0);
-      const autoTripped = pool.filter((s) => !s.enabled && s.autoDisabledReason).length;
+      const abnormalCount = pool.filter((s) => {
+        const c = classifySlotStatus(s);
+        return c === "account_suspended" || c === "token_revoked" || c === "monthly_exhausted" || c === "cooldown";
+      }).length;
       const inflight = pool.reduce((a, s) => a + (s.activeInflight || 0), 0);
 
       $("mStrategyTag").textContent = settings.lbStrategy || "quota-aware";
       $("mActiveKeys").textContent = enabledCount + " / " + pool.length;
-      $("mInflightSub").textContent = tr("活跃并发流: ", "In-flight: ") + inflight + tr(" · 自动熔断: ", " · Auto-tripped: ") + autoTripped;
+      $("mInflightSub").innerHTML = esc(tr("并发 ", "In-flight ") + inflight + tr(" · 异常熔断 ", " · Tripped ")) +
+        (abnormalCount > 0
+          ? '<button type="button" class="metric-link" data-click="jumpToAbnormalCreds" title="' + esc(tr("点击筛选查看所有异常/冻结/耗尽账号", "Click to view all abnormal/suspended/exhausted accounts")) + '">' + abnormalCount + '</button>'
+          : '0');
       if (data.runtime) renderWarmPoolCard(data.runtime, pool);
 
       const onlinePool = pool.filter((s) => s.enabled).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
@@ -3326,9 +3707,9 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         return '<tr class="' + rowCls + '" data-click="jumpToAccountLogs" data-arg="' + esc(s.slotId) + '" title="' + esc(tr("点击筛选查看该账号的请求日志", "Click to filter request logs for this account")) + '">' +
           '<td style="min-width:130px;">' +
             '<div>' + renderStatusDot(s) + '</div>' +
-            (s.autoDisabledReason ? '<div style="font-size:10.5px;color:' + (s.autoDisabledKind === 'quota' ? 'var(--warn)' : 'var(--err)') + ';margin-top:3px;max-width:165px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + esc(s.autoDisabledReason) + '">' + esc(formatShortDisableReason(s.autoDisabledReason, s.autoDisabledKind, s.autoRecoverAt)) + '</div>' : '') +
+            (s.autoDisabledReason ? '<div style="font-size:10.5px;color:' + (s.autoDisabledKind === 'quota' ? 'var(--warn)' : 'var(--err)') + ';margin-top:3px;max-width:165px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + esc(s.autoDisabledReason) + '">' + esc(formatShortDisableReason(s.autoDisabledReason, s.autoDisabledKind, s.autoRecoverAt, s.authFailureCategory)) + '</div>' : '') +
           '</td>' +
-          '<td title="' + esc(tr("凭证指纹: ", "Key: ") + s.maskedKey) + '">' + buildAccountInfoHtml(s) + '</td>' +
+          '<td title="' + esc(tr("凭证指纹: ", "Key: ") + s.maskedKey) + '">' + buildAccountInfoHtml(s, false) + '</td>' +
           '<td>' + buildQuotaCellWithRefreshHtml(s, isSyncing) + '</td>' +
           '<td class="mono" style="font-size:11.5px;">' +
             '<div>' + esc(tr('调度 ', 'Req ') + fmt(s.totalSelected) + ' · 429: ' + fmt(s.rateLimitHits) + ' · ' + tr('会话 ', 'Sess ') + (typeof s.cloudSessionCount === 'number' ? s.cloudSessionCount : '—')) + '</div>' +
@@ -3392,6 +3773,23 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     }
 
     const selectedCredIds = new Set();
+    const selectedCredStatuses = new Set();
+    const VALID_CRED_STATUSES = new Set(CRED_STATUS_DEFS.map((d) => d.key));
+    function persistCredStatusSelection() {
+      lsSet("aq_cred_statuses_v2", JSON.stringify([...selectedCredStatuses]));
+    }
+    (function restoreCredStatuses() {
+      const raw = lsGet("aq_cred_statuses_v2");
+      if (raw) {
+        try {
+          const arr = JSON.parse(raw);
+          if (Array.isArray(arr)) {
+            arr.forEach((k) => { if (VALID_CRED_STATUSES.has(k)) selectedCredStatuses.add(k); });
+          }
+        } catch {}
+      }
+    })();
+
     const busySyncIds = new Set();
     const busyClearIds = new Set();
     function setCredPanelLoading() {
@@ -3420,14 +3818,21 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     function getFilteredCreds() {
       const kw = ($("credSearchInput") ? $("credSearchInput").value : "").trim().toLowerCase();
       const grp = $("credGroupFilter") ? $("credGroupFilter").value : "all";
-      const st = $("credStatusFilter") ? $("credStatusFilter").value : "all";
+      const legacySt = $("credStatusFilter") ? $("credStatusFilter").value : "all";
       const sortBy = $("credSortFilter") ? $("credSortFilter").value : "newest";
+      const useMulti = selectedCredStatuses.size > 0;
       const list = poolSlotsCache.filter((s) => {
         if (grp === "__ungrouped__" && s.group) return false;
         if (grp && grp.startsWith("group:") && (s.group || "") !== grp.slice(6)) return false;
-        if (st === "healthy" && !s.healthy) return false;
-        if (st === "disabled" && s.enabled) return false;
-        if (st === "abnormal" && (s.healthy || (!s.enabled && !s.autoDisabledReason))) return false;
+        if (useMulti) {
+          if (!selectedCredStatuses.has(classifySlotStatus(s))) return false;
+        } else if (legacySt && legacySt !== "all") {
+          const cat = classifySlotStatus(s);
+          if (legacySt === "healthy" && cat !== "healthy") return false;
+          else if (legacySt === "disabled" && s.enabled) return false;
+          else if (legacySt === "abnormal" && (cat === "healthy" || cat === "manual_disabled")) return false;
+          else if (VALID_CRED_STATUSES.has(legacySt) && cat !== legacySt) return false;
+        }
         if (kw) {
           const idt = s.identity || {};
           const hay = ((s.label || "") + " " + (s.group || "") + " " + (s.maskedKey || "") + " " + (s.maskedProxy || "") + " " + (s.chatAgentId || "") + " " + (idt.userEmail || "") + " " + (idt.displayName || "")).toLowerCase();
@@ -3455,23 +3860,181 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     function isCredFilterActive() {
       const kw = ($("credSearchInput") ? $("credSearchInput").value : "").trim();
       const grp = $("credGroupFilter") ? $("credGroupFilter").value : "all";
-      const st = $("credStatusFilter") ? $("credStatusFilter").value : "all";
-      return kw.length > 0 || (grp && grp !== "all") || (st && st !== "all");
+      const legacySt = $("credStatusFilter") ? $("credStatusFilter").value : "all";
+      return kw.length > 0 || (grp && grp !== "all") || selectedCredStatuses.size > 0 || (legacySt && legacySt !== "all");
     }
     function getCredSyncBtnText(filteredLen) {
       if (selectedCredIds.size > 0) {
-        return tr("刷新所选额度 (" + selectedCredIds.size + ")", "Refresh Selected (" + selectedCredIds.size + ")");
+        return tr("刷新所选 (" + selectedCredIds.size + ")", "Sync Selected (" + selectedCredIds.size + ")");
       }
       if (isCredFilterActive()) {
         const cnt = typeof filteredLen === "number" ? filteredLen : getFilteredCreds().length;
-        return tr("刷新筛选额度 (" + cnt + ")", "Refresh Filtered (" + cnt + ")");
+        return tr("刷新筛选 (" + cnt + ")", "Sync Filtered (" + cnt + ")");
       }
-      return tr("刷新最新额度", "Refresh Quotas");
+      const enabledCount = poolSlotsCache.filter((s) => s.enabled).length;
+      return enabledCount > 0
+        ? tr("刷新已启用 (" + enabledCount + ")", "Sync Enabled (" + enabledCount + ")")
+        : tr("刷新已启用", "Sync Enabled");
+    }
+
+    function renderCredStatusMs() {
+      const dd = $("credStatusMs");
+      const lbl = $("credStatusMsLabel");
+      const menu = $("credStatusMsMenu");
+      if (!dd || !lbl || !menu) return;
+      const counts = {};
+      CRED_STATUS_DEFS.forEach((d) => { counts[d.key] = 0; });
+      poolSlotsCache.forEach((s) => {
+        const c = classifySlotStatus(s);
+        counts[c] = (counts[c] || 0) + 1;
+      });
+      dd.classList.toggle("has-filter", selectedCredStatuses.size > 0);
+      if (selectedCredStatuses.size === 0) {
+        lbl.textContent = tr("全部状态", "All Statuses");
+      } else if (selectedCredStatuses.size === 1) {
+        const onlyKey = [...selectedCredStatuses][0];
+        const def = CRED_STATUS_DEFS.find((d) => d.key === onlyKey);
+        const name = def ? tr(def.zh, def.en) : onlyKey;
+        lbl.textContent = name + " (" + (counts[onlyKey] || 0) + ")";
+      } else {
+        const matchedSum = [...selectedCredStatuses].reduce((a, k) => a + (counts[k] || 0), 0);
+        lbl.textContent = tr("已选 " + selectedCredStatuses.size + " 项状态 (" + matchedSum + ")", selectedCredStatuses.size + " statuses (" + matchedSum + ")");
+      }
+      menu.innerHTML =
+        '<div class="ms-head">' +
+          '<button type="button" class="ms-preset" data-click="msCredStatusPreset" data-arg="all">' + esc(tr("全部", "All")) + '</button>' +
+          '<button type="button" class="ms-preset" data-click="msCredStatusPreset" data-arg="issues">' + esc(tr("仅看异常/失效", "Issues Only")) + '</button>' +
+          '<button type="button" class="ms-preset" data-click="msCredStatusPreset" data-arg="dead">' + esc(tr("仅看冻结", "Suspended")) + '</button>' +
+        '</div>' +
+        CRED_STATUS_DEFS.map((d) => {
+          const checked = selectedCredStatuses.has(d.key) ? "checked" : "";
+          const cnt = counts[d.key] || 0;
+          return '<label class="ms-item">' +
+            '<input type="checkbox" ' + checked + ' data-change="toggleCredStatusFilter" data-arg="' + esc(d.key) + '" />' +
+            '<span class="dot ' + d.dot + '"></span>' +
+            '<span class="ms-item-lbl">' + esc(tr(d.zh, d.en)) + '</span>' +
+            '<span class="ms-count mono">' + cnt + '</span>' +
+          '</label>';
+        }).join("");
+    }
+    function closeCredStatusMs() {
+      const dd = $("credStatusMs");
+      const trig = $("credStatusMsTrigger");
+      if (dd) dd.classList.remove("open");
+      if (trig) trig.setAttribute("aria-expanded", "false");
+    }
+    window.toggleCredStatusFilter = (key, checked) => {
+      if (!VALID_CRED_STATUSES.has(key)) return;
+      if (checked) selectedCredStatuses.add(key);
+      else selectedCredStatuses.delete(key);
+      if ($("credStatusFilter")) $("credStatusFilter").value = "all";
+      persistCredStatusSelection();
+      renderCredStatusMs();
+      renderCredTable();
+    };
+    window.msCredStatusPreset = (preset) => {
+      selectedCredStatuses.clear();
+      if (preset === "issues") {
+        ["account_suspended", "token_revoked", "monthly_exhausted", "cooldown"].forEach((k) => selectedCredStatuses.add(k));
+      } else if (preset === "dead") {
+        selectedCredStatuses.add("account_suspended");
+      }
+      if ($("credStatusFilter")) $("credStatusFilter").value = "all";
+      persistCredStatusSelection();
+      renderCredStatusMs();
+      renderCredTable();
+    };
+    if ($("credStatusMsTrigger")) {
+      $("credStatusMsTrigger").addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const dd = $("credStatusMs");
+        const menu = $("credStatusMsMenu");
+        if (!dd || !menu) return;
+        const willOpen = !dd.classList.contains("open");
+        closeAllActDds();
+        closeCSelMenu();
+        closeCredSyncMenu();
+        if (!willOpen) { closeCredStatusMs(); return; }
+        renderCredStatusMs();
+        dd.classList.add("open");
+        $("credStatusMsTrigger").setAttribute("aria-expanded", "true");
+        const rect = $("credStatusMsTrigger").getBoundingClientRect();
+        const mw = menu.offsetWidth || 248;
+        const mh = menu.offsetHeight || 240;
+        const left = Math.max(8, Math.min(rect.left, window.innerWidth - mw - 8));
+        const top = rect.bottom + 4 + mh > window.innerHeight - 8 && rect.top - mh - 4 > 8
+          ? rect.top - mh - 4
+          : rect.bottom + 4;
+        menu.style.left = Math.round(left) + "px";
+        menu.style.top = Math.round(top) + "px";
+      });
+    }
+    if ($("credStatusMsMenu")) {
+      $("credStatusMsMenu").addEventListener("click", (ev) => ev.stopPropagation());
+    }
+    document.addEventListener("click", closeCredStatusMs);
+    window.addEventListener("resize", closeCredStatusMs);
+
+    function closeCredSyncMenu() {
+      const sp = $("credSyncSplit");
+      const btn = $("credSyncMoreBtn");
+      if (sp) sp.classList.remove("open");
+      if (btn) btn.setAttribute("aria-expanded", "false");
+    }
+    if ($("credSyncMoreBtn")) {
+      $("credSyncMoreBtn").addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const sp = $("credSyncSplit");
+        const menu = $("credSyncMenu");
+        if (!sp || !menu) return;
+        const willOpen = !sp.classList.contains("open");
+        closeAllActDds();
+        closeCSelMenu();
+        closeCredStatusMs();
+        if (!willOpen) { closeCredSyncMenu(); return; }
+        const enabledCnt = poolSlotsCache.filter((s) => s.enabled).length;
+        const totalCnt = poolSlotsCache.length;
+        if ($("credSyncEnabledOnlyBtn")) {
+          $("credSyncEnabledOnlyBtn").textContent = tr("仅刷新已启用账号 (" + enabledCnt + ")", "Sync Enabled Only (" + enabledCnt + ")");
+        }
+        if ($("credSyncAllIncludeDisabledBtn")) {
+          $("credSyncAllIncludeDisabledBtn").textContent = tr("刷新全部账号含停用 (" + totalCnt + ")", "Sync All incl. Disabled (" + totalCnt + ")");
+        }
+        sp.classList.add("open");
+        $("credSyncMoreBtn").setAttribute("aria-expanded", "true");
+        const rect = $("credSyncMoreBtn").getBoundingClientRect();
+        const mw = menu.offsetWidth || 215;
+        const mh = menu.offsetHeight || 86;
+        const left = Math.max(8, Math.min(rect.right - mw, window.innerWidth - mw - 8));
+        const top = rect.bottom + 4 + mh > window.innerHeight - 8 && rect.top - mh - 4 > 8
+          ? rect.top - mh - 4
+          : rect.bottom + 4;
+        menu.style.left = Math.round(left) + "px";
+        menu.style.top = Math.round(top) + "px";
+      });
+    }
+    document.addEventListener("click", closeCredSyncMenu);
+    window.addEventListener("resize", closeCredSyncMenu);
+
+    if ($("credResetFiltersBtn")) {
+      $("credResetFiltersBtn").onclick = () => {
+        if ($("credSearchInput")) $("credSearchInput").value = "";
+        if ($("credGroupFilter")) { $("credGroupFilter").value = "all"; syncSelectUi($("credGroupFilter")); }
+        if ($("credStatusFilter")) $("credStatusFilter").value = "all";
+        selectedCredStatuses.clear();
+        persistCredStatusSelection();
+        renderCredStatusMs();
+        renderCredTable();
+      };
     }
 
     function renderCredTable() {
       const filtered = getFilteredCreds();
       const filterActive = isCredFilterActive();
+      renderCredStatusMs();
+      if ($("credResetFiltersBtn")) {
+        $("credResetFiltersBtn").style.display = filterActive ? "inline-flex" : "none";
+      }
       const validIds = new Set(poolSlotsCache.map((s) => s.slotId));
       for (const id of [...selectedCredIds]) { if (!validIds.has(id)) selectedCredIds.delete(id); }
       if ($("credSelSummary")) {
@@ -3506,37 +4069,52 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       }
       $("credTableBody").innerHTML = filtered.length ? filtered.map((s) => {
         const checked = selectedCredIds.has(s.slotId) ? "checked" : "";
-        const addedTitle = s.addedAt ? new Date(s.addedAt).toLocaleString() : "";
         const isSyncing = busySyncIds.has(s.slotId);
         const isClearing = busyClearIds.has(s.slotId);
+        const cat = classifySlotStatus(s);
         const rowCls = [!s.enabled ? 'row-disabled' : '', (isSyncing || isClearing) ? 'row-busy' : ''].filter(Boolean).join(' ');
+        const quickActionBtn = cat === "account_suspended"
+          ? '<button class="btn-xs btn-danger" style="grid-column:1/-1;" data-click="deleteKey" data-arg="' + esc(s.slotId) + '" title="' + esc(tr('该 AWS 账户已被风控冻结，无法恢复，点击直接移除', 'AWS account suspended / on hold — click to remove')) + '">' + esc(tr('删除冻结号', 'Delete Suspended')) + '</button>'
+          : cat === "token_revoked"
+            ? '<button class="btn-xs" style="grid-column:1/-1;color:#7e22ce;border-color:rgba(147,51,234,0.4);" data-click="reauthorizeSlot" data-arg="' + esc(s.slotId) + '" title="' + esc(tr('打开网页授权弹窗并保留原备注、分组与代理重新登录救活', 'Re-authorize via OAuth while keeping label, group & proxy')) + '">' + esc(tr('重新授权救活', 'Re-authorize')) + '</button>'
+            : (s.cooldownRemainingMs > 0
+              ? '<button class="btn-xs" style="grid-column:1/-1;" data-click="clearKeyCd" data-arg="' + esc(s.slotId) + '">' + esc(tr('解封冷却', 'Clear Cooldown')) + '</button>'
+              : '');
+        const subReasonColor = cat === "account_suspended"
+          ? "var(--err)"
+          : cat === "token_revoked"
+            ? "#9333ea"
+            : (cat === "cooldown" || cat === "monthly_exhausted") ? "var(--warn)" : "var(--err)";
+        const subReasonText = s.autoDisabledReason
+          ? formatShortDisableReason(s.autoDisabledReason, s.autoDisabledKind, s.autoRecoverAt, s.authFailureCategory)
+          : (cat === "account_suspended"
+            ? tr("账户已风控冻结 (403) · 不可救活", "Account on Hold (403) · Delete")
+            : cat === "token_revoked"
+              ? tr("授权令牌失效 (invalid_grant) · 可重登", "Token revoked · Re-authorize")
+              : "");
         return '<tr class="' + rowCls + '">' +
-          '<td><input type="checkbox" ' + checked + ' data-change="toggleCredSelect" data-arg="' + esc(s.slotId) + '" /></td>' +
-          '<td><label class="switch"><input type="checkbox" ' + (s.enabled ? 'checked' : '') + ' data-change="toggleKey" data-arg="' + esc(s.slotId) + '" /><span class="slider"></span></label></td>' +
-          '<td title="' + esc(tr("凭证指纹: ", "Key: ") + s.maskedKey) + '">' + buildAccountInfoHtml(s) + '</td>' +
+          '<td><input type="checkbox" ' + checked + ' data-change="toggleCredSelect" data-arg="' + esc(s.slotId) + '" aria-label="' + esc(tr("选择账号 ", "Select ") + (s.label || s.slotId)) + '" /></td>' +
+          '<td><label class="switch"><input type="checkbox" ' + (s.enabled ? 'checked' : '') + ' data-change="toggleKey" data-arg="' + esc(s.slotId) + '" aria-label="' + esc(tr("启停账号 ", "Toggle ") + (s.label || s.slotId)) + '" /><span class="slider"></span></label></td>' +
+          '<td title="' + esc(tr("凭证指纹: ", "Key: ") + s.maskedKey) + '">' + buildAccountInfoHtml(s, true) + '</td>' +
           '<td>' + buildQuotaCellWithRefreshHtml(s, isSyncing) + '</td>' +
-          '<td title="' + esc(addedTitle) + '" style="white-space:nowrap;">' +
-            '<div style="font-size:12px;font-weight:500;">' + esc(fmtRelTime(s.addedAt)) + '</div>' +
-            '<div class="mono" style="font-size:10.5px;color:var(--fg-muted);margin-top:2px;">' + esc(fmtShortDate(s.addedAt)) + '</div>' +
-          '</td>' +
-          '<td class="run-cell" style="font-size:11.5px;min-width:155px;max-width:200px;">' +
+          '<td class="run-cell" style="font-size:11.5px;min-width:168px;max-width:215px;">' +
             '<div>' + renderStatusDot(s) + '</div>' +
             '<div style="font-size:11px;color:var(--fg-muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + esc(tr('调度 ', 'Req ') + fmt(s.totalSelected) + ' · 429: ' + fmt(s.rateLimitHits) + ' · ' + tr('会话 ', 'Sess ') + (typeof s.cloudSessionCount === 'number' ? s.cloudSessionCount : '—')) + '">' +
               (isClearing
                 ? '<span style="display:inline-flex;align-items:center;gap:5px;"><span class="inline-spin"></span>' + esc(tr('清理会话中...', 'Clearing...')) + '</span>'
                 : esc(tr('调度 ', 'Req ') + fmt(s.totalSelected) + ' · 429: ' + fmt(s.rateLimitHits) + ' · ' + tr('会话 ', 'Sess ') + (typeof s.cloudSessionCount === 'number' ? s.cloudSessionCount : '—'))) +
             '</div>' +
-            (s.autoDisabledReason ? '<div style="font-size:10.5px;color:' + (s.autoDisabledKind === 'quota' ? 'var(--warn)' : 'var(--err)') + ';margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + esc(s.autoDisabledReason) + '">' + esc(formatShortDisableReason(s.autoDisabledReason, s.autoDisabledKind, s.autoRecoverAt)) + '</div>' : '') +
+            (subReasonText ? '<div style="font-size:10.5px;color:' + subReasonColor + ';margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + esc(s.autoDisabledReason || s.lastSyncError || subReasonText) + '">' + esc(subReasonText) + '</div>' : '') +
           '</td>' +
           '<td class="ops-cell"><div class="ops-grid-2">' +
             '<button class="btn-xs" data-click="jumpToAccountLogs" data-arg="' + esc(s.slotId) + '" title="' + esc(tr('查看该账号的实时请求日志', 'View request logs for this account')) + '">' + esc(tr('请求日志', 'Logs')) + '</button>' +
             '<button class="btn-xs" data-click="editLabel" data-arg="' + esc(s.slotId) + '" data-arg2="' + esc(s.label || '') + '" title="' + esc(tr('修改账号备注名称', 'Edit account label')) + '">' + esc(tr('修改备注', 'Label')) + '</button>' +
             '<button class="btn-xs" data-click="editProxy" data-arg="' + esc(s.slotId) + '" data-arg2="' + esc(s.maskedProxy || '') + '" title="' + esc(tr('配置该账号的独立出口代理', 'Configure per-account proxy')) + '">' + esc(tr('出口代理', 'Proxy')) + '</button>' +
             '<button class="btn-xs" data-click="editChatAgent" data-arg="' + esc(s.slotId) + '" data-arg2="' + esc(s.chatAgentId || '') + '" title="' + esc(tr('绑定或切换该账号的专属智能体 ID', 'Bind custom chat Agent ID')) + '">' + esc(tr('定义智能体', 'Custom Agent')) + '</button>' +
-            (s.cooldownRemainingMs > 0 ? '<button class="btn-xs" style="grid-column:1/-1;" data-click="clearKeyCd" data-arg="' + esc(s.slotId) + '">' + esc(tr('解封冷却', 'Clear Cooldown')) + '</button>' : '') +
+            quickActionBtn +
           '</div></td>' +
         '</tr>';
-      }).join("") : '<tr><td colspan="7" style="text-align:center;color:var(--fg-muted);padding:24px;">' + esc(poolSlotsCache.length ? tr("当前筛选条件下无匹配凭证", "No matching credentials") : tr("暂无凭证", "No credentials")) + '</td></tr>';
+      }).join("") : '<tr><td colspan="6" style="text-align:center;color:var(--fg-muted);padding:28px;">' + esc(poolSlotsCache.length ? tr("当前筛选条件下无匹配凭证", "No matching credentials") : tr("暂无凭证，点击右上角「+ 添加凭证」导入第一个账号", "No credentials yet — click + Add Key to import your first account")) + '</td></tr>';
     }
 
     window.toggleCredSelect = (slotId, checked) => {
@@ -3572,6 +4150,15 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       renderCredTable();
     };
     if ($("ovManageCredsBtn")) $("ovManageCredsBtn").onclick = () => switchTab("credentials");
+    window.jumpToAbnormalCreds = () => {
+      selectedCredStatuses.clear();
+      ["account_suspended", "token_revoked", "monthly_exhausted", "cooldown"].forEach((k) => selectedCredStatuses.add(k));
+      persistCredStatusSelection();
+      if ($("credStatusFilter")) $("credStatusFilter").value = "all";
+      renderCredStatusMs();
+      switchTab("credentials");
+      renderCredTable();
+    };
 
     if ($("credBatchImportBtn") && $("credBatchImportFile")) {
       $("credBatchImportBtn").onclick = () => $("credBatchImportFile").click();
@@ -3669,10 +4256,15 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     if ($("credBatchDisableBtn")) $("credBatchDisableBtn").onclick = () => void runCredBatch("disable");
     if ($("credBatchDeleteBtn")) $("credBatchDeleteBtn").onclick = () => void runCredBatch("delete");
 
-    // Hover + Click viewport-fixed Action Dropdowns (matches .c-sel-menu pixel-for-pixel, never clipped by .panel-box)
+    // Touch-safe Click + Desktop-Hover Action Dropdowns (viewport-fixed, never clipped by .panel-box)
+    const canHoverDevice = typeof window.matchMedia === "function" && window.matchMedia("(hover: hover)").matches;
     function closeAllActDds(except) {
       document.querySelectorAll(".act-dd.open").forEach((x) => {
-        if (x !== except) x.classList.remove("open");
+        if (x !== except) {
+          x.classList.remove("open");
+          const t = x.querySelector(".act-dd-trigger");
+          if (t) t.setAttribute("aria-expanded", "false");
+        }
       });
     }
     function openActDd(dd) {
@@ -3681,7 +4273,10 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       const menu = dd.querySelector(".act-dd-menu");
       if (!trig || !menu) return;
       closeAllActDds(dd);
+      closeCredStatusMs();
+      closeCredSyncMenu();
       dd.classList.add("open");
+      trig.setAttribute("aria-expanded", "true");
       const rect = trig.getBoundingClientRect();
       menu.style.minWidth = Math.max(156, Math.round(rect.width)) + "px";
       const mw = menu.offsetWidth || 160;
@@ -3698,12 +4293,19 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       const cancelLeave = () => { if (leaveTimer) { clearTimeout(leaveTimer); leaveTimer = null; } };
       const scheduleClose = () => {
         cancelLeave();
-        leaveTimer = setTimeout(() => { dd.classList.remove("open"); leaveTimer = null; }, 140);
+        leaveTimer = setTimeout(() => {
+          dd.classList.remove("open");
+          const t = dd.querySelector(".act-dd-trigger");
+          if (t) t.setAttribute("aria-expanded", "false");
+          leaveTimer = null;
+        }, 140);
       };
-      dd.addEventListener("mouseenter", () => { cancelLeave(); openActDd(dd); });
-      dd.addEventListener("mouseleave", scheduleClose);
+      if (canHoverDevice) {
+        dd.addEventListener("mouseenter", () => { cancelLeave(); openActDd(dd); });
+        dd.addEventListener("mouseleave", scheduleClose);
+      }
       const menu = dd.querySelector(".act-dd-menu");
-      if (menu) {
+      if (menu && canHoverDevice) {
         menu.addEventListener("mouseenter", cancelLeave);
         menu.addEventListener("mouseleave", scheduleClose);
       }
@@ -3712,12 +4314,20 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         trig.addEventListener("click", (ev) => {
           ev.stopPropagation();
           cancelLeave();
-          if (dd.classList.contains("open")) dd.classList.remove("open");
-          else openActDd(dd);
+          if (dd.classList.contains("open")) {
+            dd.classList.remove("open");
+            trig.setAttribute("aria-expanded", "false");
+          } else {
+            openActDd(dd);
+          }
         });
       }
       dd.querySelectorAll(".act-dd-item").forEach((item) => {
-        item.addEventListener("click", () => { cancelLeave(); dd.classList.remove("open"); });
+        item.addEventListener("click", () => {
+          cancelLeave();
+          dd.classList.remove("open");
+          if (trig) trig.setAttribute("aria-expanded", "false");
+        });
       });
     });
     document.addEventListener("click", () => closeAllActDds());
@@ -3759,7 +4369,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         o.textContent = label;
         sel.appendChild(o);
       };
-      addOpt("", tr("未分组（全局账号池）", "Ungrouped (Global Pool)"));
+      addOpt("", tr("未分组（全局凭证池）", "Ungrouped (Global Pool)"));
       const seen = new Set();
       for (const g of definedGroups) {
         const name = typeof g === "string" ? g : g.name;
@@ -3840,6 +4450,24 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     }
 
     let batchProxyTargetIds = [];
+    function updateBatchProxyPreview() {
+      const el = $("batchProxyPreview");
+      if (!el) return;
+      const n = batchProxyTargetIds.length;
+      const raw = $("batchProxyTextarea") ? $("batchProxyTextarea").value : "";
+      const lines = raw.split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean);
+      if (!lines.length) {
+        el.textContent = tr("当前留空：点击确认将清空 " + n + " 个账号的独立代理并切换为直连。", "Empty: confirming will clear proxies on " + n + " account(s) to direct.");
+      } else if (lines.length === 1) {
+        el.textContent = tr("已识别 1 条代理：将统一应用到全部 " + n + " 个目标账号。", "1 proxy detected: will be applied to all " + n + " target account(s).");
+      } else {
+        const per = Math.ceil(n / lines.length);
+        el.textContent = tr("已识别 " + lines.length + " 条代理：将按轮询均匀分配给 " + n + " 个账号（每条约 " + per + " 个）。", lines.length + " proxies detected: round-robin across " + n + " account(s) (~" + per + " each).");
+      }
+    }
+    if ($("batchProxyTextarea")) {
+      $("batchProxyTextarea").addEventListener("input", updateBatchProxyPreview);
+    }
     window.closeBatchProxyModal = () => {
       if ($("batchProxyModal")) $("batchProxyModal").classList.remove("open");
       batchProxyTargetIds = [];
@@ -3904,6 +4532,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           );
         }
         if ($("batchProxyTextarea")) $("batchProxyTextarea").value = "";
+        updateBatchProxyPreview();
         if ($("batchProxyModal")) $("batchProxyModal").classList.add("open");
         setTimeout(() => { if ($("batchProxyTextarea")) $("batchProxyTextarea").focus(); }, 30);
       };
@@ -4227,9 +4856,9 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           '<td><div class="mono" style="font-weight:500;">' + esc(r.requestedModel) + routedPillHtml + '</div>' +
             '<div style="font-size:11px;color:var(--fg-muted);">' + esc(r.protocol) + (r.stream ? ' · SSE' : ' · JSON') + (r.client ? (' · ' + esc(r.client)) : '') + (r.clientKeyName ? (' · ' + esc(r.clientKeyName)) : '') + (r.clientIp ? (' · IP ' + esc(r.clientIp)) : '') + '</div></td>' +
           '<td><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><span>' + esc(r.accountLabel || r.maskedKey || '—') + '</span>' + modeBadge + '</div></td>' +
-          '<td style="max-width:340px;">' +
+          '<td style="max-width:270px;white-space:normal;">' +
             (badges.length ? '<div style="display:flex;gap:4px;margin-bottom:3px;flex-wrap:wrap;">' + badges.join("") + '</div>' : '') +
-            '<div style="color:var(--fg-muted);font-size:12px;">' + esc(tr("输出 ", "Out ")) + fmt(r.outputChars || 0) + esc(tr(" 字 · 上下文 ", " ch · Context ")) + fmt(r.transcriptTotalChars || 0) + esc(tr(" 字", " ch")) + '</div>' +
+            '<div style="color:var(--fg-muted);font-size:11.5px;">' + esc(tr("输出 ", "Out ")) + fmt(r.outputChars || 0) + esc(tr(" · 上下文 ", " · Ctx ")) + fmt(r.transcriptTotalChars || 0) + '</div>' +
           '</td>' +
           '<td class="mono" style="white-space:nowrap;">' + ttft + ' / ' + dur + '</td>' +
           '<td class="mono" style="white-space:nowrap;">' + fmtTok(m.inputTokens) + ' / <span style="color:var(--ok);">' + fmtTok(m.cacheReadTokens) + '</span> / ' + fmtTok(m.outputTokens) + '</td>' +
@@ -4326,12 +4955,34 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         ? row(esc(tr('回退与异常处理', 'Fallbacks & Notices')), '<span style="color:var(--warn);">' + esc(fallbackEvents.join(' · ')) + '</span>')
         : '';
 
+      const buildErrorDiagHtml = (errMsg) => {
+        if (!errMsg) return "";
+        const em = String(errMsg);
+        if (/sso-oauth:CreateToken|anonymous is not authorized to perform:\\s*sso-oauth|account\\s+(?:is\\s+)?(?:suspended|on\\s+hold)/i.test(em)) {
+          return '<div class="diag-banner err"><strong>' + esc(tr("诊断结论：AWS 账户已风控冻结 (Account on Hold)", "Diagnosis: AWS Account Suspended / On Hold")) + '</strong>' +
+            esc(tr("AWS 已撤销该账号的 OIDC 令牌签发权限（403 sso-oauth:CreateToken），无法通过重新登录救活。网关已自动永久停用该账号，建议在「凭证与额度池」直接删除。", "AWS revoked OIDC token minting for this account (403 sso-oauth:CreateToken). It cannot be refreshed—the gateway auto-disabled it and you can safely delete it in Credentials.")) + '</div>';
+        }
+        if (/invalid_grant|invalid refresh token/i.test(em)) {
+          return '<div class="diag-banner warn"><strong>' + esc(tr("诊断结论：OAuth 刷新令牌已失效 (400 invalid_grant)", "Diagnosis: OAuth Refresh Token Revoked (400 invalid_grant)")) + '</strong>' +
+            esc(tr("该账号密码可能已变更或授权已吊销，但账户本身通常完好。请在「凭证与额度池」点击该行的「重新授权救活」即可恢复。", "The refresh token expired or was revoked, though the account itself is usually intact. Click Re-authorize on that row in Credentials to recover.")) + '</div>';
+        }
+        if (/content_filter|content moderation/i.test(em)) {
+          return '<div class="diag-banner warn"><strong>' + esc(tr("诊断结论：触发上游内容审核拦截", "Diagnosis: Triggered Upstream Content Filter")) + '</strong>' +
+            esc(tr("可前往「路由与亲和策略」将系统提示词兼容模式切为「深度柔化」，或开启「被误拦时自动换词重试」。", "Consider switching System Prompt Compatibility to Deep Soften or enabling Auto-Rephrase Retry in Routing & Affinity.")) + '</div>';
+        }
+        if (/429|rate limit|throttl|quota/i.test(em)) {
+          return '<div class="diag-banner warn"><strong>' + esc(tr("诊断结论：触发上游限流或额度耗尽", "Diagnosis: Upstream Rate Limit or Quota Exhausted")) + '</strong>' +
+            esc(tr("账号已进入短时冷却或等待周期重置；若配置了多账号，新请求会自动切往其他健康账号。", "Account entered cooldown or is awaiting quota reset. Subsequent requests automatically fail over to other healthy accounts.")) + '</div>';
+        }
+        return "";
+      };
+
       $("drBody").innerHTML =
         '<div class="kv-grid">' +
           '<div class="kv-item"><span>' + esc(tr('执行模式 & 网络实发', 'Execution Mode & Payload')) + '</span><strong>' + esc(execModeLabel(d.execMode)) + '</strong><span style="margin-top:2px;">' + esc(savedNote) + '</span></div>' +
           '<div class="kv-item"><span>' + esc(tr('首包 TTFT / 总耗时 & Tokens', 'TTFT / Total & Tokens')) + '</span><strong class="mono">' + ttft + ' / ' + dur + '</strong><span class="mono" style="margin-top:2px;">' + esc(tr('新发入 ', 'In ')) + fmtTok(m.inputTokens) + esc(tr(' · 缓存读 ', ' · Cache ')) + fmtTok(m.cacheReadTokens) + esc(tr(' · 输出 ', ' · Out ')) + fmtTok(m.outputTokens) + '</span></div>' +
           ctxRowHtml +
-          row(esc(tr('调用 Key / 账号分组', 'Client Key / Account Group')), esc(d.clientKeyName || '—') + ' / ' + esc(d.accountGroup || tr('全局号池（未分组）', 'Global Pool (Ungrouped)'))) +
+          row(esc(tr('调用 Key / 账号分组', 'Client Key / Account Group')), esc(d.clientKeyName || '—') + ' / ' + esc(d.accountGroup || tr('全局凭证池（未分组）', 'Global Pool (Ungrouped)'))) +
           row(esc(tr('消息数 / 附图', 'Messages / Images')), fmt(d.messageCount || 0) + ' / ' + fmt(d.imageCount || 0)) +
           row(esc(tr('输出字数 / 思考 / 工具调用', 'Output Chars / Thinking / Tool Calls')), fmt(d.outputChars || 0) + ' / ' + (d.hasThinking ? tr('有', 'Yes') : tr('无', 'No')) + (d.thinkingEffort ? ' (' + esc(d.thinkingEffort) + ')' : '') + ' / ' + (d.emittedToolCallsCount || 0)) +
           row(esc(tr('会话指纹', 'Conversation Hash')), esc(fp.conversation || '—')) +
@@ -4342,7 +4993,8 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           row(esc(tr('结束原因', 'Stop Reason')), esc(d.stopReason || '—')) +
           fallbackHtml +
         '</div>' +
-        (d.errorMessage ? '<div><span class="field-lbl" style="color:var(--err);">' + esc(tr('错误信息', 'Error Message')) + '</span><pre class="code-block mono" style="border-color:var(--err);color:var(--err);">' + esc(d.errorMessage) + '</pre></div>' : '') +
+        buildErrorDiagHtml(d.errorMessage) +
+        (d.errorMessage ? '<div><span class="field-lbl" style="color:var(--err);">' + esc(tr('原始错误信息', 'Raw Error Message')) + '</span><pre class="code-block mono" style="border-color:var(--err);color:var(--err);">' + esc(d.errorMessage) + '</pre></div>' : '') +
         '<div style="font-size:12px;color:var(--fg-muted);">' + esc(tr('指纹是单向短哈希，仅用于判断两次请求是否属于同一对话前缀，无法还原内容。', 'Hashes are one-way 8-char fingerprints used only to match conversation prefixes; content cannot be reconstructed.')) + '</div>';
     }
 
@@ -4418,6 +5070,17 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       }).join("") : '<tr><td colspan="6" style="text-align:center;color:var(--fg-muted);padding:24px;">' + esc(tr("无匹配模型", "No matching models")) + '</td></tr>';
     }
 
+    function syncPgModelOptions() {
+      const pgSel = $("pgModel");
+      if (!pgSel || !modelsCatalogCache.length) return;
+      const enabledModels = modelsCatalogCache.filter((m) => m.enabled);
+      const list = enabledModels.length ? enabledModels : modelsCatalogCache;
+      const prev = pgSel.value;
+      pgSel.innerHTML = list.map((m) => '<option value="' + esc(m.id) + '">' + esc(m.id) + '</option>').join("");
+      pgSel.value = list.some((m) => m.id === prev) ? prev : list[0].id;
+      syncSelectUi(pgSel);
+    }
+
     async function loadModelsCatalog(showToast = false) {
       $("refreshModelsBtn").disabled = true;
       $("refreshModelsBtn").textContent = tr("加载中...", "Loading...");
@@ -4425,6 +5088,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         const res = await api("/v1/admin/models");
         modelsCatalogCache = res.models || [];
         renderModelsTable();
+        syncPgModelOptions();
         if (showToast) {
           notify(tr("已刷新上游模型目录（共 " + modelsCatalogCache.length + " 个模型）。", "Refreshed model catalog (" + modelsCatalogCache.length + " models)."));
         }
@@ -4504,9 +5168,6 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       if (!ok) return;
       runModelBatch("set_only_enabled", [...selectedModelIds], tr("已应用白名单模式，仅开放勾选的 ", "Whitelist applied: ") + selectedModelIds.size + tr(" 个模型。", " models enabled."));
     };
-    if ($("batchDisableApiPoolBtn")) {
-      $("batchDisableApiPoolBtn").onclick = () => {};
-    }
     $("batchEnableAllBtn").onclick = async () => {
       const ok = await uiConfirm({
         title: tr("全部恢复启用", "Enable All Models"),
@@ -4660,32 +5321,85 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + "T" + pad(d.getHours()) + ":" + pad(d.getMinutes());
     }
 
-    window.setCkMaxConc = (v) => { $("ckMaxConcInput").value = v === "" ? "" : String(v); };
-    window.setCkPerIpConc = (v) => { if ($("ckPerIpConcInput")) $("ckPerIpConcInput").value = v === "" ? "" : String(v); };
+    let ckActiveExpDays = 0;
+    function syncCkPresetHighlight(explicitPreset) {
+      const perIpVal = $("ckPerIpConcInput") ? $("ckPerIpConcInput").value.trim() : "";
+      const maxConcVal = $("ckMaxConcInput") ? $("ckMaxConcInput").value.trim() : "";
+      const expVal = $("ckExpiresInput") ? $("ckExpiresInput").value.trim() : "";
+      const normPerIp = perIpVal === "0" ? "" : perIpVal;
+      const normMaxConc = maxConcVal === "0" ? "" : maxConcVal;
+
+      let matchedPreset = explicitPreset || "";
+      if (!matchedPreset) {
+        if (normPerIp === "" && normMaxConc === "" && expVal === "") matchedPreset = "personal";
+        else if (normPerIp === "2" && normMaxConc === "24" && expVal !== "") matchedPreset = "public";
+        else if (normPerIp === "4" && normMaxConc === "" && expVal === "") matchedPreset = "team";
+      }
+
+      document.querySelectorAll('#clientKeyModal .ck-preset-btn[data-click="applyCkPreset"]').forEach((btn) => {
+        const isOn = btn.dataset.arg === matchedPreset;
+        btn.classList.toggle("active", isOn);
+        btn.setAttribute("aria-pressed", isOn ? "true" : "false");
+      });
+      document.querySelectorAll('#clientKeyModal button[data-click="setCkPerIpConc"]').forEach((btn) => {
+        btn.classList.toggle("active", (btn.dataset.arg || "") === normPerIp);
+      });
+      document.querySelectorAll('#clientKeyModal button[data-click="setCkMaxConc"]').forEach((btn) => {
+        btn.classList.toggle("active", (btn.dataset.arg || "") === normMaxConc);
+      });
+      document.querySelectorAll('#clientKeyModal button[data-click="setCkExpDays"]').forEach((btn) => {
+        const argDays = Number(btn.dataset.arg || "0");
+        const isOn = expVal === "" ? argDays === 0 : (ckActiveExpDays > 0 && argDays === ckActiveExpDays);
+        btn.classList.toggle("active", isOn);
+      });
+    }
+
+    window.setCkMaxConc = (v) => {
+      $("ckMaxConcInput").value = v === "" ? "" : String(v);
+      syncCkPresetHighlight();
+    };
+    window.setCkPerIpConc = (v) => {
+      if ($("ckPerIpConcInput")) $("ckPerIpConcInput").value = v === "" ? "" : String(v);
+      syncCkPresetHighlight();
+    };
     window.setCkExpDays = (days) => {
       days = Number(days);
-      if (!days) { $("ckExpiresInput").value = ""; return; }
+      ckActiveExpDays = days > 0 ? days : 0;
+      if (!days) {
+        $("ckExpiresInput").value = "";
+        syncCkPresetHighlight();
+        return;
+      }
       const target = new Date(Date.now() + days * 86400 * 1000);
       $("ckExpiresInput").value = toLocalDatetimeInputVal(target.toISOString());
+      syncCkPresetHighlight();
     };
     window.applyCkPreset = (kind) => {
       if (kind === "personal") {
-        window.setCkPerIpConc("");
-        window.setCkMaxConc("");
-        window.setCkExpDays(0);
+        ckActiveExpDays = 0;
+        if ($("ckPerIpConcInput")) $("ckPerIpConcInput").value = "";
+        $("ckMaxConcInput").value = "";
+        $("ckExpiresInput").value = "";
       } else if (kind === "public") {
-        window.setCkPerIpConc("2");
-        window.setCkMaxConc("24");
-        window.setCkExpDays(7);
+        ckActiveExpDays = 7;
+        if ($("ckPerIpConcInput")) $("ckPerIpConcInput").value = "2";
+        $("ckMaxConcInput").value = "24";
+        const target = new Date(Date.now() + 7 * 86400 * 1000);
+        $("ckExpiresInput").value = toLocalDatetimeInputVal(target.toISOString());
       } else if (kind === "team") {
-        window.setCkPerIpConc("4");
-        window.setCkMaxConc("");
-        window.setCkExpDays(0);
+        ckActiveExpDays = 0;
+        if ($("ckPerIpConcInput")) $("ckPerIpConcInput").value = "4";
+        $("ckMaxConcInput").value = "";
+        $("ckExpiresInput").value = "";
       }
       if ($("ckClearLegacyMaxReq") && $("ckLegacyMaxReqRow") && $("ckLegacyMaxReqRow").style.display !== "none") {
         $("ckClearLegacyMaxReq").checked = true;
       }
+      syncCkPresetHighlight(kind);
     };
+    if ($("ckPerIpConcInput")) $("ckPerIpConcInput").addEventListener("input", () => syncCkPresetHighlight());
+    if ($("ckMaxConcInput")) $("ckMaxConcInput").addEventListener("input", () => syncCkPresetHighlight());
+    if ($("ckExpiresInput")) $("ckExpiresInput").addEventListener("input", () => { ckActiveExpDays = 0; syncCkPresetHighlight(); });
 
     function renderClientKeysTable() {
       $("clientKeysBody").innerHTML = clientKeysCache.length ? clientKeysCache.map((k) => {
@@ -4699,8 +5413,8 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
               : " (" + grpInfo.healthyAccounts + ")")
           : tr(" · 无账号", " · empty");
         const groupBadgeHtml = k.accountGroup
-          ? '<div style="margin-top:4px;"><span class="tag ' + (grpDegraded ? 'tag-warn' : 'tag-group') + '" title="' + esc(tr("严格号池隔离：仅调度该分组内账号，绝不跨组或回退全局池", "Strict pool isolation: only schedules accounts in this group")) + '">' + esc(tr("绑定分组: ", "Group: ") + k.accountGroup + grpSuffix) + '</span></div>'
-          : '<div style="margin-top:4px;font-size:11px;color:var(--fg-muted);">' + esc(tr("号池：全局号池", "Pool: Global")) + '</div>';
+          ? '<div style="margin-top:4px;"><span class="tag ' + (grpDegraded ? 'tag-warn' : 'tag-group') + '" title="' + esc(tr("严格分组隔离：仅调度该分组内账号，绝不跨组或回退全局池", "Strict pool isolation: only schedules accounts in this group")) + '">' + esc(tr("绑定分组: ", "Group: ") + k.accountGroup + grpSuffix) + '</span></div>'
+          : '<div style="margin-top:4px;font-size:11px;color:var(--fg-muted);">' + esc(tr("凭证池：全局凭证池", "Pool: Global")) + '</div>';
         const scopeHtml = (k.allowAllModels
           ? '<span class="tag tag-ok">' + esc(tr("跟随全局已启用模型 (不限)", "All enabled models")) + '</span>'
           : ('<div><span class="tag tag-warn">' + esc(tr("仅限指定 " + k.allowedModels.length + " 个模型", k.allowedModels.length + " models allowed")) + '</span>' +
@@ -4840,6 +5554,8 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       modelsCatalogCache.filter((m) => m.enabled).forEach((m) => ckPickedModels.add(m.id));
       $("ckModelsPickerWrap").style.display = "none";
       renderCkChecklist();
+      ckActiveExpDays = 0;
+      syncCkPresetHighlight();
       $("clientKeyModal").classList.add("open");
     };
 
@@ -4879,6 +5595,8 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       (found.allowedModels || []).forEach((m) => ckPickedModels.add(m));
       $("ckModelsPickerWrap").style.display = found.allowAllModels ? "none" : "block";
       renderCkChecklist();
+      ckActiveExpDays = 0;
+      syncCkPresetHighlight();
       $("clientKeyModal").classList.add("open");
     };
 
@@ -5072,6 +5790,54 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       showLoginGate();
     };
 
+    async function executeQuotaSync(opts = {}) {
+      const explicitIds = Array.isArray(opts.explicitIds) ? opts.explicitIds : [];
+      const includeDisabled = Boolean(opts.includeDisabled);
+      let targetIds;
+      if (explicitIds.length > 0) {
+        targetIds = explicitIds;
+      } else if (includeDisabled) {
+        targetIds = poolSlotsCache.map((s) => s.slotId);
+      } else {
+        targetIds = poolSlotsCache
+          .filter((s) => s.enabled || (s.autoDisabledKind === "quota" && !s.authPermanentlyRevoked))
+          .map((s) => s.slotId);
+      }
+      if (!targetIds.length) {
+        notify(tr("当前没有符合条件的已启用账号；如需同步停用账号，请点右侧箭头选择「刷新全部账号含停用」。", "No enabled accounts to sync. Use the dropdown arrow to sync all including disabled."), true);
+        return;
+      }
+      targetIds.forEach((id) => busySyncIds.add(id));
+      setCredPanelLoading();
+      renderCredTable();
+      const qs = explicitIds.length > 0
+        ? ("?force=1&slotIds=" + encodeURIComponent(explicitIds.join(",")))
+        : (includeDisabled ? "?force=1&includeDisabled=1" : "?force=1");
+      try {
+        const data = await loadConsoleData(qs);
+        if (!data) return;
+        const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+        const okCount = accounts.filter((a) => a.status === "ok").length;
+        const failed = accounts.filter((a) => a.status !== "ok");
+        if (failed.length === 0) {
+          notify(tr("同步成功：共 " + okCount + " 个账号已更新最新额度与云端会话。", "Synced " + okCount + " account(s) successfully."));
+        } else {
+          const firstErr = String(failed[0].error || tr("未知错误", "Unknown error")).slice(0, 120);
+          notify(
+            tr(
+              "同步完成：成功 " + okCount + " 个，失败 " + failed.length + " 个（" + firstErr + "）",
+              "Sync finished: " + okCount + " ok, " + failed.length + " failed (" + firstErr + ")"
+            ),
+            true
+          );
+        }
+      } finally {
+        targetIds.forEach((id) => busySyncIds.delete(id));
+        setCredPanelLoading();
+        renderCredTable();
+      }
+    }
+
     document.querySelectorAll("[data-sync-quota]").forEach((b) => {
       b.onclick = async () => {
         const isCredBtn = b.id === "credSyncQuotaBtn";
@@ -5083,38 +5849,21 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           return;
         }
         const explicitIds = selIds.length > 0 ? selIds : (filterActive ? filteredIds : []);
-        const targetIds = explicitIds.length > 0 ? explicitIds : poolSlotsCache.map((s) => s.slotId);
-        targetIds.forEach((id) => busySyncIds.add(id));
-        setCredPanelLoading();
-        renderCredTable();
-        const qs = explicitIds.length > 0
-          ? ("?force=1&slotIds=" + encodeURIComponent(explicitIds.join(",")))
-          : "?force=1";
-        try {
-          const data = await loadConsoleData(qs);
-          if (!data) return;
-          const accounts = Array.isArray(data.accounts) ? data.accounts : [];
-          const okCount = accounts.filter((a) => a.status === "ok").length;
-          const failed = accounts.filter((a) => a.status !== "ok");
-          if (failed.length === 0) {
-            notify(tr("同步成功：共 " + okCount + " 个账号已更新最新额度与云端会话。", "Synced " + okCount + " account(s) successfully."));
-          } else {
-            const firstErr = String(failed[0].error || tr("未知错误", "Unknown error")).slice(0, 120);
-            notify(
-              tr(
-                "同步完成：成功 " + okCount + " 个，失败 " + failed.length + " 个（" + firstErr + "）",
-                "Sync finished: " + okCount + " ok, " + failed.length + " failed (" + firstErr + ")"
-              ),
-              true
-            );
-          }
-        } finally {
-          targetIds.forEach((id) => busySyncIds.delete(id));
-          setCredPanelLoading();
-          renderCredTable();
-        }
+        await executeQuotaSync({ explicitIds, includeDisabled: false });
       };
     });
+    if ($("credSyncEnabledOnlyBtn")) {
+      $("credSyncEnabledOnlyBtn").onclick = () => {
+        closeCredSyncMenu();
+        void executeQuotaSync({ includeDisabled: false });
+      };
+    }
+    if ($("credSyncAllIncludeDisabledBtn")) {
+      $("credSyncAllIncludeDisabledBtn").onclick = () => {
+        closeCredSyncMenu();
+        void executeQuotaSync({ includeDisabled: true });
+      };
+    }
 
     window.toggleKey = async (slotId, enabled) => {
       try {
@@ -5503,8 +6252,8 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       if ($("addMoreOptionsWrap")) $("addMoreOptionsWrap").style.display = isBatch ? "none" : "flex";
       if ($("addMoreOptionsSummary")) {
         $("addMoreOptionsSummary").textContent = isOAuth
-          ? tr("更多选项（独立代理 / 初始状态 / 企业工作区）", "More options (Proxy / Status / Enterprise)")
-          : tr("更多选项（独立代理 / 初始状态）", "More options (Proxy / Status)");
+          ? tr("更多选项（分组 / 独立代理 / 初始状态 / 企业工作区）", "More options (Group / Proxy / Status / Enterprise)")
+          : tr("更多选项（分组 / 独立代理 / 初始状态）", "More options (Group / Proxy / Status)");
       }
       if ($("oauthAccountTypeRow")) $("oauthAccountTypeRow").style.display = isOAuth ? "block" : "none";
       if ($("oauthEnterpriseFields")) {
@@ -5608,28 +6357,60 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       };
     }
 
+    function openAddModalWithDefaults(prefill = {}) {
+      if ($("oauthAccountTypeSelect")) {
+        $("oauthAccountTypeSelect").value = "personal";
+        syncSelectUi($("oauthAccountTypeSelect"));
+      }
+      switchAddMode(prefill.mode || "oauth");
+      const savedIssuer = localStorage.getItem("aq_oauth_issuer") || "";
+      const savedWsHost = localStorage.getItem("aq_oauth_wshost") || "";
+      if ($("oauthIssuerInput")) $("oauthIssuerInput").value = savedIssuer;
+      if ($("oauthWsHostInput")) $("oauthWsHostInput").value = savedWsHost;
+      if ($("modalLabelInput")) $("modalLabelInput").value = prefill.label || "";
+      if ($("modalProxyInput")) $("modalProxyInput").value = prefill.proxyUrl || "";
+      if ($("modalChatAgentInput")) $("modalChatAgentInput").value = prefill.chatAgentId || "";
+      if ($("modalGroupSelect")) {
+        $("modalGroupSelect").value = prefill.group || "";
+        syncSelectUi($("modalGroupSelect"));
+      }
+      if ($("modalEnabledSelect")) {
+        $("modalEnabledSelect").value = prefill.enabled === false ? "false" : "true";
+        syncSelectUi($("modalEnabledSelect"));
+      }
+      if ($("oauthDiscoveryCallbackInput")) $("oauthDiscoveryCallbackInput").value = "";
+      if ($("oauthCallbackInput")) $("oauthCallbackInput").value = "";
+      if ($("oauthStatusText")) $("oauthStatusText").textContent = prefill.hint || "";
+      if ($("addMoreOptions")) $("addMoreOptions").open = Boolean(prefill.expandMore);
+      stopOAuthPoll();
+      activeOAuthFlowId = "";
+      currentOAuthAuthUrl = "";
+      setOAuthWizardStep(1);
+      void refreshOAuthDiscoveryUrl();
+      $("addModal").classList.add("open");
+    }
+
+    window.reauthorizeSlot = (slotId) => {
+      const s = poolSlotsCache.find((x) => x.slotId === slotId);
+      if (!s) {
+        openAddModalWithDefaults({});
+        return;
+      }
+      const idt = s.identity || {};
+      const hintEmail = idt.userEmail || s.label || "";
+      openAddModalWithDefaults({
+        mode: "oauth",
+        label: s.label || "",
+        group: s.group || "",
+        chatAgentId: s.chatAgentId || "",
+        enabled: true,
+        expandMore: Boolean(s.group || s.chatAgentId),
+        hint: hintEmail ? tr("正在为 " + hintEmail + " 重新授权（成功后自动覆盖旧失效令牌并恢复启用）", "Re-authorizing " + hintEmail + " (replaces revoked token & re-enables)") : ""
+      });
+    };
+
     document.querySelectorAll("[data-open-add-modal]").forEach((b) => {
-      b.onclick = () => {
-        if ($("oauthAccountTypeSelect")) {
-          $("oauthAccountTypeSelect").value = "personal";
-          syncSelectUi($("oauthAccountTypeSelect"));
-        }
-        switchAddMode("oauth");
-        const savedIssuer = localStorage.getItem("aq_oauth_issuer") || "";
-        const savedWsHost = localStorage.getItem("aq_oauth_wshost") || "";
-        if ($("oauthIssuerInput") && !$("oauthIssuerInput").value && savedIssuer) $("oauthIssuerInput").value = savedIssuer;
-        if ($("oauthWsHostInput") && !$("oauthWsHostInput").value && savedWsHost) $("oauthWsHostInput").value = savedWsHost;
-        if ($("oauthDiscoveryCallbackInput")) $("oauthDiscoveryCallbackInput").value = "";
-        if ($("oauthCallbackInput")) $("oauthCallbackInput").value = "";
-        if ($("oauthStatusText")) $("oauthStatusText").textContent = "";
-        if ($("addMoreOptions")) $("addMoreOptions").open = false;
-        stopOAuthPoll();
-        activeOAuthFlowId = "";
-        currentOAuthAuthUrl = "";
-        setOAuthWizardStep(1);
-        void refreshOAuthDiscoveryUrl();
-        $("addModal").classList.add("open");
-      };
+      b.onclick = () => openAddModalWithDefaults({});
     });
     if ($("ovViewAllLogsBtn")) $("ovViewAllLogsBtn").onclick = () => switchTab("logs");
     if ($("onboardToKeysBtn")) $("onboardToKeysBtn").onclick = () => switchTab("clientkeys");
@@ -5702,6 +6483,8 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         const label = $("modalLabelInput").value.trim();
         const proxyUrl = $("modalProxyInput") ? $("modalProxyInput").value.trim() : "";
         const chatAgentId = $("modalChatAgentInput") ? $("modalChatAgentInput").value.trim() : "";
+        const group = $("modalGroupSelect") ? $("modalGroupSelect").value.trim() : "";
+        const enabled = $("modalEnabledSelect") ? $("modalEnabledSelect").value !== "false" : true;
         try {
           if (issuerUrl) localStorage.setItem("aq_oauth_issuer", issuerUrl);
           if (wsHost) localStorage.setItem("aq_oauth_wshost", wsHost);
@@ -5717,7 +6500,9 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
               ...(wsHost ? { wsHost } : {}),
               label: label || undefined,
               proxyUrl: proxyUrl || undefined,
-              chatAgentId: chatAgentId || undefined
+              chatAgentId: chatAgentId || undefined,
+              group: group || undefined,
+              enabled
             })
           });
           activeOAuthFlowId = r.flowId;
@@ -5772,9 +6557,11 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           const label = $("modalLabelInput").value.trim();
           const proxyUrl = $("modalProxyInput") ? $("modalProxyInput").value.trim() : "";
           const chatAgentId = $("modalChatAgentInput") ? $("modalChatAgentInput").value.trim() : "";
+          const group = $("modalGroupSelect") ? $("modalGroupSelect").value.trim() : "";
+          const enabled = $("modalEnabledSelect") ? $("modalEnabledSelect").value !== "false" : true;
           await api("/v1/admin/oauth/complete", {
             method: "POST",
-            body: JSON.stringify({ flowId: activeOAuthFlowId, callbackUrl: cb, label: label || undefined, proxyUrl: proxyUrl || undefined, chatAgentId: chatAgentId || undefined })
+            body: JSON.stringify({ flowId: activeOAuthFlowId, callbackUrl: cb, label: label || undefined, proxyUrl: proxyUrl || undefined, chatAgentId: chatAgentId || undefined, group: group || undefined, enabled })
           });
           stopOAuthPoll();
           activeOAuthFlowId = "";
@@ -5871,6 +6658,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       const label = $("modalLabelInput").value.trim();
       const proxyUrl = $("modalProxyInput") ? $("modalProxyInput").value.trim() : "";
       const chatAgentId = $("modalChatAgentInput") ? $("modalChatAgentInput").value.trim() : "";
+      const group = $("modalGroupSelect") ? $("modalGroupSelect").value.trim() : "";
       const enabled = $("modalEnabledSelect").value === "true";
       $("confirmAddKeyBtn").disabled = true;
       try {
@@ -5878,7 +6666,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           const itemLabel = lines.length > 1 && label ? (label + " #" + (i + 1)) : label;
           await api("/v1/admin/keys", {
             method: "POST",
-            body: JSON.stringify({ apiKey: lines[i], enabled, label: itemLabel, proxyUrl: proxyUrl || undefined, chatAgentId: chatAgentId || undefined })
+            body: JSON.stringify({ apiKey: lines[i], enabled, label: itemLabel, proxyUrl: proxyUrl || undefined, chatAgentId: chatAgentId || undefined, group: group || undefined })
           });
         }
         $("modalKeysInput").value = "";
@@ -6108,22 +6896,108 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       };
     }
 
-    if ($("cfgIncognitoMode")) {
-      $("cfgIncognitoMode").onchange = async () => {
-        const wantOn = $("cfgIncognitoMode").checked;
-        try {
-          await api("/v1/admin/settings", {
-            method: "POST",
-            body: JSON.stringify({ incognitoMode: wantOn })
-          });
-          notify(wantOn
-            ? tr("已开启无痕隐私模式（不保留云端对话记录）。", "Incognito Privacy Mode enabled (cloud history disabled).")
-            : tr("已关闭无痕隐私模式（新对话将保留在 AWS Quick 云端历史中）。", "Incognito Privacy Mode disabled (new chats will be saved in AWS Quick cloud history)."));
-        } catch (e) {
-          $("cfgIncognitoMode").checked = !wantOn;
-          notify(e.message, true);
-        }
+    function setRoutingAutoSaveState(state, customMsg) {
+      const el = $("routingAutoSaveStatus");
+      if (!el) return;
+      el.className = "autosave-pill " + state;
+      if (state === "saving") {
+        el.innerHTML = '<span class="inline-spin"></span> ' + esc(customMsg || tr("正在保存...", "Saving..."));
+      } else if (state === "err") {
+        el.textContent = "✕ " + (customMsg || tr("保存失败", "Save failed"));
+      } else {
+        el.textContent = "✓ " + (customMsg || tr("已自动保存", "Auto-saved"));
+      }
+    }
+
+    function collectRoutingSettingsPayload() {
+      const promptVal = (window.__activeCustomAgentPrompt || "").trim();
+      const isBuiltInDefault = promptVal === (window.__defaultCustomAgentPrompt || "").trim();
+      const rephrasePromptVal = (window.__activeContentFilterRephrasePrompt || "").trim();
+      const isBuiltInRephraseDefault =
+        rephrasePromptVal === (window.__defaultContentFilterRephrasePrompt || "").trim();
+      const rawTtl = Number($("cfgAffinityTtl") ? $("cfgAffinityTtl").value : 3600);
+      const ttlSeconds = Number.isFinite(rawTtl) ? Math.max(60, Math.min(86400, Math.round(rawTtl))) : 3600;
+      return {
+        lbStrategy: $("cfgLbStrategy") ? $("cfgLbStrategy").value : "quota-aware",
+        sessionAffinityEnabled: $("cfgAffinityEnabled") ? $("cfgAffinityEnabled").checked : true,
+        sessionAffinityTtlSeconds: ttlSeconds,
+        autoDisableExhaustedKeys: $("cfgAutoDisable") ? $("cfgAutoDisable").checked : true,
+        incognitoMode: $("cfgIncognitoMode") ? $("cfgIncognitoMode").checked : true,
+        autoEnsureCodingAgent: $("cfgAutoEnsureCodingAgent") ? $("cfgAutoEnsureCodingAgent").checked : true,
+        customAgentPrompt: isBuiltInDefault ? "" : promptVal,
+        showRoutedModelInThinking: $("cfgShowRoutedModel") ? $("cfgShowRoutedModel").value : "true",
+        sanitizeClientSystemPrompt: $("cfgSanitizeClientSystemPrompt") ? $("cfgSanitizeClientSystemPrompt").value : "false",
+        autoRephraseOnContentFilter: $("cfgAutoRephraseOnContentFilter") ? $("cfgAutoRephraseOnContentFilter").checked : false,
+        contentFilterRephrasePrompt: isBuiltInRephraseDefault ? "" : rephrasePromptVal,
+        contentFilterRephraseModel: $("cfgContentFilterRephraseModel") ? $("cfgContentFilterRephraseModel").value : "quick-fast"
       };
+    }
+
+    let routingSaveSeq = 0;
+    let routingTtlDebounce = null;
+    async function saveRoutingSettingsNow(toastMsg) {
+      const seq = ++routingSaveSeq;
+      setRoutingAutoSaveState("saving");
+      try {
+        await api("/v1/admin/settings", {
+          method: "POST",
+          body: JSON.stringify(collectRoutingSettingsPayload())
+        });
+        if (seq !== routingSaveSeq) return;
+        setRoutingAutoSaveState("saved", tr("已自动保存", "Auto-saved"));
+        if ($("mStrategyTag") && $("cfgLbStrategy")) {
+          $("mStrategyTag").textContent = $("cfgLbStrategy").value;
+        }
+        notify(toastMsg || tr("策略已自动保存并热生效。", "Setting saved and applied."));
+      } catch (e) {
+        if (seq !== routingSaveSeq) return;
+        setRoutingAutoSaveState("err", tr("保存失败", "Save failed"));
+        notify(e.message, true);
+        await loadConsoleData("");
+      }
+    }
+
+    if ($("cfgLbStrategy")) {
+      $("cfgLbStrategy").onchange = () => void saveRoutingSettingsNow(tr("多账号分配策略已自动保存。", "Load balancing strategy saved."));
+    }
+    if ($("cfgAffinityEnabled")) {
+      $("cfgAffinityEnabled").onchange = () => void saveRoutingSettingsNow(
+        $("cfgAffinityEnabled").checked
+          ? tr("已开启粘性会话并自动保存。", "Sticky session enabled & saved.")
+          : tr("已关闭粘性会话并自动保存。", "Sticky session disabled & saved.")
+      );
+    }
+    if ($("cfgAffinityTtl")) {
+      const scheduleTtlSave = () => {
+        if (routingTtlDebounce) clearTimeout(routingTtlDebounce);
+        setRoutingAutoSaveState("saving", tr("等待输入完成...", "Pending..."));
+        routingTtlDebounce = setTimeout(() => {
+          routingTtlDebounce = null;
+          void saveRoutingSettingsNow(tr("粘性会话保留时长已自动保存。", "Sticky session TTL saved."));
+        }, 500);
+      };
+      $("cfgAffinityTtl").addEventListener("input", scheduleTtlSave);
+      $("cfgAffinityTtl").addEventListener("change", () => {
+        if (routingTtlDebounce) { clearTimeout(routingTtlDebounce); routingTtlDebounce = null; }
+        void saveRoutingSettingsNow(tr("粘性会话保留时长已自动保存。", "Sticky session TTL saved."));
+      });
+    }
+    if ($("cfgAutoDisable")) {
+      $("cfgAutoDisable").onchange = () => void saveRoutingSettingsNow(tr("故障自动跳过策略已自动保存。", "Auto-disable setting saved."));
+    }
+    if ($("cfgIncognitoMode")) {
+      $("cfgIncognitoMode").onchange = () => {
+        const wantOn = $("cfgIncognitoMode").checked;
+        void saveRoutingSettingsNow(wantOn
+          ? tr("已开启无痕隐私模式并自动保存。", "Incognito Privacy Mode enabled & saved.")
+          : tr("已关闭无痕隐私模式并自动保存。", "Incognito Privacy Mode disabled & saved."));
+      };
+    }
+    if ($("cfgAutoEnsureCodingAgent")) {
+      $("cfgAutoEnsureCodingAgent").onchange = () => void saveRoutingSettingsNow(tr("自动编程助手策略已自动保存。", "Coding assistant policy saved."));
+    }
+    if ($("cfgShowRoutedModel")) {
+      $("cfgShowRoutedModel").onchange = () => void saveRoutingSettingsNow(tr("思考顶部模型标注策略已自动保存。", "Thinking header model display saved."));
     }
 
     window.__syncSanitizeModeHint = () => {
@@ -6133,8 +7007,8 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       const mode = selEl.value || "false";
       if (mode === "true") {
         hintEl.textContent = tr(
-          "当前效果：进一步移除重型 IDE 反越狱/风控套话并折叠高敏 Skill 描述，同时完整保留 CLAUDE.md / AGENTS.md 等业务规则，重型 IDE 提速防误拦首选。",
-          "Active effect: Strips heavy IDE anti-bypass boilerplate & folds high-risk skill descriptions while keeping CLAUDE.md / AGENTS.md business rules intact. Recommended for heavy IDEs."
+          "当前效果：进一步精简重型 IDE 冗余系统描述并折叠高敏 Skill 说明，同时完整保留 CLAUDE.md / AGENTS.md 等业务规则，重型 IDE 提速防误拦首选。",
+          "Active effect: Simplifies verbose heavy-IDE system descriptions & folds high-risk skill blocks while keeping CLAUDE.md / AGENTS.md business rules intact. Recommended for heavy IDEs."
         );
       } else if (mode === "strip") {
         hintEl.textContent = tr(
@@ -6218,6 +7092,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           else window.__activeContentFilterRephrasePrompt = normalized;
           window.__syncPromptUiState();
           closePromptEditor();
+          setRoutingAutoSaveState("saved", tr("已自动保存", "Auto-saved"));
           notify(tr("提示词模板已保存并热生效。", "Prompt template saved and applied."));
         } catch (e) { notify(e.message, true); }
       };
@@ -6226,50 +7101,27 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     if ($("cfgAutoRephraseOnContentFilter")) {
       $("cfgAutoRephraseOnContentFilter").onchange = () => {
         window.__syncPromptUiState();
+        void saveRoutingSettingsNow(tr("防误拦自动换词策略已自动保存。", "Auto-rephrase setting saved."));
+      };
+    }
+    if ($("cfgContentFilterRephraseModel")) {
+      $("cfgContentFilterRephraseModel").onchange = () => {
+        void saveRoutingSettingsNow(tr("换词辅助模型已自动保存。", "Rephrase helper model saved."));
       };
     }
     if ($("cfgSanitizeClientSystemPrompt")) {
       $("cfgSanitizeClientSystemPrompt").onchange = () => {
         window.__syncSanitizeModeHint();
+        void saveRoutingSettingsNow(tr("系统提示词兼容模式已自动保存。", "System prompt compatibility mode saved."));
       };
     }
 
-    $("saveRoutingBtn").onclick = async () => {
-      try {
-        const promptVal = (window.__activeCustomAgentPrompt || "").trim();
-        const isBuiltInDefault = promptVal === (window.__defaultCustomAgentPrompt || "").trim();
-        const rephrasePromptVal = (window.__activeContentFilterRephrasePrompt || "").trim();
-        const isBuiltInRephraseDefault =
-          rephrasePromptVal === (window.__defaultContentFilterRephrasePrompt || "").trim();
-        await api("/v1/admin/settings", {
-          method: "POST",
-          body: JSON.stringify({
-            lbStrategy: $("cfgLbStrategy").value,
-            sessionAffinityEnabled: $("cfgAffinityEnabled").checked,
-            sessionAffinityTtlSeconds: Number($("cfgAffinityTtl").value) || 3600,
-            autoDisableExhaustedKeys: $("cfgAutoDisable").checked,
-            incognitoMode: $("cfgIncognitoMode") ? $("cfgIncognitoMode").checked : true,
-            autoEnsureCodingAgent: $("cfgAutoEnsureCodingAgent") ? $("cfgAutoEnsureCodingAgent").checked : true,
-            customAgentPrompt: isBuiltInDefault ? "" : promptVal,
-            showRoutedModelInThinking: $("cfgShowRoutedModel")
-              ? $("cfgShowRoutedModel").value
-              : "true",
-            sanitizeClientSystemPrompt: $("cfgSanitizeClientSystemPrompt")
-              ? $("cfgSanitizeClientSystemPrompt").value
-              : "false",
-            autoRephraseOnContentFilter: $("cfgAutoRephraseOnContentFilter")
-              ? $("cfgAutoRephraseOnContentFilter").checked
-              : false,
-            contentFilterRephrasePrompt: isBuiltInRephraseDefault ? "" : rephrasePromptVal,
-            contentFilterRephraseModel: $("cfgContentFilterRephraseModel")
-              ? $("cfgContentFilterRephraseModel").value
-              : "quick-fast"
-          })
-        });
-        notify(tr("路由、粘性亲和与 Agent 模板策略已热更新生效。", "Routing, affinity, and agent template settings saved."));
+    if ($("saveRoutingBtn")) {
+      $("saveRoutingBtn").onclick = async () => {
+        await saveRoutingSettingsNow(tr("路由、粘性亲和与 Agent 模板策略已热更新生效。", "Routing, affinity, and agent template settings saved."));
         await loadConsoleData("");
-      } catch (e) { notify(e.message, true); }
-    };
+      };
+    }
 
     $("clearAffinityBtn").onclick = async () => {
       const ok = await uiConfirm({
@@ -6317,7 +7169,14 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
 
     document.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
-      if (openTraceId) closeTraceDrawer();
+      if ($("uiConfirmModal") && $("uiConfirmModal").classList.contains("open")) {
+        if ($("uiConfirmCancelBtn")) $("uiConfirmCancelBtn").click();
+      } else if ($("uiPromptModal") && $("uiPromptModal").classList.contains("open")) {
+        if ($("uiPromptCancelBtn")) $("uiPromptCancelBtn").click();
+      } else if (cSelActive) closeCSelMenu();
+      else if ($("credStatusMs") && $("credStatusMs").classList.contains("open")) closeCredStatusMs();
+      else if ($("credSyncSplit") && $("credSyncSplit").classList.contains("open")) closeCredSyncMenu();
+      else if (openTraceId) closeTraceDrawer();
       else if ($("syncAgentModal") && $("syncAgentModal").classList.contains("open")) closeSyncAgentModal();
       else if ($("promptEditorModal") && $("promptEditorModal").classList.contains("open")) closePromptEditor();
       else if ($("updateModal") && $("updateModal").classList.contains("open")) window.closeUpdateModal();
@@ -6326,7 +7185,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       else if ($("groupsModal") && $("groupsModal").classList.contains("open")) window.closeGroupsModal();
       else if ($("addModal").classList.contains("open")) window.closeAddModal();
       else if ($("clientKeyModal").classList.contains("open")) window.closeCkModal();
-      else { document.querySelectorAll(".act-dd.open").forEach((x) => x.classList.remove("open")); }
+      else { closeAllActDds(); }
     });
 
     // CSP-safe event delegation (replaces inline onclick/onchange attributes).

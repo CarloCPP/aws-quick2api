@@ -73,12 +73,111 @@ export interface DialedQuickWs {
   surfaceName: "web" | "desktop";
   outpostId: string;
   actorArn?: string;
+  /** Drains and detaches any WS binary frames received during OAuth handshake open before caller attached its listener. */
+  consumeEarlyFrames?: () => Buffer[];
+}
+
+function isWs401HandshakeError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /\b401\b|Unexpected server response:\s*401/i.test(msg);
+}
+
+const noopWsErrorListener = () => { };
+
+function ensureWsErrorGuard(ws: WebSocket): void {
+  if (typeof ws.listenerCount === "function" && ws.listenerCount("error") > 0) return;
+  ws.on("error", noopWsErrorListener);
+}
+
+/**
+ * Awaits the WebSocket `open` event while buffering any same-tick early binary frames
+ * so callers never drop `session_established` / `connected` frames arriving in the upgrade head.
+ */
+function awaitWsOpenAndBufferEarly(
+  ws: WebSocket,
+  signal?: AbortSignal,
+): Promise<{ ws: WebSocket; consumeEarlyFrames: () => Buffer[] }> {
+  const earlyFrames: Buffer[] = [];
+  let earlyDetached = false;
+  const onEarlyMessage = (data: Buffer | ArrayBuffer | Buffer[]) => {
+    if (earlyDetached) return;
+    if (Buffer.isBuffer(data)) earlyFrames.push(data);
+    else if (Array.isArray(data)) earlyFrames.push(Buffer.concat(data));
+    else earlyFrames.push(Buffer.from(data));
+  };
+  const consumeEarlyFrames = (): Buffer[] => {
+    if (!earlyDetached) {
+      earlyDetached = true;
+      ws.off("message", onEarlyMessage);
+    }
+    return earlyFrames.splice(0, earlyFrames.length);
+  };
+
+  if (ws.readyState === WebSocket.OPEN) {
+    ensureWsErrorGuard(ws);
+    ws.on("message", onEarlyMessage);
+    return Promise.resolve({ ws, consumeEarlyFrames });
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      ws.off("open", onOpen);
+      ws.off("error", onError);
+      ws.off("close", onClose);
+      signal?.removeEventListener("abort", onAbort);
+      ensureWsErrorGuard(ws);
+    };
+    const onOpen = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      ws.on("message", onEarlyMessage);
+      resolve({ ws, consumeEarlyFrames });
+    };
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      consumeEarlyFrames();
+      reject(err);
+    };
+    const onClose = (code: number, reason: Buffer) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      consumeEarlyFrames();
+      const reasonTxt = reason?.length ? ` (${reason.toString("utf8").slice(0, 120)})` : "";
+      reject(new Error(`WebSocket closed during handshake (code=${code}${reasonTxt})`));
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      consumeEarlyFrames();
+      ws.on("error", () => { });
+      try {
+        ws.close();
+      } catch { }
+      reject(new GatewayError("Client disconnected before WebSocket handshake completed.", 499, "client_aborted"));
+    };
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    ws.once("open", onOpen);
+    ws.once("error", onError);
+    ws.once("close", onClose);
+  });
 }
 
 /**
  * Unified WebSocket dialer across all AWS Quick auth channels (Web Cookie, OAuth AIDP, Local Outpost / Token).
  * Ensures consistent headers (`User-Agent`, `x-amzn-qs-internal-trace-id`, `X-*`), `replayContext`,
- * SSRF host validation, proxy agent wiring, and optional headroom hook right before socket creation.
+ * SSRF host validation, proxy agent wiring, optional headroom hook right before socket creation,
+ * and automatic 1x OAuth `401` handshake force-refresh redial (matching HTTP `qbs-event` / upload parity).
  */
 export async function dialQuickWebSocket(params: {
   apiKey: string;
@@ -86,8 +185,9 @@ export async function dialQuickWebSocket(params: {
   proxyUrl?: string;
   webSocketFactory?: QuickWebSocketFactory;
   beforeDial?: () => Promise<void>;
+  signal?: AbortSignal;
 }): Promise<DialedQuickWs> {
-  const { apiKey, workingSessionId, proxyUrl, webSocketFactory, beforeDial } = params;
+  const { apiKey, workingSessionId, proxyUrl, webSocketFactory, beforeDial, signal } = params;
   const cred = parseQuickCredential(apiKey);
   const isWeb = cred.mode === "web" && Boolean(cred.web);
   const encodeFrame: QuickFrameEncoder = isWeb ? encodeGatewayJsonFrame : encodeCloudInputFrame;
@@ -106,6 +206,7 @@ export async function dialQuickWebSocket(params: {
       handshakeTimeout: 15_000,
       agent: wsAgent,
     });
+    ws.on("error", noopWsErrorListener);
     return {
       ws,
       isWeb: true,
@@ -119,36 +220,73 @@ export async function dialQuickWebSocket(params: {
   }
 
   if (cred.mode === "oauth" && cred.oauth) {
-    const { accessToken } = await resolveOAuthAccessToken(cred.oauth, false, proxyUrl);
-    const outpostId = deriveStableOutpostId(cred.oauth.clientId);
-    const replayContext = `v1;setup;${crypto.randomBytes(32).toString("base64url")}`;
-    const wsUrl =
-      `wss://${cred.oauth.wsHost}/streaming/quickwork-chat-bidirectional-stream` +
-      `?surfaceType=${encodeURIComponent(SURFACE_TYPE)}` +
-      `&token=${encodeURIComponent(accessToken)}` +
-      `&outpostId=${encodeURIComponent(outpostId)}` +
-      `&workingSessionId=${encodeURIComponent(workingSessionId)}` +
-      `&replayContext=${encodeURIComponent(replayContext)}` +
-      `&channel=prod`;
-    const effectiveProxy = resolveEffectiveProxyUrl(proxyUrl, wsUrl);
-    const wsAgent = getProxyAgent(effectiveProxy) || getDirectWsAgent();
-    if (beforeDial) await beforeDial();
-    const oauthWsOpts: Record<string, unknown> = {
-      handshakeTimeout: 15_000,
-      headers: {
-        "User-Agent": QUICK_DESKTOP_USER_AGENT,
-        Authorization: `Bearer ${accessToken}`,
-        "x-amzn-qs-internal-trace-id": crypto.randomUUID(),
-        "X-Surface-Type": SURFACE_TYPE,
-        "X-Outpost-Id": outpostId,
-        "X-Agent-Service-Type": "UNIFIED_QUICK",
-        "X-Working-Session-Id": workingSessionId,
-      },
-      agent: wsAgent,
+    const oauthCred = cred.oauth;
+    const outpostId = deriveStableOutpostId(oauthCred.clientId);
+    let lastAttemptedAccessToken: string | undefined;
+    const dialOAuthOnce = async (forceRefresh: boolean, failedAccessToken?: string) => {
+      const { accessToken } = await resolveOAuthAccessToken(
+        oauthCred,
+        forceRefresh,
+        proxyUrl,
+        failedAccessToken ? { failedAccessToken } : undefined,
+      );
+      lastAttemptedAccessToken = accessToken;
+      const replayContext = `v1;setup;${crypto.randomBytes(32).toString("base64url")}`;
+      const wsUrl =
+        `wss://${oauthCred.wsHost}/streaming/quickwork-chat-bidirectional-stream` +
+        `?surfaceType=${encodeURIComponent(SURFACE_TYPE)}` +
+        `&token=${encodeURIComponent(accessToken)}` +
+        `&outpostId=${encodeURIComponent(outpostId)}` +
+        `&workingSessionId=${encodeURIComponent(workingSessionId)}` +
+        `&replayContext=${encodeURIComponent(replayContext)}` +
+        `&channel=prod`;
+      const effectiveProxy = resolveEffectiveProxyUrl(proxyUrl, wsUrl);
+      const wsAgent = getProxyAgent(effectiveProxy) || getDirectWsAgent();
+      if (beforeDial) await beforeDial();
+      const oauthWsOpts: Record<string, unknown> = {
+        handshakeTimeout: 15_000,
+        headers: {
+          "User-Agent": QUICK_DESKTOP_USER_AGENT,
+          Authorization: `Bearer ${accessToken}`,
+          "x-amzn-qs-internal-trace-id": crypto.randomUUID(),
+          "X-Surface-Type": SURFACE_TYPE,
+          "X-Outpost-Id": outpostId,
+          "X-Agent-Service-Type": "UNIFIED_QUICK",
+          "X-Working-Session-Id": workingSessionId,
+        },
+        agent: wsAgent,
+      };
+      const ws = webSocketFactory ? webSocketFactory(wsUrl, oauthWsOpts) : new WebSocket(wsUrl, oauthWsOpts);
+      ws.on("error", noopWsErrorListener);
+      return awaitWsOpenAndBufferEarly(ws, signal);
     };
-    const ws = webSocketFactory ? webSocketFactory(wsUrl, oauthWsOpts) : new WebSocket(wsUrl, oauthWsOpts);
+
+    let opened: { ws: WebSocket; consumeEarlyFrames: () => Buffer[] };
+    try {
+      opened = await dialOAuthOnce(false);
+    } catch (firstErr) {
+      if (isWs401HandshakeError(firstErr) && !signal?.aborted) {
+        console.warn(
+          JSON.stringify({
+            event: "oauth_ws_401_force_refresh_retry",
+            clientIdPrefix: oauthCred.clientId.slice(0, 8),
+          }),
+        );
+        try {
+          opened = await dialOAuthOnce(true, lastAttemptedAccessToken);
+        } catch (retryErr) {
+          if (retryErr && typeof retryErr === "object") {
+            (retryErr as { oauthAlreadyRefreshed?: boolean }).oauthAlreadyRefreshed = true;
+          }
+          throw retryErr;
+        }
+      } else {
+        throw firstErr;
+      }
+    }
+
     return {
-      ws,
+      ws: opened.ws,
       isWeb: false,
       encodeFrame,
       decodeFrame,
@@ -156,6 +294,7 @@ export async function dialQuickWebSocket(params: {
       appVersion,
       surfaceName,
       outpostId,
+      consumeEarlyFrames: opened.consumeEarlyFrames,
     };
   }
 
@@ -201,6 +340,7 @@ export async function dialQuickWebSocket(params: {
     },
     agent: wsAgent,
   });
+  ws.on("error", noopWsErrorListener);
   return {
     ws,
     isWeb: false,
@@ -222,6 +362,7 @@ function attachControlMessageListener(
   decodeFrame: QuickFrameDecoder,
   onEvent: (evType: string, payload: Record<string, unknown>, rawEv: Record<string, unknown>) => void,
   onError: (err: Error) => void,
+  earlyFrames?: Buffer[],
 ): () => void {
   let recvBuf = Buffer.alloc(0);
   const chunked = new ChunkedFrameAssembler();
@@ -256,6 +397,11 @@ function attachControlMessageListener(
     }
   };
   ws.on("message", handler);
+  if (earlyFrames && earlyFrames.length > 0) {
+    queueMicrotask(() => {
+      for (const frame of earlyFrames) handler(frame);
+    });
+  }
   return () => {
     ws.off("message", handler);
     chunked.clear();
@@ -327,10 +473,12 @@ export async function deleteCloudSessionsForKey(
         }
       },
       () => cleanup(() => resolve(deleted)),
+      conn.consumeEarlyFrames?.(),
     );
 
     ws.once("close", () => cleanup(() => resolve(deleted)));
-    ws.once("open", () => {
+    const onDeleteOpen = () => {
+      if (settled || ws.readyState !== WebSocket.OPEN) return;
       ws.send(
         encodeFrame({
           type: "session_connect",
@@ -344,7 +492,9 @@ export async function deleteCloudSessionsForKey(
       );
       sendTimer = setTimeout(() => triggerDeleteBatch(), 250);
       sendTimer.unref?.();
-    });
+    };
+    if (ws.readyState === WebSocket.OPEN) onDeleteOpen();
+    else ws.once("open", onDeleteOpen);
     ws.once("error", (err) => cleanup(() => reject(err)));
   });
 }
@@ -443,6 +593,7 @@ export async function listChatAgentsForKey(
         }
       },
       (err) => done(() => reject(err)),
+      dialed.consumeEarlyFrames?.(),
     );
 
     ws.once("error", (err) => done(() => reject(err)));
@@ -562,6 +713,7 @@ export async function createAndPublishCodingAgentForKey(
         }
       },
       (err) => done(() => reject(err)),
+      dialed.consumeEarlyFrames?.(),
     );
 
     ws.once("error", (err) => done(() => reject(err)));
@@ -680,6 +832,7 @@ export async function updateAndPublishAgentForKey(
         }
       },
       (err) => done(() => reject(err)),
+      dialed.consumeEarlyFrames?.(),
     );
 
     ws.once("error", (err) => done(() => reject(err)));

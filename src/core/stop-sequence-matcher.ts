@@ -139,19 +139,28 @@ export class StopSequenceMatcher {
     }
 
     const buf = this.pending + chunk;
-    let bestIdx = -1;
-    let bestSeq: string | undefined;
+    const match = this.findBestMatch(buf);
 
-    for (const seq of this.sequences) {
-      const idx = buf.indexOf(seq);
-      if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
-        bestIdx = idx;
-        bestSeq = seq;
-        if (bestIdx === 0) break;
+    if (match) {
+      const { idx: bestIdx, seq: bestSeq } = match;
+      // Check if an earlier-starting sequence or a longer overlapping sequence at `bestIdx`
+      // is currently a strict prefix reaching the end of `buf` and could complete on the next chunk.
+      let deferFromIdx = -1;
+      for (let start = 0; start <= bestIdx; start += 1) {
+        const tail = buf.slice(start);
+        const canExtend = this.sequences.some((other) => other.length > tail.length && other.startsWith(tail));
+        if (canExtend) {
+          deferFromIdx = start;
+          break;
+        }
       }
-    }
 
-    if (bestIdx !== -1 && bestSeq !== undefined) {
+      if (deferFromIdx !== -1) {
+        const emit = deferFromIdx > 0 ? buf.slice(0, deferFromIdx) : "";
+        this.pending = buf.slice(deferFromIdx);
+        return { emit };
+      }
+
       this.matchedSeq = bestSeq;
       this.pending = "";
       return {
@@ -184,14 +193,43 @@ export class StopSequenceMatcher {
     return { emit: buf };
   }
 
-  /** Flushes any held-back non-matching tail characters on natural turn completion or before a tool call. */
+  private findBestMatch(buf: string): { idx: number; seq: string } | null {
+    let bestIdx = -1;
+    let bestSeq: string | undefined;
+    for (const seq of this.sequences) {
+      const idx = buf.indexOf(seq);
+      if (idx === -1) continue;
+      if (bestIdx === -1 || idx < bestIdx || (idx === bestIdx && seq.length > bestSeq!.length)) {
+        bestIdx = idx;
+        bestSeq = seq;
+      }
+    }
+    return bestIdx !== -1 && bestSeq !== undefined ? { idx: bestIdx, seq: bestSeq } : null;
+  }
+
+  /**
+   * Flushes any held-back tail characters on natural turn completion or before a tool call.
+   * If a shorter stop sequence was deferred at chunk end awaiting a longer overlapping sequence
+   * (e.g. `"STOP"` vs `"STOP_NOW"`), confirms the shorter stop sequence match immediately.
+   */
   flush(): string {
     if (this.matchedSeq !== undefined || !this.pending) {
       this.pending = "";
       return "";
     }
-    const out = this.pending;
+    const rem = this.pending;
     this.pending = "";
-    return out;
+    const match = this.findBestMatch(rem);
+    if (match) {
+      this.matchedSeq = match.seq;
+      return match.idx > 0 ? rem.slice(0, match.idx) : "";
+    }
+    return rem;
+  }
+
+  /** Convenience wrapper returning `{ emit, matched }` at end-of-stream. */
+  flushResult(): StopSequenceFeedResult {
+    const emit = this.flush();
+    return this.matchedSeq !== undefined ? { emit, matched: this.matchedSeq } : { emit };
   }
 }

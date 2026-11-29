@@ -6,6 +6,11 @@ import { normalizeAccountGroup } from "../core/key-pool.js";
 import { GatewayError, type GatewayConfig } from "../core/types.js";
 import { safeStringEquals } from "../utils/hash.js";
 import { normalizeBaseModelId } from "./model-access.js";
+import {
+  resolveEffectiveCapabilityModelId,
+  resolveKnownModelId,
+  resolveModelSelection,
+} from "./model-catalog.js";
 
 /**
  * Where a gateway key came from:
@@ -414,7 +419,11 @@ export class ClientGatewayKeyManager {
     return models.filter((m) => auth.allowedModels.has(normalizeBaseModelId(m.id)));
   }
 
-  assertModelPermitted(auth: AuthenticatedClientIdentity, requestedModel: string): void {
+  assertModelPermitted(
+    auth: AuthenticatedClientIdentity,
+    requestedModel: string,
+    rawBody?: Record<string, unknown>,
+  ): void {
     if (auth.kind !== "gateway_key" || auth.allowAllModels) return;
     const norm = normalizeBaseModelId(requestedModel);
     if (!auth.allowedModels.has(norm)) {
@@ -424,6 +433,22 @@ export class ClientGatewayKeyManager {
         "model_not_allowed_for_key",
         "model"
       );
+    }
+    if (resolveKnownModelId(requestedModel)) {
+      try {
+        const { selection } = resolveModelSelection(requestedModel, rawBody ?? {});
+        const effectiveId = resolveEffectiveCapabilityModelId(selection);
+        if (!auth.allowedModels.has(effectiveId)) {
+          throw new GatewayError(
+            `Gateway key '${auth.keyName}' is not authorized to access model '${effectiveId}'.`,
+            403,
+            "model_not_allowed_for_key",
+            "model"
+          );
+        }
+      } catch (err) {
+        if (err instanceof GatewayError && err.code === "model_not_allowed_for_key") throw err;
+      }
     }
   }
 

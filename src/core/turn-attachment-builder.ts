@@ -15,6 +15,7 @@ import {
   resolveNormalizedFiles,
   resolveRawImagePayloads,
   splitPromptIntoSafeChunks,
+  tryDecodeSmallInlineTextFile,
   WS_FRAME_ENVELOPE_MARGIN_BYTES,
   type QuickAttachment,
 } from "./media-utils.js";
@@ -24,7 +25,7 @@ import { GatewayError, type ParsedProtocolTurn } from "./types.js";
 
 export const MAX_INLINE_CHUNKS = 12;
 // Empirically calibrated OOB vs inline-first split (Stage 1 PK-4 56-req real-codebase A/B curve):
-// - Pure chat & `balanced` (Sonnet): fast 1-frame OOB at >46.5KB.
+// - Pure chat & `balanced` (Sonnet): fast 1-frame OOB at >59.6KB.
 // - `smart` / `advanced` / `fast` with client tools: stay inline-first (2–3 frames) up to 140KB,
 //   then switch to 1-frame S3 OOB (eliminates 5-chunk latency spikes at 150–185KB: -24% P50 / -34% P95).
 export const DEFAULT_TOOL_OOB_MIN_PROMPT_BYTES = 140_000;
@@ -64,7 +65,7 @@ export function shouldOffloadPromptToOob(params: {
   if (promptJsonBytes <= 2_048) return false;
   if (forceOobArchive && promptJsonBytes > 4_096) return true;
   if (promptJsonBytes + customPromptBytes <= safeSingleFrameTotal) return false;
-  // On already-warm incremental turns (e.g. a single >46.5KB `[TOOL_RESULT]`) or turns that already
+  // On already-warm incremental turns (e.g. a single >59.6KB `[TOOL_RESULT]`) or turns that already
   // carry cloud attachments (`direct_chat` is already `false`), offload directly in 1 OOB frame
   // instead of injecting 2–4 synthetic `Reply "OK"` ack turns onto the live thread.
   if (isWarmIncremental || hasExistingAttachments) return true;
@@ -120,7 +121,25 @@ export async function buildPromptAndAttachmentsForTurn(
   const omittedImages = !incremental && rawSourceImages.length > 10 ? rawSourceImages.length - 10 : 0;
   const omittedFiles = !incremental && rawSourceFiles.length > 5 ? rawSourceFiles.length - 5 : 0;
   const sourceImages = omittedImages > 0 ? rawSourceImages.slice(-10) : rawSourceImages;
-  const sourceFiles = omittedFiles > 0 ? rawSourceFiles.slice(-5) : rawSourceFiles;
+  const rawSlicedFiles = omittedFiles > 0 ? rawSourceFiles.slice(-5) : rawSourceFiles;
+  // Inline small (<=32KB) Base64 UTF-8 text/code files directly as `[DOCUMENT filename="..."]:\n...\n[/DOCUMENT]`
+  // (matching Anthropic `document` blocks) so OpenAI `file` / `input_file` text attachments avoid S3 upload
+  // and keep `attachments: []` + `direct_chat: true` on client-tool turns.
+  const preInlinedDocTexts: string[] = [];
+  const sourceFiles: typeof rawSlicedFiles = [];
+  for (const sf of rawSlicedFiles) {
+    if (sf.data && !sf.url) {
+      const approxBytes = Math.floor((sf.data.length * 3) / 4);
+      if (approxBytes <= 32_772) {
+        const inlineDoc = tryDecodeSmallInlineTextFile(sf.filename, sf.mimeType, Buffer.from(sf.data, "base64"));
+        if (inlineDoc !== null) {
+          preInlinedDocTexts.push(inlineDoc);
+          continue;
+        }
+      }
+    }
+    sourceFiles.push(sf);
+  }
   const rawPromptSource =
     overridePromptText !== undefined
       ? overridePromptText
@@ -130,10 +149,12 @@ export async function buildPromptAndAttachmentsForTurn(
   const rawPromptText = rawPromptSource
     ? normalizeSystemReminderTagsForUpstream(stripHighRiskClientHeaders(rawPromptSource))
     : rawPromptSource;
-  const approxTextBytes = jsonStringUtf8Bytes(rawPromptText || "") + jsonStringUtf8Bytes(customPrompt || "");
+  const preInlinedBytes = preInlinedDocTexts.reduce((sum, d) => sum + jsonStringUtf8Bytes(d), 0);
+  const approxTextBytes =
+    jsonStringUtf8Bytes(rawPromptText || "") + preInlinedBytes + jsonStringUtf8Bytes(customPrompt || "");
 
   const atts: QuickAttachment[] = [];
-  const inlineDocTexts: string[] = [];
+  const inlineDocTexts: string[] = [...preInlinedDocTexts];
   const uploadedFileNames: string[] = [];
   const cacheScope = incremental ? "inc" : "full";
 
@@ -272,7 +293,7 @@ export async function buildPromptAndAttachmentsForTurn(
       const willUseOutOfBandText =
         ((isOAuthAccount && Boolean(oauthCred)) || (isWeb && Boolean(webCred))) &&
         shouldOffloadPromptToOob({
-          promptJsonBytes: jsonStringUtf8Bytes(rawPromptText || ""),
+          promptJsonBytes: jsonStringUtf8Bytes(rawPromptText || "") + preInlinedBytes,
           customPromptBytes: jsonStringUtf8Bytes(customPrompt || ""),
           safeSingleFrameTotal: baseSafeForImg,
           hasClientTools: hasClientToolsForImg,
@@ -326,7 +347,7 @@ export async function buildPromptAndAttachmentsForTurn(
       promptPredictable = true;
     }
     if (promptPredictable) {
-      const predictedCombined = [omissionBanner, predictableFileBanner, rawPromptText?.trim() || ""]
+      const predictedCombined = [omissionBanner, predictableFileBanner, ...preInlinedDocTexts, rawPromptText?.trim() || ""]
         .filter(Boolean)
         .join("\n\n");
       const predictedPromptJsonBytes = jsonStringUtf8Bytes(predictedCombined);
@@ -397,7 +418,7 @@ export async function buildPromptAndAttachmentsForTurn(
 }
 
 /**
- * Handles oversized (>46.5KB) OAuth `.txt` out-of-band context upload and safe inline chunking,
+ * Handles oversized (>59.6KB) OAuth `.txt` out-of-band context upload and safe inline chunking,
  * while preserving the pre-OOB prefix for `content_filtered` cold-replay rephrasing.
  */
 export async function finalizePromptChunksAndOutOfBandText(params: {
@@ -423,6 +444,7 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
   attachments: QuickAttachment[];
   rawPromptForRephrase: string;
   rephrasePreservePrefix?: string;
+  usedOobArchive?: boolean;
 }> {
   const {
     turn,
@@ -442,6 +464,7 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
   let prompt = params.prompt;
   let customPrompt = params.customPrompt;
   let attachments = params.attachments;
+  let usedOobArchive = false;
 
   const preOobPrompt = prompt;
   let rawPromptForRephrase = preOobPrompt;
@@ -456,7 +479,7 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
     const customPromptBytesForOob = jsonStringUtf8Bytes(customPrompt || "");
     const hasClientToolsForOob = turn.tools.length > 0 && turn.toolChoice !== "none";
     // Offload to an OOB `.txt` attachment only when warranted:
-    // - pure chat & `balanced` (Sonnet): >46.5KB single frame (fast 1-frame OOB);
+    // - pure chat & `balanced` (Sonnet): >59.6KB single frame (fast 1-frame OOB);
     // - `smart` / `advanced` / `fast` client-tool sessions: inline-first up to ~185KB (2–4 frames, `attachments: []`)
     //   to prevent AWS Quick's attachment file-agent mode from hijacking 20–60 turn coding cold-replays,
     //   unless `forceOobArchive` is set on automatic `content_filtered` recovery.
@@ -494,6 +517,8 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
         const fileAtt = reqAttCache
           ? await reqAttCache.getOrUploadAttachment(slotId, threadId, promptBytes, doTextUpload)
           : await doTextUpload();
+        const effectiveOobFileName = fileAtt.name || fileName;
+        usedOobArchive = true;
         attachments = [...attachments, fileAtt];
         const openingHint =
           overridePromptText === undefined && turn.incrementalUserText
@@ -507,7 +532,7 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
         // Byte-accurate dynamic inline window (up to 32,000 chars) measured directly on the actual
         // `buildOutOfBandContextPrompt()` output (including OOB headers + `openingHint`) so the result
         // fits cleanly without overflowing frames OR wiping the user's request to 0 chars when a heavy
-        // IDE `customPrompt` (>36KB) will already be capped to `MAX_INLINE_CUSTOM_PROMPT_BYTES` by
+        // IDE `customPrompt` (>44KB) will already be capped to `MAX_INLINE_CUSTOM_PROMPT_BYTES` by
         // `splitPromptIntoSafeChunks()`.
         const postOobAttBytes = Buffer.byteLength(JSON.stringify(attachments), "utf8");
         const customPromptBytes = jsonStringUtf8Bytes(customPrompt || "");
@@ -539,10 +564,10 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
         const fitInlineExcerpt = (hint: string | undefined): { lo: number; wrapped: string } => {
           let lo = 0;
           let hi = Math.min(32_000, prompt.length);
-          let bestWrapped = buildOutOfBandContextPrompt(prompt, fileName, 0, isWarmIncremental, hint, hasClientTools);
+          let bestWrapped = buildOutOfBandContextPrompt(prompt, effectiveOobFileName, 0, isWarmIncremental, hint, hasClientTools);
           while (lo < hi) {
             const mid = Math.ceil((lo + hi) / 2);
-            const candidate = buildOutOfBandContextPrompt(prompt, fileName, mid, isWarmIncremental, hint, hasClientTools);
+            const candidate = buildOutOfBandContextPrompt(prompt, effectiveOobFileName, mid, isWarmIncremental, hint, hasClientTools);
             if (jsonStringUtf8Bytes(candidate) <= realPromptRoom) {
               lo = mid;
               bestWrapped = candidate;
@@ -559,11 +584,17 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
           fitted = fitInlineExcerpt(undefined);
         }
         prompt = fitted.wrapped;
-        // If `quick-fast` baked a strict "NEVER inspect `attached_files/`" clause into `customPrompt`
-        // before knowing this oversized turn would offload to an OOB `.txt` attachment, relax that clause
-        // so Haiku can read the attached transcript archive when needed.
-        if (customPrompt && customPrompt.includes("/ `attached_files/`")) {
-          customPrompt = customPrompt.replace(" / `attached_files/`", "");
+        // If `quick-fast` emitted its attachment-free local scope note before knowing this oversized
+        // turn would offload to an OOB `.txt` archive, extend it so Haiku knows it can read the attached file.
+        if (
+          customPrompt &&
+          customPrompt.includes("Local scope note:") &&
+          !customPrompt.includes("explicitly attached to this turn")
+        ) {
+          customPrompt = customPrompt.replace(
+            "to execute locally.",
+            "to execute locally; read files explicitly attached to this turn directly when I ask about them.",
+          );
         }
       } catch (uploadErr) {
         const errMsg = uploadErr instanceof Error ? uploadErr.message : String(uploadErr);
@@ -592,5 +623,6 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
     attachments,
     rawPromptForRephrase,
     ...(rephrasePreservePrefix ? { rephrasePreservePrefix } : {}),
+    ...(usedOobArchive ? { usedOobArchive: true } : {}),
   };
 }

@@ -25,6 +25,9 @@ export const MAX_REMOTE_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_TOTAL_IMAGE_BASE64_CHARS = 40_000;
 export const MAX_INLINE_IMAGES = 10;
 export const MAX_INLINE_FILES = 5;
+export const MAX_IMAGE_DIMENSION = 8_192;
+export const MAX_IMAGE_PIXELS = 33_554_432;
+export const MAX_INLINE_TEXT_FILE_BYTES = 32_768;
 export const MAX_HIGHRES_IMAGE_DIMENSION = 4096;
 export const MAX_HIGHRES_RAW_BYTES = 8 * 1024 * 1024;
 // AWS Quick `upload-attachment` contentType enum strictly allows ONLY `image/png` and `image/jpeg` for images.
@@ -32,9 +35,13 @@ export const MAX_HIGHRES_RAW_BYTES = 8 * 1024 * 1024;
 export const OAUTH_DIRECT_IMAGE_MIMES = new Set(["image/png", "image/jpeg"]);
 export const MAX_REMOTE_IMAGE_REDIRECTS = 3;
 export const MAX_WS_RECV_BUF_BYTES = 16 * 1024 * 1024;
-export const MAX_WS_PAYLOAD_UTF8_BYTES = 50_000;
-export const WS_FRAME_ENVELOPE_MARGIN_BYTES = 3_500;
-export const MAX_INLINE_CUSTOM_PROMPT_BYTES = 36_000;
+// AWS Quick enforces a 65,536-byte (64 KiB) ceiling on the inner `user_message` UTF-8 JSON
+// (empirically verified: 64,006 B passes, 66,054 B fails). Budgeting 62,000 B with a 2,400 B
+// envelope margin yields 59,600 B of safe single-frame text + custom_prompt capacity (+28% over
+// the legacy 46.5 KB budget) while keeping ~5.9 KB headroom below the upstream wire limit.
+export const MAX_WS_PAYLOAD_UTF8_BYTES = 62_000;
+export const WS_FRAME_ENVELOPE_MARGIN_BYTES = 2_400;
+export const MAX_INLINE_CUSTOM_PROMPT_BYTES = 44_000;
 
 export function clampSurrogateEnd(str: string, end: number): number {
   if (end > 0 && end < str.length) {
@@ -53,7 +60,7 @@ export function clampSurrogateStart(str: string, start: number): number {
 }
 
 /**
- * Build a compact inline wrapper prompt when an oversized (>46KB) conversation/context
+ * Build a compact inline wrapper prompt when an oversized (>59.6KB) conversation/context
  * has been uploaded out-of-band as a `.txt` attachment. Preserves BOTH the opening of the
  * latest user request (for "question first, logs after" inputs) and the trailing context inline
  * so the model immediately sees the user's request regardless of placement.
@@ -184,30 +191,239 @@ export function buildOutOfBandContextPrompt(
 }
 
 /**
- * Fast pixel-header & stream integrity check so corrupted/truncated client images fail immediately
- * with `400 invalid_image` (<0.5ms) instead of reaching AWS Quick and triggering `502 service_error`
- * failovers across healthy accounts in the pool.
+ * Fast pixel-header, dimension ceiling & full-stream integrity check so corrupted, truncated, or
+ * pixel-bomb (e.g. 16000x16000 30KB PNG -> 4GB RAM) client images fail immediately with `400 invalid_image`
+ * (<5ms) instead of causing OOM or reaching AWS Quick S3 and triggering `502` failovers across the pool.
  */
-async function validateDecodableImageBuffer(buf: Buffer, mimeHint: string): Promise<{ width: number; height: number }> {
-  try {
-    const meta = await sharp(buf).metadata();
-    const width = meta.width || 0;
-    const height = meta.height || 0;
-    if (width <= 0 || height <= 0) {
-      throw new Error("missing dimensions");
-    }
-    // For compact images (<=128KB), also decode pixel stream (`failOn: "error"`) to catch truncated/corrupt
-    // zlib IDAT or Huffman data whose 16-byte header still looked superficially valid.
-    if (buf.byteLength <= 131_072) {
-      await sharp(buf, { failOn: "error" }).raw().toBuffer();
-    }
-    return { width, height };
-  } catch {
+export async function validateDecodableImageBuffer(
+  buf: Buffer,
+  mimeHint: string,
+): Promise<{ width: number; height: number }> {
+  if (buf.byteLength === 0) {
     throw new GatewayError(
-      `Invalid or corrupted image payload (${mimeHint || "image"}); could not decode image data.`,
+      `Empty or invalid image payload (${mimeHint || "image"}); could not decode image data.`,
       400,
       "invalid_image",
     );
+  }
+  try {
+    const meta = await sharp(buf, { failOn: "error", limitInputPixels: MAX_IMAGE_PIXELS }).metadata();
+    const width = meta.width || 0;
+    const height = meta.height || 0;
+    if (
+      width <= 0 ||
+      height <= 0 ||
+      width > MAX_IMAGE_DIMENSION ||
+      height > MAX_IMAGE_DIMENSION ||
+      width * height > MAX_IMAGE_PIXELS
+    ) {
+      throw new Error("invalid or excessive image dimensions");
+    }
+    // Full-stream integrity decode across ALL image sizes (no <=128KB exemption):
+    // resizing to <=16x16 allocates <=1KB output while forcing libvips to verify full IDAT CRCs / SOS-EOI / WebP stream.
+    await sharp(buf, { failOn: "error", limitInputPixels: MAX_IMAGE_PIXELS })
+      .resize(16, 16, { fit: "inside" })
+      .raw()
+      .toBuffer();
+    return { width, height };
+  } catch {
+    throw new GatewayError(
+      `Invalid, corrupted, or oversized-dimension image payload (${mimeHint || "image"}); could not decode image data.`,
+      400,
+      "invalid_image",
+    );
+  }
+}
+
+const INLINE_TEXT_EXACT_MIMES = new Set([
+  "application/json",
+  "application/xml",
+  "application/javascript",
+  "application/x-javascript",
+  "application/typescript",
+  "application/x-typescript",
+  "application/yaml",
+  "application/x-yaml",
+  "application/toml",
+  "application/sql",
+  "application/graphql",
+]);
+
+const INLINE_TEXT_EXTENSIONS = new Set([
+  ".txt",
+  ".md",
+  ".markdown",
+  ".csv",
+  ".tsv",
+  ".log",
+  ".json",
+  ".xml",
+  ".yaml",
+  ".yml",
+  ".proto",
+  ".rb",
+  ".swift",
+  ".rs",
+  ".go",
+  ".java",
+  ".kt",
+  ".kts",
+  ".toml",
+  ".ini",
+  ".cfg",
+  ".conf",
+  ".env",
+  ".sql",
+  ".graphql",
+  ".gql",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".ts",
+  ".tsx",
+  ".jsx",
+  ".py",
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".c",
+  ".cc",
+  ".cpp",
+  ".h",
+  ".hpp",
+  ".cs",
+  ".php",
+  ".lua",
+  ".r",
+  ".scala",
+  ".html",
+  ".htm",
+  ".css",
+  ".scss",
+  ".less",
+]);
+
+export function isTextOrCodeFilename(filename: string): boolean {
+  const trimmed = filename.trim().toLowerCase();
+  if (!trimmed) return false;
+  const base = trimmed.split(/[\\/]/).pop() || trimmed;
+  if (
+    base === "dockerfile" ||
+    base.startsWith("dockerfile.") ||
+    base === "makefile" ||
+    base === "gnumakefile" ||
+    base === "cmakelists.txt" ||
+    base === ".env" ||
+    base.startsWith(".env.")
+  ) {
+    return true;
+  }
+  const dotIdx = base.lastIndexOf(".");
+  if (dotIdx < 0) return false;
+  return INLINE_TEXT_EXTENSIONS.has(base.slice(dotIdx));
+}
+
+export function isInlineableTextMimeOrName(mimeType: string, filename: string): boolean {
+  const m = mimeType.trim().toLowerCase().split(";")[0]?.trim() || "";
+  if (m.startsWith("text/") || INLINE_TEXT_EXACT_MIMES.has(m)) return true;
+  if (!m || m === "application/octet-stream") {
+    return isTextOrCodeFilename(filename);
+  }
+  return false;
+}
+
+const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+
+export function tryDecodeSmallInlineTextFile(
+  filename: string,
+  mimeType: string,
+  buf: Buffer,
+): string | null {
+  if (buf.byteLength === 0 || buf.byteLength > MAX_INLINE_TEXT_FILE_BYTES) return null;
+  if (!isInlineableTextMimeOrName(mimeType, filename)) return null;
+  if (buf.includes(0x00)) return null;
+  try {
+    const text = FATAL_UTF8_DECODER.decode(buf);
+    return `[DOCUMENT filename="${filename}"]:\n${text}\n[/DOCUMENT]`;
+  } catch {
+    return null;
+  }
+}
+
+export function isInlineableNormalizedFile(file: NormalizedFile): boolean {
+  if (!file.data || file.url) return false;
+  if (!isInlineableTextMimeOrName(file.mimeType, file.filename)) return false;
+  const approxDecodedBytes = Math.floor((file.data.length * 3) / 4);
+  if (approxDecodedBytes > MAX_INLINE_TEXT_FILE_BYTES + 4) return false;
+  const buf = Buffer.from(file.data, "base64");
+  return tryDecodeSmallInlineTextFile(file.filename, file.mimeType, buf) !== null;
+}
+
+/**
+ * Pre-lease fast validation (<10ms, zero account selection / WS dial):
+ * - Rejects 0-byte / empty base64 images & files immediately with HTTP 400;
+ * - Validates full pixel-stream integrity and <=8192x8192 / <=33MP bounds on all inline base64 images.
+ */
+export async function prevalidateTurnMediaPayloads(
+  images: readonly NormalizedImage[] | undefined,
+  files?: readonly NormalizedFile[],
+): Promise<void> {
+  if (images && images.length > 0) {
+    await mapWithConcurrency(images, 4, async (img) => {
+      if ("data" in img) {
+        let mimeType = img.mimeType?.trim() || "image/png";
+        let rawBase64 = "";
+        const trimmed = (img.data || "").trim();
+        const match = /^data:([^;]+);base64,(.*)$/s.exec(trimmed);
+        if (match) {
+          mimeType = match[1] || mimeType;
+          rawBase64 = (match[2] || "").replace(/\s+/g, "");
+        } else {
+          rawBase64 = trimmed.replace(/\s+/g, "");
+        }
+        const buf = rawBase64 ? Buffer.from(rawBase64, "base64") : Buffer.alloc(0);
+        if (buf.byteLength === 0) {
+          throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_image");
+        }
+        await validateDecodableImageBuffer(buf, mimeType);
+      } else if ("url" in img) {
+        const url = (img.url || "").trim();
+        if (!url) {
+          throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_image");
+        }
+        const dataMatch = /^data:([^;]+);base64,(.*)$/s.exec(url);
+        if (dataMatch) {
+          const mimeType = dataMatch[1] || "image/png";
+          const rawBase64 = (dataMatch[2] || "").replace(/\s+/g, "");
+          const buf = rawBase64 ? Buffer.from(rawBase64, "base64") : Buffer.alloc(0);
+          if (buf.byteLength === 0) {
+            throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_image");
+          }
+          await validateDecodableImageBuffer(buf, mimeType);
+        }
+      }
+    });
+  }
+  if (files && files.length > 0) {
+    for (const f of files) {
+      if (f.data !== undefined) {
+        const clean = f.data.replace(/\s+/g, "");
+        const buf = clean ? Buffer.from(clean, "base64") : Buffer.alloc(0);
+        if (buf.byteLength === 0) {
+          throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_request_error");
+        }
+        if (buf.byteLength > MAX_REMOTE_IMAGE_BYTES) {
+          throw new GatewayError(`Attached file '${f.filename}' exceeds 10 MB limit.`, 400, "payload_too_large");
+        }
+      } else if (f.url !== undefined) {
+        const url = f.url.trim();
+        if (!url) {
+          throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_request_error");
+        }
+      } else {
+        throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_request_error");
+      }
+    }
   }
 }
 
@@ -240,7 +456,7 @@ async function compressImageForQuickFrame(
   const encodeStep = async (idx: number): Promise<Buffer | null> => {
     const [maxDim, quality] = steps[idx]!;
     try {
-      return await sharp(buf, { failOn: "none" })
+      return await sharp(buf, { failOn: "error", limitInputPixels: MAX_IMAGE_PIXELS })
         .rotate()
         .resize({ width: maxDim, height: maxDim, fit: "inside", withoutEnlargement: true })
         .flatten({ background: { r: 255, g: 255, b: 255 } })
@@ -391,7 +607,7 @@ export async function prepareHighResImageForOutOfBand(
   try {
     // Standard libjpeg-turbo q=92 is ~8x faster than mozjpeg on 4K WebP/PNG while visually identical;
     // fall back to mozjpeg only if the encoded output still exceeds MAX_HIGHRES_RAW_BYTES (8MB).
-    let outBuf = await sharp(buf, { failOn: "none" })
+    let outBuf = await sharp(buf, { failOn: "error", limitInputPixels: MAX_IMAGE_PIXELS })
       .rotate()
       .resize({
         width: MAX_HIGHRES_IMAGE_DIMENSION,
@@ -403,7 +619,7 @@ export async function prepareHighResImageForOutOfBand(
       .jpeg({ quality: 92 })
       .toBuffer();
     if (outBuf.byteLength > MAX_HIGHRES_RAW_BYTES) {
-      outBuf = await sharp(buf, { failOn: "none" })
+      outBuf = await sharp(buf, { failOn: "error", limitInputPixels: MAX_IMAGE_PIXELS })
         .rotate()
         .resize({
           width: MAX_HIGHRES_IMAGE_DIMENSION,
@@ -845,8 +1061,8 @@ export function jsonStringUtf8Bytes(s: string): number {
 }
 
 /**
- * Splits a UTF-8 string into chunks that strictly fit AWS Quick's 50KB single-frame ceiling
- * (leaving margin for JSON/CBOR envelope, chunk header, and client-tool reminder),
+ * Splits a UTF-8 string into chunks that strictly fit AWS Quick's 62KB single-frame budget
+ * (59.6KB payload + 2.4KB JSON/CBOR envelope margin, safely below the 64 KiB wire ceiling),
  * preferring newline boundaries and never splitting UTF-16 surrogate pairs.
  */
 export function splitPromptIntoSafeChunks(
@@ -892,7 +1108,7 @@ export function splitPromptIntoSafeChunks(
     if (
       toolSectionStart >= 0 &&
       keepStart > toolSectionStart &&
-      jsonStringUtf8Bytes(customPrompt.slice(toolSectionStart)) <= Math.max(4_096, safeFinalTotal - 2_048)
+      jsonStringUtf8Bytes(customPrompt.slice(toolSectionStart)) <= Math.max(4_096, safeFinalTotal - 1_536)
     ) {
       keepStart = toolSectionStart;
     }
@@ -908,7 +1124,13 @@ export function splitPromptIntoSafeChunks(
         keepStart = nl + 1;
       }
     }
-    const overflowHead = customPrompt.slice(0, keepStart).trim();
+    let overflowHead = customPrompt.slice(0, keepStart).trim();
+    // Ironclad safety invariant: NEVER spill half-sliced `Output format preference:` / `Schemas:` JSON
+    // into `user_message.text` `[Reference Context]` (which causes upstream models to flag pasted foreign
+    // tool definitions or trigger content_filtered on 100+ tool turns).
+    if (toolSectionStart >= 0 && keepStart > toolSectionStart) {
+      overflowHead = customPrompt.slice(0, Math.max(0, toolSectionStart - 1)).trim();
+    }
     const keptTail = customPrompt.slice(keepStart).trim();
     effectiveCustomPrompt = keptTail || null;
     if (overflowHead) {

@@ -5,7 +5,12 @@ import { persistDisabledModelsToEnvFile } from "../core/config.js";
 import { classifyModelQuotaPool } from "../core/key-pool.js";
 import { GatewayError, type GatewayConfig } from "../core/types.js";
 import { normalizeBaseModelId as normalizeCanonicalBaseModelId } from "../utils/hash.js";
-import { DEFAULT_MODEL, resolveKnownModelId } from "./model-catalog.js";
+import {
+  DEFAULT_MODEL,
+  resolveEffectiveCapabilityModelId,
+  resolveKnownModelId,
+  resolveModelSelection,
+} from "./model-catalog.js";
 
 export interface ManagedModelEntry {
   id: string;
@@ -33,6 +38,7 @@ export function normalizeBaseModelId(rawModel: string | undefined): string {
  */
 export class ModelAccessController {
   private readonly disabledSet = new Set<string>();
+  private readonly explicitlyEnabledThink = new Set<string>();
   private readonly envFilePath?: string;
   private readonly stateFilePath?: string;
 
@@ -42,13 +48,24 @@ export class ModelAccessController {
     let loadedFromState = false;
     if (this.stateFilePath && existsSync(this.stateFilePath)) {
       try {
-        const parsed = JSON.parse(readFileSync(this.stateFilePath, "utf8")) as { disabledModels?: unknown };
+        const parsed = JSON.parse(readFileSync(this.stateFilePath, "utf8")) as {
+          disabledModels?: unknown;
+          explicitlyEnabledThink?: unknown;
+        };
         if (Array.isArray(parsed?.disabledModels)) {
           loadedFromState = true;
           for (const m of parsed.disabledModels) {
             if (typeof m === "string") {
               const norm = normalizeBaseModelId(m);
               if (norm) this.disabledSet.add(norm);
+            }
+          }
+          if (Array.isArray(parsed.explicitlyEnabledThink)) {
+            for (const m of parsed.explicitlyEnabledThink) {
+              if (typeof m === "string") {
+                const norm = normalizeBaseModelId(m);
+                if (norm) this.explicitlyEnabledThink.add(norm);
+              }
             }
           }
         }
@@ -64,16 +81,49 @@ export class ModelAccessController {
     }
   }
 
-  isModelEnabled(rawModel: string): boolean {
-    const norm = normalizeBaseModelId(rawModel);
-    return !this.disabledSet.has(norm);
+  private isCanonicalDisabled(norm: string): boolean {
+    if (this.disabledSet.has(norm)) return true;
+    if (
+      norm === "quick-smart-think" &&
+      this.disabledSet.has("quick-smart") &&
+      !this.explicitlyEnabledThink.has("quick-smart-think")
+    ) {
+      return true;
+    }
+    if (
+      norm === "quick-balanced-think" &&
+      this.disabledSet.has("quick-balanced") &&
+      !this.explicitlyEnabledThink.has("quick-balanced-think")
+    ) {
+      return true;
+    }
+    return false;
   }
 
-  assertModelAllowed(rawModel: string): void {
+  private findDisabledModelId(rawModel: string, rawBody?: Record<string, unknown>): string | null {
     const norm = normalizeBaseModelId(rawModel);
-    if (this.disabledSet.has(norm)) {
+    if (this.isCanonicalDisabled(norm)) return norm;
+    if (resolveKnownModelId(rawModel)) {
+      try {
+        const { selection } = resolveModelSelection(rawModel, rawBody ?? {});
+        const effectiveId = resolveEffectiveCapabilityModelId(selection);
+        if (this.isCanonicalDisabled(effectiveId)) return effectiveId;
+      } catch {
+        // Unknown model handling happens in assertModelExists
+      }
+    }
+    return null;
+  }
+
+  isModelEnabled(rawModel: string, rawBody?: Record<string, unknown>): boolean {
+    return this.findDisabledModelId(rawModel, rawBody) === null;
+  }
+
+  assertModelAllowed(rawModel: string, rawBody?: Record<string, unknown>): void {
+    const blocked = this.findDisabledModelId(rawModel, rawBody);
+    if (blocked) {
       throw new GatewayError(
-        `Model '${norm}' is currently disabled by gateway administrator.`,
+        `Model '${blocked}' is currently disabled by gateway administrator.`,
         403,
         "model_disabled",
         "model"
@@ -109,7 +159,7 @@ export class ModelAccessController {
           p.values.length > 0 ? `${p.id}=[${p.values.join("|")}]` : p.id
         ),
         parameterSpecs,
-        enabled: !this.disabledSet.has(norm)
+        enabled: !this.isCanonicalDisabled(norm)
       });
     }
 
@@ -137,16 +187,37 @@ export class ModelAccessController {
 
     if (params.action === "enable_all") {
       this.disabledSet.clear();
+      this.explicitlyEnabledThink.clear();
     } else if (params.action === "enable") {
-      for (const id of targets) this.disabledSet.delete(id);
+      for (const id of targets) {
+        this.disabledSet.delete(id);
+        if (id === "quick-smart-think" || id === "quick-balanced-think") {
+          this.explicitlyEnabledThink.add(id);
+        }
+      }
     } else if (params.action === "disable") {
-      for (const id of targets) this.disabledSet.add(id);
+      for (const id of targets) {
+        this.disabledSet.add(id);
+        if (id === "quick-smart" || id === "quick-smart-think") {
+          this.explicitlyEnabledThink.delete("quick-smart-think");
+        }
+        if (id === "quick-balanced" || id === "quick-balanced-think") {
+          this.explicitlyEnabledThink.delete("quick-balanced-think");
+        }
+      }
     } else if (params.action === "set_only_enabled") {
       const keepSet = new Set(targets);
       const universe = (params.allCatalogIds ?? []).map((m) => normalizeBaseModelId(m)).filter(Boolean);
       this.disabledSet.clear();
+      this.explicitlyEnabledThink.clear();
       for (const id of universe) {
         if (!keepSet.has(id)) this.disabledSet.add(id);
+      }
+      if (keepSet.has("quick-smart-think") && !keepSet.has("quick-smart")) {
+        this.explicitlyEnabledThink.add("quick-smart-think");
+      }
+      if (keepSet.has("quick-balanced-think") && !keepSet.has("quick-balanced")) {
+        this.explicitlyEnabledThink.add("quick-balanced-think");
       }
     }
 
@@ -156,7 +227,22 @@ export class ModelAccessController {
       const tmp = `${this.stateFilePath}.${process.pid}.tmp`;
       try {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
-        writeFileSync(tmp, `${JSON.stringify({ version: 1, disabledModels: sorted, updatedAt: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600 });
+        writeFileSync(
+          tmp,
+          `${JSON.stringify(
+            {
+              version: 1,
+              disabledModels: sorted,
+              ...(this.explicitlyEnabledThink.size > 0
+                ? { explicitlyEnabledThink: [...this.explicitlyEnabledThink].sort() }
+                : {}),
+              updatedAt: new Date().toISOString(),
+            },
+            null,
+            2,
+          )}\n`,
+          { mode: 0o600 },
+        );
         try { chmodSync(tmp, 0o600); } catch { }
         renameSync(tmp, this.stateFilePath);
       } catch (err) {

@@ -14,20 +14,20 @@ const LOOPBACK_CIDRS = new net.BlockList();
 LOOPBACK_CIDRS.addSubnet("127.0.0.0", 8, "ipv4");
 LOOPBACK_CIDRS.addAddress("::1", "ipv6");
 
-const PRIVATE_OR_LOOPBACK_CIDRS = new net.BlockList();
+// Strictly RFC1918 + IPv6 ULA + Loopback for trusted internal reverse-proxy hop peeling under `private`/`cloudflare`/`all`.
+// Intentionally excludes CGNAT / Tailscale (`100.64.0.0/10`) and link-local ranges so Tailscale/CGNAT peers are always treated
+// as terminal client IPs unless explicitly whitelisted via custom `TRUST_PROXY` CIDRs.
+const INTERNAL_PROXY_HOP_CIDRS = new net.BlockList();
 for (const [prefix, bits] of [
   ["127.0.0.0", 8],
   ["10.0.0.0", 8],
   ["172.16.0.0", 12],
   ["192.168.0.0", 16],
-  ["100.64.0.0", 10],
-  ["169.254.0.0", 16],
 ] as const) {
-  PRIVATE_OR_LOOPBACK_CIDRS.addSubnet(prefix, bits, "ipv4");
+  INTERNAL_PROXY_HOP_CIDRS.addSubnet(prefix, bits, "ipv4");
 }
-PRIVATE_OR_LOOPBACK_CIDRS.addAddress("::1", "ipv6");
-PRIVATE_OR_LOOPBACK_CIDRS.addSubnet("fc00::", 7, "ipv6");
-PRIVATE_OR_LOOPBACK_CIDRS.addSubnet("fe80::", 10, "ipv6");
+INTERNAL_PROXY_HOP_CIDRS.addAddress("::1", "ipv6");
+INTERNAL_PROXY_HOP_CIDRS.addSubnet("fc00::", 7, "ipv6");
 
 const CLOUDFLARE_CIDRS = new net.BlockList();
 for (const [prefix, bits] of [
@@ -163,7 +163,7 @@ export function clientIpOf(
   }
 
   const peerIsLoopback = checkBlockList(LOOPBACK_CIDRS, normPeer);
-  const peerIsPrivate = peerIsLoopback || checkBlockList(PRIVATE_OR_LOOPBACK_CIDRS, normPeer);
+  const peerIsInternal = peerIsLoopback || checkBlockList(INTERNAL_PROXY_HOP_CIDRS, normPeer);
   const peerIsCloudflare = checkBlockList(CLOUDFLARE_CIDRS, normPeer);
 
   const isKnownPreset =
@@ -185,20 +185,25 @@ export function clientIpOf(
   }
 
   // Determine whether the immediate socket peer is an authorized local/private/custom reverse proxy.
-  // CRITICAL: Under `TRUST_PROXY=all`, a direct public non-Cloudflare internet peer is an end client, NOT a proxy!
+  // CRITICAL: Under `TRUST_PROXY=all`, a direct public non-Cloudflare internet peer (or Tailscale 100.64/10 peer) is an end client, NOT a proxy!
   const peerTrustedAsProxy =
     policy === "loopback"
       ? peerIsLoopback
       : policy === "private" || policy === "cloudflare" || policy === "all" || policy === "true" || policy === "1"
-        ? peerIsPrivate
-        : peerIsPrivate || peerIsCustomTrusted;
+        ? peerIsInternal
+        : peerIsLoopback || peerIsCustomTrusted;
 
   if (!peerTrustedAsProxy) {
     return fallbackPeer;
   }
 
-  const isTrustedInternalHop = (ip: string): boolean =>
-    checkBlockList(PRIVATE_OR_LOOPBACK_CIDRS, ip) || Boolean(customBl && checkBlockList(customBl, ip));
+  // Under `loopback`, ONLY peel additional loopback hops (`127.0.0.0/8`, `::1`) so a LAN (`10.x`/`192.168.x`)
+  // or Tailscale (`100.64.x`) client behind local Nginx (`peer=127.0.0.1`) cannot forge XFF + `CF-Connecting-IP`.
+  const isTrustedInternalHop = (ip: string): boolean => {
+    if (policy === "loopback") return checkBlockList(LOOPBACK_CIDRS, ip);
+    if (customBl) return checkBlockList(LOOPBACK_CIDRS, ip) || checkBlockList(customBl, ip);
+    return checkBlockList(INTERNAL_PROXY_HOP_CIDRS, ip);
+  };
 
   const readValidCfHeader = (): string | undefined => {
     const cfIp = req.headers["cf-connecting-ip"];
@@ -345,14 +350,14 @@ function isSocketPeerTrustedForForwardedProto(req: http.IncomingMessage, trustPr
   if (policy === "off" || policy === "false" || policy === "0" || policy === "none") return false;
   const peerIsLoopback = checkBlockList(LOOPBACK_CIDRS, normPeer);
   if (policy === "loopback") return peerIsLoopback;
-  const peerIsPrivate = peerIsLoopback || checkBlockList(PRIVATE_OR_LOOPBACK_CIDRS, normPeer);
-  if (policy === "private") return peerIsPrivate;
+  const peerIsInternal = peerIsLoopback || checkBlockList(INTERNAL_PROXY_HOP_CIDRS, normPeer);
+  if (policy === "private") return peerIsInternal;
   const peerIsCloudflare = checkBlockList(CLOUDFLARE_CIDRS, normPeer);
   if (policy === "cloudflare" || policy === "all" || policy === "true" || policy === "1") {
-    return peerIsPrivate || peerIsCloudflare;
+    return peerIsInternal || peerIsCloudflare;
   }
   const customBl = getCustomProxyBlockList(rawPolicy);
-  return peerIsPrivate || Boolean(customBl && checkBlockList(customBl, normPeer));
+  return peerIsLoopback || Boolean(customBl && checkBlockList(customBl, normPeer));
 }
 
 /** Secure cookies only for TLS sockets or an authorized reverse proxy (`trustProxy` + forwarded IP). Client-forged `x-forwarded-proto` on a direct HTTP socket is ignored. */

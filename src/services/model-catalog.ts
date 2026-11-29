@@ -85,7 +85,7 @@ function stripModelPrefixes(input: string): { stripped: string; hadPrefix: boole
   while (true) {
     const next = s
       .replace(/^\[[^\]]+\][-_/]?/i, "")
-      .replace(/^(?:amazon-quick|aws-quick|quick|aws|anthropic)\//i, "")
+      .replace(/^(?:amazon-quick|aws-quick|quick|aws|anthropic|openai)\//i, "")
       .trim();
     if (next === s) break;
     s = next;
@@ -140,11 +140,19 @@ function matchKnownModel(requestedModel: string | undefined): {
   }
 
   const directMatch = AWS_QUICK_MODELS.find((m) => m.id === baseId);
+  const codexAliasMatch = !directMatch
+    ? /^codex-mini(?:-[a-z0-9._-]+)?$/i.test(baseId)
+      ? AWS_QUICK_MODELS.find((m) => m.id === "quick-fast")
+      : /^(?:gpt-5(?:\.\d+)?-codex(?:-[a-z0-9._-]+)?|codex-latest)$/i.test(baseId)
+        ? AWS_QUICK_MODELS.find((m) => m.id === (/think/i.test(baseId) ? "quick-smart-think" : "quick-smart"))
+        : undefined
+    : undefined;
   const aliasMatch =
     directMatch ??
+    codexAliasMatch ??
     (/advanced|\bgpt[-_ ]?max\b/i.test(baseId)
       ? AWS_QUICK_MODELS.find((m) => m.id === "quick-advanced")
-      : /opus|\bsmart\b|\bgpt[-_ ]?sol\b|sonnet[-_. ]?5(?![-_. ]?\d)/i.test(baseId)
+      : /opus|fable|\bsmart\b|\bgpt[-_ ]?sol\b|sonnet[-_. ]?5(?![-_. ]?\d)/i.test(baseId)
         ? AWS_QUICK_MODELS.find((m) => m.id === (/think/i.test(baseId) ? "quick-smart-think" : "quick-smart"))
         : /haiku|\bfast\b|\bgpt[-_ ]?luna\b/i.test(baseId)
           ? AWS_QUICK_MODELS.find((m) => m.id === "quick-fast")
@@ -201,13 +209,30 @@ export function resolveModelSelection(
     ? (body.output_config as { effort?: unknown })
     : undefined;
   const thinkingObj = body.thinking && typeof body.thinking === "object"
-    ? (body.thinking as { type?: string; budget_tokens?: number; enabled?: boolean })
+    ? (body.thinking as { type?: string; budget_tokens?: number; enabled?: boolean; display?: string })
     : undefined;
-  const explicitBodyEffort =
+  // Claude Code 2.1.x injects `thinking: { type: "adaptive", display: "omitted" }` + a default
+  // `output_config.effort` ("high" for unrecognized model IDs like `quick-smart`, "medium" for
+  // `claude-opus-5-5`) on EVERY turn even when the user chose a non-`-think` model without `--effort`.
+  // Honoring that hidden default on non-`-think` models forces AWS Quick `smart` into 30–100s
+  // hidden thinking monologues & tool-hijack paranoia. Keep explicit `-think` models, explicit
+  // model-id efforts (`quick-smart-high`), `effort: "max"/"xhigh"`, `thinking.type: "enabled"`,
+  // and normal `output_config.effort` (without `display: "omitted"`) working at full fidelity.
+  const isClientHiddenAdaptiveDefault =
+    thinkingObj?.type === "adaptive" &&
+    typeof thinkingObj.display === "string" &&
+    thinkingObj.display.trim().toLowerCase() === "omitted" &&
+    found.thinkingEffort === "off" &&
+    !explicitModelEffort;
+  const rawExplicitBodyEffort =
     parseEffort(body.reasoning_effort) ||
     parseEffort(body.effort) ||
     parseEffort(reasoningObj?.effort) ||
     parseEffort(outputConfigObj?.effort);
+  const explicitBodyEffort =
+    isClientHiddenAdaptiveDefault && rawExplicitBodyEffort !== "max" && rawExplicitBodyEffort !== "off"
+      ? undefined
+      : rawExplicitBodyEffort;
   const thinkingDisabled =
     thinkingObj?.type === "disabled" ||
     thinkingObj?.enabled === false ||
@@ -226,7 +251,7 @@ export function resolveModelSelection(
           : typeof thinkingObj.budget_tokens === "number" && thinkingObj.budget_tokens >= 16384
             ? "max"
             : "high"
-      : thinkingObj?.type === "adaptive"
+      : thinkingObj?.type === "adaptive" && !isClientHiddenAdaptiveDefault
         ? found.agentMode === "balanced"
           ? "medium"
           : "high"
@@ -268,8 +293,23 @@ export function resolveModelSelection(
   };
 }
 
+export function resolveEffectiveCapabilityModelId(selection: {
+  agentMode: string;
+  thinkingEffort?: string;
+}): string {
+  const thinkEnabled = Boolean(selection.thinkingEffort && selection.thinkingEffort !== "off");
+  if (selection.agentMode === "fast") return "quick-fast";
+  if (selection.agentMode === "balanced") return thinkEnabled ? "quick-balanced-think" : "quick-balanced";
+  if (selection.agentMode === "smart") return thinkEnabled ? "quick-smart-think" : "quick-smart";
+  if (selection.agentMode === "advanced") return "quick-advanced";
+  return DEFAULT_MODEL;
+}
+
 export const DEFAULT_MODEL_CONTEXT_WINDOW = 1_000_000;
-export const FAST_MODEL_CONTEXT_WINDOW = 200_000;
+/** Live `turn_usage.context_window` for `us.anthropic.claude-haiku-5-5` (Quick Fast) is 1M tokens. */
+export const FAST_MODEL_CONTEXT_WINDOW = 1_000_000;
+/** Fixed release epoch for `/v1/models` entries so clients do not display `1970-01-01`. */
+export const DEFAULT_MODEL_CREATED_UNIX = 1_740_000_000;
 
 export function contextWindowForModel(modelId: string): number {
   const canonical = resolveKnownModelId(modelId) ?? modelId.trim().toLowerCase();
@@ -290,7 +330,7 @@ export function formatOpenAiModelList(models: SDKModel[]): Array<{
     return {
       id: m.id,
       object: "model",
-      created: 0,
+      created: DEFAULT_MODEL_CREATED_UNIX,
       owned_by: "aws-quick",
       ...(m.displayName ? { name: m.displayName } : {}),
       context_length: ctx,

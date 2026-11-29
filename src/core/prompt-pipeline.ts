@@ -95,6 +95,20 @@ export class PromptPipeline {
     if (input.sanitizeMode === "strip" || input.forceStripSystemPrompt) {
       const parts: string[] = [];
       let effectiveSystemPromptChars = 0;
+      // When auto-recovering from a soft refusal / cloud hijack (`forceStripSystemPrompt`),
+      // preserve Claude Code's compact deferred-tool index (`The following deferred tools are now
+      // available via ToolSearch:...`) so `ToolSearch` can still discover deferred MCP tools.
+      if (input.forceStripSystemPrompt && input.sanitizeMode !== "strip" && input.rawSystemPrompt) {
+        const deferredMatch =
+          /(?:^|\n)(The following deferred tools are now available via ToolSearch[^\n]*\n[\s\S]{1,2500}?)(?=\n\n|$)/i.exec(
+            input.rawSystemPrompt,
+          );
+        if (deferredMatch?.[1]?.trim()) {
+          const deferredBlock = deferredMatch[1].trim();
+          effectiveSystemPromptChars += deferredBlock.length;
+          parts.push(deferredBlock);
+        }
+      }
       if (structRule) {
         effectiveSystemPromptChars += structRule.length;
         parts.push(structRule);
@@ -169,7 +183,12 @@ export function createDefaultPromptPipeline(): PromptPipeline {
     .registerStage({
       name: "neutralize_plain_chat_reminders",
       phase: "sanitize",
-      enabled: (ctx) => Boolean(ctx.sysText) && !ctx.toolBridgePrompt && ctx.sanitizeMode !== "true" && !ctx.isRephraseRetry,
+      enabled: (ctx) =>
+        Boolean(ctx.sysText) &&
+        !ctx.hasActiveClientTools &&
+        !ctx.toolBridgePrompt &&
+        ctx.sanitizeMode !== "true" &&
+        !ctx.isRephraseRetry,
       apply: (ctx) => {
         ctx.sysText = normalizeSystemReminderTagsForUpstream(ctx.sysText);
       },
@@ -177,7 +196,12 @@ export function createDefaultPromptPipeline(): PromptPipeline {
     .registerStage({
       name: "deep_sanitize_or_soften_identity",
       phase: "sanitize",
-      enabled: (ctx) => Boolean(ctx.sysText) && (ctx.sanitizeMode === "true" || ctx.isRephraseRetry || Boolean(ctx.toolBridgePrompt)),
+      enabled: (ctx) =>
+        Boolean(ctx.sysText) &&
+        (ctx.sanitizeMode === "true" ||
+          ctx.isRephraseRetry ||
+          ctx.hasActiveClientTools ||
+          Boolean(ctx.toolBridgePrompt)),
       apply: (ctx) => {
         if (ctx.sanitizeMode === "true" || ctx.isRephraseRetry) {
           ctx.sysText = deepSanitizeClientSystemPrompt(ctx.sysText);
@@ -189,7 +213,10 @@ export function createDefaultPromptPipeline(): PromptPipeline {
     .registerStage({
       name: "fingerprint_trim_ide_boilerplate",
       phase: "budget",
-      enabled: (ctx) => Boolean(ctx.sysText) && Boolean(ctx.toolBridgePrompt) && ctx.sysText.length >= 6_000,
+      enabled: (ctx) =>
+        Boolean(ctx.sysText) &&
+        (ctx.hasActiveClientTools || Boolean(ctx.toolBridgePrompt)) &&
+        ctx.sysText.length >= 6_000,
       apply: (ctx) => {
         const beforeBytes = jsonStringUtf8Bytes(ctx.sysText);
         const trimmed = trimRedundantIdeBoilerplateWhenToolsActive(ctx.sysText);

@@ -6,10 +6,51 @@ const SECRET_REDACTION_PATTERNS: Array<[RegExp, string]> = [
   [/\badm_[A-Za-z0-9._-]{10,}\b/g, "adm_[REDACTED]"],
   [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?\b/g, "[REDACTED_JWT]"],
   [/\boauth:[A-Za-z0-9+/=_-]{16,}/g, "oauth:[REDACTED]"],
-  [/\bweb:[^\s"',;]{16,}/g, "web:[REDACTED]"],
+  [/\bweb:[^\s"',;]{8,}(?:;\s*[A-Za-z0-9_.-]+=[^\s"',;]*)*/g, "web:[REDACTED]"],
+  [/\b(aws-ds-access-token|JSESSIONID|aws-directoryUserInfo|x-amzn-csrf-token)=[^\s"',;&]+/gi, "$1=[REDACTED]"],
+  [/([?&]mbtc=)[^&'"\s]+/gi, "$1[REDACTED]"],
   [/\baoa[A-Za-z0-9._-]{20,}\b/g, "aoa[REDACTED]"],
-  [/(\b(?:https?|socks5h?):\/\/)([^:@\s/]+):([^\s/]+)@/gi, "$1***:***@"],
+  [/\baor[A-Za-z0-9._-]{20,}\b/g, "aor[REDACTED]"],
+  [/("(?:refreshToken|clientSecret|accessToken|idToken|mbtc|csrfToken)"\s*:\s*")([^"]+)(")/gi, "$1[REDACTED]$3"],
+  [/(\b(?:https?|socks5?h?):\/\/)([^:@\s/]+):([^\s/]+)@/gi, "$1***:***@"],
+  [/(\b(?:https?|socks5?h?):\/\/)(?!\*\*\*(?::\*\*\*)?@)([^/@\s"']+)@/gi, "$1***@"],
+  [
+    /\b(?!\*\*\*:\*\*\*@)([^:@\s/"']+):([^\s/"']+)@((?:localhost|(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+|\[[0-9a-fA-F:]+\]):\d{2,5})\b/gi,
+    "***:***@$3",
+  ],
+  [
+    /(?<![:/\w])((?:localhost|(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+|\[[0-9a-fA-F:]+\]):\d{2,5}):([^:\s/"',;]+):([^\s/"',;]+)/gi,
+    "$1:***:***",
+  ],
 ];
+
+const EMAIL_IN_TEXT_RE = /([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g;
+
+function maskSingleEmailParts(local: string, domain: string): string {
+  if (!local || !domain || local.includes("***")) return `${local}@${domain}`;
+  if (local.length <= 2) return `${local[0]}***@${domain}`;
+  return `${local[0]}***${local[local.length - 1]}@${domain}`;
+}
+
+export function maskEmailsInText(input: string): string {
+  if (!input || !input.includes("@")) return input;
+  return input.replace(EMAIL_IN_TEXT_RE, (full, local: string, domain: string, offset: number, src: string) => {
+    if (/^\d+(?:\.\d+){3}$/.test(domain)) return full;
+    const prev = offset > 0 ? src[offset - 1] : "";
+    if (prev === ":" || prev === "/") return full;
+    return maskSingleEmailParts(local, domain);
+  });
+}
+
+export function maskEmailAddress(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const at = trimmed.indexOf("@");
+  if (at > 0 && at === trimmed.lastIndexOf("@") && !/\s/.test(trimmed)) {
+    return maskSingleEmailParts(trimmed.slice(0, at), trimmed.slice(at + 1));
+  }
+  return maskEmailsInText(trimmed);
+}
 
 export function redactSecrets(input: string): string {
   let out = input;
@@ -30,7 +71,7 @@ export function normalizeBaseModelId(modelId: string): string {
   // Strip leading aggregator/provider prefixes (e.g. `[aws]-`, `quick/`, `amazon-quick/`) BEFORE
   // splitting on trailing `[effort=...]` params so `[aws]-quick-advanced` never collapses to `""`.
   raw = raw.replace(/^\[[^\]]+\][-_/]?/, "");
-  raw = raw.replace(/^(?:amazon-quick|aws-quick|quick|aws|anthropic)\//, "");
+  raw = raw.replace(/^(?:amazon-quick|aws-quick|quick|aws|anthropic|openai)\//, "");
   let base = raw.split("[")[0]?.trim() ?? "";
   base = base.replace(/\([^)]*\)$/, "").trim();
   if (base === "default") return "auto";

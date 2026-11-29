@@ -156,12 +156,18 @@ export type GatewayStreamEvent =
   | { type: "usage"; metrics: TurnTokenMetrics }
   | { type: "done"; stopReason: "stop" | "tool_calls" | "length" | "stop_sequence"; stopSequence?: string };
 
+export type AuthFailureCategory = "account_suspended" | "token_revoked";
+
 export interface AutoDisabledState {
   /** `quota`: ran out of quota (recovers by itself); `auth`: upstream rejected the key (needs a manual re-check). */
   kind: "quota" | "auth";
   reason: string;
   /** Epoch ms of the expected recovery (billing cycle end), when known. */
   resetAtMs?: number;
+  /** True when OIDC refresh token / client registration was permanently revoked (`invalid_grant`, etc.) or account suspended. */
+  permanent?: boolean;
+  /** Distinguishes an AWS-suspended account (`403 sso-oauth:CreateToken`) from a revocable/re-authable token error (`400 invalid_grant`). */
+  authFailureCategory?: AuthFailureCategory;
 }
 
 export type TrustProxyPolicy = "loopback" | "private" | "cloudflare" | "all" | "off" | (string & {});

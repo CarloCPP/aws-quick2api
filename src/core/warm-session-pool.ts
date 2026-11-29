@@ -1285,16 +1285,25 @@ export class WarmSessionPool {
 
     const now = Date.now();
 
-    // Evict expired entries first, then oldest entries if over capacity.
-    for (const entry of new Set(this.warmThreads.values())) {
-      if (entry.expiresAt <= now) this.removeEntry(entry, true);
+    // Evict expired entries first, then oldest unique sessions if over capacity
+    // (each session registers 1-3 sibling keys in `warmThreads`, so count unique `WarmThreadEntry` objects).
+    const activeEntries = new Set(this.warmThreads.values());
+    for (const entry of activeEntries) {
+      if (entry.expiresAt <= now) {
+        this.removeEntry(entry, true);
+        activeEntries.delete(entry);
+      }
     }
-    while (this.warmThreads.size >= this.maxWarmSessions) {
+    while (activeEntries.size >= this.maxWarmSessions) {
       const oldestKey = this.warmThreads.keys().next().value;
       if (!oldestKey) break;
       const oldestEntry = this.warmThreads.get(oldestKey);
-      if (oldestEntry) this.removeEntry(oldestEntry, true);
-      else this.warmThreads.delete(oldestKey);
+      if (oldestEntry) {
+        this.removeEntry(oldestEntry, true);
+        activeEntries.delete(oldestEntry);
+      } else {
+        this.warmThreads.delete(oldestKey);
+      }
     }
 
     // Replace any existing entry on these keys cleanly

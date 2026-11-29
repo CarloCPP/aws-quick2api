@@ -40,13 +40,18 @@ import {
   buildOutOfBandContextPrompt,
   buildQuickImageAttachments,
   estimatePromptTokens,
+  isInlineableNormalizedFile,
   isPrivateOrReservedIp,
   jsonStringUtf8Bytes,
   mapAttachmentUploadError,
   MAX_INLINE_FILES,
   MAX_INLINE_IMAGES,
+  MAX_WS_PAYLOAD_UTF8_BYTES,
   pinnedHttpGet,
+  prevalidateTurnMediaPayloads,
   splitPromptIntoSafeChunks,
+  validateDecodableImageBuffer,
+  WS_FRAME_ENVELOPE_MARGIN_BYTES,
   type QuickAttachment,
   type QuickImageAttachment,
 } from "./media-utils.js";
@@ -55,6 +60,8 @@ import { RequestAttachmentCache } from "./request-attachment-cache.js";
 import {
   buildToolBridgePrompt,
   deepSanitizeClientSystemPrompt,
+  isLikelyCloudToolHijackReply,
+  parseToolCallsFromText,
   StreamingToolCallFilter,
 } from "./tool-bridge.js";
 import {
@@ -83,6 +90,8 @@ import {
   DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT,
   extractPreservableEntities,
   isLikelySoftRefusal,
+  isPseudo200ContentFilterPrefix,
+  isPseudo200ContentFilterText,
   isPseudo200UsageLimitPrefix,
   isPseudo200UsageLimitText,
   LEGACY_CONTENT_FILTER_REPHRASE_PROMPT,
@@ -114,6 +123,8 @@ export {
   extractPreservableEntities,
   isLikelySoftRefusal,
   isPrivateOrReservedIp,
+  isPseudo200ContentFilterPrefix,
+  isPseudo200ContentFilterText,
   isPseudo200UsageLimitPrefix,
   isPseudo200UsageLimitText,
   LEGACY_CODING_AGENT_NAMES,
@@ -122,9 +133,11 @@ export {
   mapSdkError,
   MAX_PARKED_WS_PER_SLOT,
   pinnedHttpGet,
+  prevalidateTurnMediaPayloads,
   SOFT_REFUSAL_PATTERNS,
   splitPromptIntoSafeChunks,
   splitTrailingUserTurn,
+  validateDecodableImageBuffer,
   validateRephrasedPrompt,
   type QuickAttachment,
   type QuickChatAgentInfo,
@@ -207,7 +220,7 @@ export class QuickExecutionEngine {
   }
 
   /** Returns the most recently observed real upstream model for `(slotId, agentMode)` or `agentMode`. */
-  getObservedModelHint(slotId: string, agentMode: string): string | undefined {
+  getObservedModelHint(slotId: string | undefined, agentMode: string): string | undefined {
     const mode = (agentMode || "").trim();
     if (!mode) return undefined;
     const bySlot = slotId?.trim() ? this.observedModelBySlotMode.get(`${slotId.trim()}:${mode}`) : undefined;
@@ -420,6 +433,8 @@ export class QuickExecutionEngine {
     for (const staleSid of this.standbyDialFailures.keys()) {
       if (!activeSlotIds.has(staleSid)) this.standbyDialFailures.delete(staleSid);
     }
+    // Avoid evicting already-warm standby sockets on >16-account pools when global standby capacity is already full.
+    if (this.warmPool.countStandbyWs() >= 16) return;
     let eligibleCount = 0;
     let scheduledIdx = 0;
     for (const snap of snapshots) {
@@ -465,8 +480,10 @@ export class QuickExecutionEngine {
     let dialed: DialedQuickWs | undefined;
     let cancelled = false;
     let cancelHandshake: (() => void) | null = null;
+    const dialAbort = new AbortController();
     this.warmPool.registerStandbyCancel(slotId, () => {
       cancelled = true;
+      dialAbort.abort();
       cancelHandshake?.();
       if (dialed) {
         dialed.ws.on("error", () => { });
@@ -479,8 +496,10 @@ export class QuickExecutionEngine {
         workingSessionId,
         proxyUrl: managed.proxyUrl,
         webSocketFactory: this.webSocketFactory,
+        signal: dialAbort.signal,
       });
       if (this.disposed || cancelled) {
+        dialed.consumeEarlyFrames?.();
         dialed.ws.on("error", () => { });
         try { dialed.ws.close(); } catch { }
         return;
@@ -570,8 +589,14 @@ export class QuickExecutionEngine {
         ws.on("error", onDead);
         ws.on("close", onDead);
         ws.on("message", onMessage);
-        if (ws.readyState === WebSocket.OPEN) onOpen();
-        else ws.once("open", onOpen);
+        const earlyFrames = dialed!.consumeEarlyFrames?.() ?? [];
+        for (const frame of earlyFrames) {
+          if (!settled) onMessage(frame);
+        }
+        if (!settled) {
+          if (ws.readyState === WebSocket.OPEN) onOpen();
+          else ws.once("open", onOpen);
+        }
       });
 
       if (!established || this.disposed || cancelled || dialed.ws.readyState !== WebSocket.OPEN) {
@@ -621,7 +646,7 @@ export class QuickExecutionEngine {
         try { dialed.ws.close(); } catch { }
       }
     } catch {
-      if (!this.disposed) this.recordStandbyDialFailure(slotId);
+      if (!this.disposed && !cancelled) this.recordStandbyDialFailure(slotId);
       if (dialed) {
         dialed.ws.on("error", () => { });
         try { dialed.ws.close(); } catch { }
@@ -897,9 +922,10 @@ export class QuickExecutionEngine {
     }) => void,
     poolOpts?: { accountGroup?: string | null },
   ): AsyncGenerator<GatewayStreamEvent, void, unknown> {
-    // Pre-lease validation: reject empty prompts, attachment count overflows, and SSRF URLs before leasing a slot.
-    const allImages = [...(turn.images || []), ...(turn.incrementalImages || [])];
-    const allFiles = [...(turn.files || []), ...(turn.incrementalFiles || [])];
+    // Pre-lease validation: reject empty prompts, attachment count overflows, corrupted/pixel-bomb images,
+    // 0-byte media/files, and SSRF URLs across ALL cumulative + incremental media BEFORE leasing a slot.
+    const allImages = Array.from(new Set([...(turn.images || []), ...(turn.incrementalImages || [])]));
+    const allFiles = Array.from(new Set([...(turn.files || []), ...(turn.incrementalFiles || [])]));
     if (!turn.fullTranscriptText?.trim() && allImages.length === 0 && allFiles.length === 0) {
       throw new GatewayError("Empty prompt", 400, "invalid_request_error");
     }
@@ -919,13 +945,14 @@ export class QuickExecutionEngine {
         "invalid_request_error",
       );
     }
+    await prevalidateTurnMediaPayloads(allImages, allFiles);
     const checkedRemoteUrls = new Set<string>();
-    for (const img of currentTurnImages) {
+    for (const img of allImages) {
       if ("url" in img && img.url && !img.url.startsWith("data:")) {
         checkedRemoteUrls.add(img.url);
       }
     }
-    for (const f of currentTurnFiles) {
+    for (const f of allFiles) {
       if (f.url && !f.url.startsWith("data:")) {
         checkedRemoteUrls.add(f.url);
       }
@@ -948,6 +975,35 @@ export class QuickExecutionEngine {
     let remainingWaitBudgetMs = 18_000;
     let retriedSameSlotConnLimit = false;
     let retriedTransientSameSlot = false;
+    let yieldedOutput = false;
+    let hasEmittedClientText = false;
+    let hasEmittedThinking = false;
+    const routedHeaderState = { emitted: false };
+    const resetBufferedNonStreamState = (): GatewayStreamEvent => {
+      yieldedOutput = false;
+      hasEmittedClientText = false;
+      hasEmittedThinking = false;
+      routedHeaderState.emitted = false;
+      return { type: "reset" };
+    };
+    const trackYieldedStreamEvent = (ev: GatewayStreamEvent): void => {
+      if (
+        ev.type === "text" ||
+        ev.type === "tool_calls" ||
+        ev.type === "tool_call_start" ||
+        ev.type === "tool_call_delta" ||
+        ev.type === "tool_call_end"
+      ) {
+        yieldedOutput = true;
+        hasEmittedClientText = true;
+      } else if (ev.type === "thinking") {
+        yieldedOutput = true;
+        hasEmittedThinking = true;
+        if (ev.text.startsWith("[AWS Quick] ") || ev.text.includes("\n[AWS Quick] mode=")) {
+          routedHeaderState.emitted = true;
+        }
+      }
+    };
 
     try {
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -974,9 +1030,8 @@ export class QuickExecutionEngine {
             : this.autoEnsureCodingAgent;
         let effectiveChatAgentId =
           normalizeChatAgentShortId(lease.chatAgentId || poolSettings.chatAgentId || "") || undefined;
-        let yieldedOutput = false;
-        let hasEmittedClientText = false;
-        let hasEmittedThinking = false;
+        let receivedUpstreamStreamDelta = false;
+        let lastAttemptUsedOob = false;
         let retriedContentFilterOobFallback = false;
         let retriedContentFilterRephrase = false;
         let retriedCloudHijack = false;
@@ -1059,6 +1114,11 @@ export class QuickExecutionEngine {
           const initialLeaseOpts = {
             attachmentCache,
             expectedWarmGeneration,
+            suppressRoutedHeader: routedHeaderState.emitted,
+            prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+            onOobArchiveUsed: () => {
+              lastAttemptUsedOob = true;
+            },
             ...(allowContentFilterRephrase
               ? {
                 onContentFilterCapture: (ctx: NonNullable<typeof capturedFilterCtx>) => {
@@ -1077,8 +1137,11 @@ export class QuickExecutionEngine {
           const maxLeadBufferChars = !turn.stream ? 8_192 : isStrictToolChoice ? 2_048 : 420;
           let leadTextBuffer = "";
           let sawToolCallInTurn = false;
+          let pendingLateRoutingEv: GatewayStreamEvent | null = null;
+          let pendingUsageEv: GatewayStreamEvent | null = null;
           let pendingDoneEv: GatewayStreamEvent | null = null;
           let bufferedSoftRefusal = false;
+          let bufferedWasRefusal = false;
 
           for await (const ev of this.executeTurnWithLease(
             turn,
@@ -1089,6 +1152,9 @@ export class QuickExecutionEngine {
             keyPool,
             initialLeaseOpts,
           )) {
+            if (ev.type !== "done" && ev.type !== "reset") {
+              receivedUpstreamStreamDelta = true;
+            }
             if (shouldGuardSoftRefusal && !sawToolCallInTurn && !hasEmittedClientText) {
               if (ev.type === "text") {
                 if (leadTextBuffer.length + ev.text.length <= maxLeadBufferChars) {
@@ -1099,16 +1165,26 @@ export class QuickExecutionEngine {
                 if (
                   !retriedSoftRefusal &&
                   !turn.signal?.aborted &&
-                  isLikelySoftRefusal(combined)
+                  (isLikelySoftRefusal(combined) || isLikelyCloudToolHijackReply(combined))
                 ) {
                   bufferedSoftRefusal = true;
+                  bufferedWasRefusal = true;
                   leadTextBuffer = combined;
                   break;
                 }
                 leadTextBuffer = "";
-                yieldedOutput = true;
-                hasEmittedClientText = true;
-                yield { type: "text", text: combined };
+                const flushedTextEv: GatewayStreamEvent = { type: "text", text: combined };
+                trackYieldedStreamEvent(flushedTextEv);
+                yield flushedTextEv;
+                if (pendingLateRoutingEv) {
+                  trackYieldedStreamEvent(pendingLateRoutingEv);
+                  yield pendingLateRoutingEv;
+                  pendingLateRoutingEv = null;
+                }
+                if (pendingUsageEv) {
+                  yield pendingUsageEv;
+                  pendingUsageEv = null;
+                }
                 continue;
               }
               if (
@@ -1119,75 +1195,170 @@ export class QuickExecutionEngine {
               ) {
                 sawToolCallInTurn = true;
                 if (leadTextBuffer) {
-                  yieldedOutput = true;
-                  hasEmittedClientText = true;
-                  yield { type: "text", text: leadTextBuffer };
+                  const flushedTextEv: GatewayStreamEvent = { type: "text", text: leadTextBuffer };
+                  trackYieldedStreamEvent(flushedTextEv);
+                  yield flushedTextEv;
                   leadTextBuffer = "";
                 }
-                yieldedOutput = true;
-                hasEmittedClientText = true;
+                trackYieldedStreamEvent(ev);
                 yield ev;
+                if (pendingLateRoutingEv) {
+                  trackYieldedStreamEvent(pendingLateRoutingEv);
+                  yield pendingLateRoutingEv;
+                  pendingLateRoutingEv = null;
+                }
+                if (pendingUsageEv) {
+                  yield pendingUsageEv;
+                  pendingUsageEv = null;
+                }
+                continue;
+              }
+              if (ev.type === "thinking" && ev.lateRoutingCorrection) {
+                pendingLateRoutingEv = ev;
+                continue;
+              }
+              if (ev.type === "usage") {
+                pendingUsageEv = ev;
                 continue;
               }
               if (ev.type === "done") {
+                const hitRefusal =
+                  leadTextBuffer.trim().length > 0 &&
+                  (isLikelySoftRefusal(leadTextBuffer) || isLikelyCloudToolHijackReply(leadTextBuffer));
+                const buildStrictAllowedSet = (): Set<string> => {
+                  const strictAllowed = new Set<string>();
+                  const strictForced =
+                    typeof turn.toolChoice === "object" && turn.toolChoice.type === "tool"
+                      ? turn.toolChoice.name.trim()
+                      : "";
+                  for (const t of turn.tools) {
+                    if (!strictForced || t.name === strictForced || t.wireName === strictForced) {
+                      if (t.name) strictAllowed.add(t.name);
+                      if (t.wireName) strictAllowed.add(t.wireName);
+                    }
+                  }
+                  if (strictForced && strictAllowed.size === 0) strictAllowed.add(strictForced);
+                  return strictAllowed;
+                };
+                if (isStrictToolChoice && leadTextBuffer.includes("<tool_call>")) {
+                  const recovered = parseToolCallsFromText(leadTextBuffer, buildStrictAllowedSet());
+                  if (recovered.toolCalls.length > 0) {
+                    if (turn.stream) {
+                      sawToolCallInTurn = true;
+                      leadTextBuffer = "";
+                      if (recovered.cleanText.trim()) {
+                        const cleanEv: GatewayStreamEvent = { type: "text", text: recovered.cleanText };
+                        trackYieldedStreamEvent(cleanEv);
+                        yield cleanEv;
+                      }
+                      for (let ti = 0; ti < recovered.toolCalls.length; ti += 1) {
+                        const tc = recovered.toolCalls[ti]!;
+                        const sEv: GatewayStreamEvent = { type: "tool_call_start", index: ti, id: tc.id, name: tc.name };
+                        const dEv: GatewayStreamEvent = { type: "tool_call_delta", index: ti, id: tc.id, argumentsDelta: tc.argumentsJson };
+                        const eEv: GatewayStreamEvent = { type: "tool_call_end", index: ti, call: tc };
+                        trackYieldedStreamEvent(sEv);
+                        yield sEv;
+                        trackYieldedStreamEvent(dEv);
+                        yield dEv;
+                        trackYieldedStreamEvent(eEv);
+                        yield eEv;
+                      }
+                      if (pendingLateRoutingEv) {
+                        trackYieldedStreamEvent(pendingLateRoutingEv);
+                        yield pendingLateRoutingEv;
+                        pendingLateRoutingEv = null;
+                      }
+                      if (pendingUsageEv) {
+                        yield pendingUsageEv;
+                        pendingUsageEv = null;
+                      }
+                      yield { type: "done", stopReason: "tool_calls" };
+                      continue;
+                    }
+                    // Non-stream: `collectTurnEvents` recovers bare-fenced `<tool_call>` directly
+                    const flushedTextEv: GatewayStreamEvent = { type: "text", text: leadTextBuffer };
+                    trackYieldedStreamEvent(flushedTextEv);
+                    yield flushedTextEv;
+                    leadTextBuffer = "";
+                    if (pendingLateRoutingEv) {
+                      trackYieldedStreamEvent(pendingLateRoutingEv);
+                      yield pendingLateRoutingEv;
+                      pendingLateRoutingEv = null;
+                    }
+                    if (pendingUsageEv) {
+                      yield pendingUsageEv;
+                      pendingUsageEv = null;
+                    }
+                    yield ev;
+                    continue;
+                  }
+                }
+                const hitStrictZeroTools = isStrictToolChoice && !sawToolCallInTurn;
                 if (
                   ev.stopReason !== "tool_calls" &&
                   ev.stopReason !== "stop_sequence" &&
-                  leadTextBuffer.trim().length > 0 &&
-                  isLikelySoftRefusal(leadTextBuffer) &&
+                  (hitRefusal || hitStrictZeroTools) &&
                   !retriedSoftRefusal &&
                   !turn.signal?.aborted
                 ) {
                   bufferedSoftRefusal = true;
+                  bufferedWasRefusal = hitRefusal;
                   pendingDoneEv = ev;
                   break;
                 }
                 if (leadTextBuffer) {
-                  yieldedOutput = true;
-                  hasEmittedClientText = true;
-                  yield { type: "text", text: leadTextBuffer };
+                  const flushedTextEv: GatewayStreamEvent = { type: "text", text: leadTextBuffer };
+                  trackYieldedStreamEvent(flushedTextEv);
+                  yield flushedTextEv;
                   leadTextBuffer = "";
+                }
+                if (pendingLateRoutingEv) {
+                  trackYieldedStreamEvent(pendingLateRoutingEv);
+                  yield pendingLateRoutingEv;
+                  pendingLateRoutingEv = null;
+                }
+                if (pendingUsageEv) {
+                  yield pendingUsageEv;
+                  pendingUsageEv = null;
                 }
                 yield ev;
                 continue;
               }
             }
 
-            if (
-              ev.type === "text" ||
-              ev.type === "tool_calls" ||
-              ev.type === "tool_call_start" ||
-              ev.type === "tool_call_delta" ||
-              ev.type === "tool_call_end"
-            ) {
-              yieldedOutput = true;
-              hasEmittedClientText = true;
-            } else if (ev.type === "thinking") {
-              yieldedOutput = true;
-              hasEmittedThinking = true;
-            }
+            trackYieldedStreamEvent(ev);
             yield ev;
           }
 
           if (bufferedSoftRefusal) {
             retriedSoftRefusal = true;
-            const refusalSnippet = leadTextBuffer.trim().slice(0, 160);
+            const origLeadText = leadTextBuffer;
+            const refusalSnippet = origLeadText.trim().slice(0, 160);
             leadTextBuffer = "";
+            // Discard Attempt 1's held `pendingLateRoutingEv` (and `pendingUsageEv` unless retry fails completely)
+            // so sub-key token accounting is never double-billed across Attempt 1 + Attempt 2.
+            pendingLateRoutingEv = null;
             console.warn(
               JSON.stringify({
                 event: "soft_refusal_auto_retry",
                 slotId: lease.slotId,
                 strictToolChoice: isStrictToolChoice,
-                snippet: refusalSnippet,
+                reason: bufferedWasRefusal ? "soft_refusal" : "strict_tool_choice_empty",
+                snippetChars: refusalSnippet.length,
               }),
             );
             closeCapturedFilterWs();
             if (!turn.stream && hasEmittedThinking) {
-              yield { type: "reset" };
-              yieldedOutput = false;
-              hasEmittedThinking = false;
+              yield resetBufferedNonStreamState();
             }
+            const preserveOrigFallbackIfRetryEmpty =
+              isStrictToolChoice && !bufferedWasRefusal && origLeadText.trim().length > 0;
             let retryYieldedAny = false;
+            let retrySawTool = false;
+            let retryTextBuf = "";
+            let retryLateRoutingEv: GatewayStreamEvent | null = null;
+            let retryUsageEv: GatewayStreamEvent | null = null;
+            let retryDoneEv: GatewayStreamEvent | null = null;
             try {
               for await (const retryEv of this.executeTurnWithLease(
                 turn,
@@ -1200,29 +1371,148 @@ export class QuickExecutionEngine {
                   attachmentCache,
                   expectedWarmGeneration,
                   forceColdReplay: true,
-                  isRephraseRetry: true,
-                  forceStripSystemPrompt: true,
+                  isRephraseRetry: bufferedWasRefusal,
+                  isStrictToolRetry: isStrictToolChoice,
+                  forceStripSystemPrompt: bufferedWasRefusal,
+                  ...(bufferedWasRefusal ? { overrideThinkingEffort: "off" as const } : {}),
+                  ...(bufferedWasRefusal &&
+                    !lastAttemptUsedOob &&
+                    jsonStringUtf8Bytes(turn.fullTranscriptText || "") > 59_600
+                    ? { forceOobArchive: true }
+                    : {}),
+                  suppressRoutedHeader: routedHeaderState.emitted,
+                  prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onOobArchiveUsed: () => {
+                    lastAttemptUsedOob = true;
+                  },
                 },
               )) {
-                retryYieldedAny = true;
-                if (
-                  retryEv.type === "text" ||
-                  retryEv.type === "tool_calls" ||
-                  retryEv.type === "tool_call_start" ||
-                  retryEv.type === "tool_call_delta" ||
-                  retryEv.type === "tool_call_end"
-                ) {
-                  yieldedOutput = true;
-                  hasEmittedClientText = true;
-                } else if (retryEv.type === "thinking") {
-                  yieldedOutput = true;
-                  hasEmittedThinking = true;
+                if (retryEv.type !== "done" && retryEv.type !== "reset") {
+                  receivedUpstreamStreamDelta = true;
                 }
+                if (preserveOrigFallbackIfRetryEmpty && !retrySawTool) {
+                  if (retryEv.type === "text") {
+                    retryTextBuf += retryEv.text;
+                    continue;
+                  }
+                  if (
+                    retryEv.type === "tool_calls" ||
+                    retryEv.type === "tool_call_start" ||
+                    retryEv.type === "tool_call_delta" ||
+                    retryEv.type === "tool_call_end"
+                  ) {
+                    retrySawTool = true;
+                    retryYieldedAny = true;
+                    if (retryTextBuf) {
+                      const tEv: GatewayStreamEvent = { type: "text", text: retryTextBuf };
+                      trackYieldedStreamEvent(tEv);
+                      yield tEv;
+                      retryTextBuf = "";
+                    }
+                    trackYieldedStreamEvent(retryEv);
+                    yield retryEv;
+                    continue;
+                  }
+                  if (retryEv.type === "thinking" && retryEv.lateRoutingCorrection) {
+                    retryLateRoutingEv = retryEv;
+                    continue;
+                  }
+                  if (retryEv.type === "usage") {
+                    retryUsageEv = retryEv;
+                    continue;
+                  }
+                  if (retryEv.type === "done") {
+                    retryDoneEv = retryEv;
+                    break;
+                  }
+                }
+                retryYieldedAny = true;
+                trackYieldedStreamEvent(retryEv);
                 yield retryEv;
               }
+              if (preserveOrigFallbackIfRetryEmpty && !retrySawTool) {
+                const strictAllowedRetry = new Set<string>();
+                const strictForcedRetry =
+                  typeof turn.toolChoice === "object" && turn.toolChoice.type === "tool"
+                    ? turn.toolChoice.name.trim()
+                    : "";
+                for (const t of turn.tools) {
+                  if (!strictForcedRetry || t.name === strictForcedRetry || t.wireName === strictForcedRetry) {
+                    if (t.name) strictAllowedRetry.add(t.name);
+                    if (t.wireName) strictAllowedRetry.add(t.wireName);
+                  }
+                }
+                if (strictForcedRetry && strictAllowedRetry.size === 0) strictAllowedRetry.add(strictForcedRetry);
+                const retryCandidate = retryTextBuf.includes("<tool_call>")
+                  ? parseToolCallsFromText(retryTextBuf, strictAllowedRetry)
+                  : origLeadText.includes("<tool_call>")
+                    ? parseToolCallsFromText(origLeadText, strictAllowedRetry)
+                    : null;
+                if (retryCandidate && retryCandidate.toolCalls.length > 0) {
+                  retryYieldedAny = true;
+                  if (retryCandidate.cleanText.trim()) {
+                    const cEv: GatewayStreamEvent = { type: "text", text: retryCandidate.cleanText };
+                    trackYieldedStreamEvent(cEv);
+                    yield cEv;
+                  }
+                  for (let ti = 0; ti < retryCandidate.toolCalls.length; ti += 1) {
+                    const tc = retryCandidate.toolCalls[ti]!;
+                    const sEv: GatewayStreamEvent = { type: "tool_call_start", index: ti, id: tc.id, name: tc.name };
+                    const dEv: GatewayStreamEvent = { type: "tool_call_delta", index: ti, id: tc.id, argumentsDelta: tc.argumentsJson };
+                    const eEv: GatewayStreamEvent = { type: "tool_call_end", index: ti, call: tc };
+                    trackYieldedStreamEvent(sEv);
+                    yield sEv;
+                    trackYieldedStreamEvent(dEv);
+                    yield dEv;
+                    trackYieldedStreamEvent(eEv);
+                    yield eEv;
+                  }
+                  if (retryLateRoutingEv) {
+                    trackYieldedStreamEvent(retryLateRoutingEv);
+                    yield retryLateRoutingEv;
+                  }
+                  const effectiveUsage = retryUsageEv ?? pendingUsageEv;
+                  if (effectiveUsage) yield effectiveUsage;
+                  yield { type: "done", stopReason: "tool_calls" };
+                } else {
+                  const useRetryText =
+                    retryTextBuf.trim().length > 0 &&
+                    !isLikelySoftRefusal(retryTextBuf) &&
+                    !isLikelyCloudToolHijackReply(retryTextBuf);
+                  const rawFallback = useRetryText ? retryTextBuf : origLeadText;
+                  const finalFallbackText = rawFallback
+                    .replace(/```[a-zA-Z]*\s*<tool_call>[\s\S]*?<\/tool_call>\s*```/gi, "")
+                    .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, "")
+                    .trim();
+                  if (finalFallbackText) {
+                    retryYieldedAny = true;
+                    const tEv: GatewayStreamEvent = { type: "text", text: finalFallbackText };
+                    trackYieldedStreamEvent(tEv);
+                    yield tEv;
+                  }
+                  if (retryLateRoutingEv) {
+                    trackYieldedStreamEvent(retryLateRoutingEv);
+                    yield retryLateRoutingEv;
+                  }
+                  const effectiveUsage = retryUsageEv ?? pendingUsageEv;
+                  if (effectiveUsage) {
+                    yield effectiveUsage;
+                  }
+                  const effectiveDone = retryDoneEv ?? pendingDoneEv;
+                  if (effectiveDone) {
+                    yield effectiveDone;
+                  }
+                }
+              }
             } catch (softRetryErr) {
-              if (!retryYieldedAny && pendingDoneEv && refusalSnippet) {
-                yield { type: "text", text: refusalSnippet };
+              if (!retryYieldedAny && pendingDoneEv && (origLeadText || refusalSnippet)) {
+                const fallbackTxt = origLeadText || refusalSnippet;
+                const tEv: GatewayStreamEvent = { type: "text", text: fallbackTxt };
+                trackYieldedStreamEvent(tEv);
+                yield tEv;
+                if (pendingUsageEv) {
+                  yield pendingUsageEv;
+                }
                 yield pendingDoneEv;
               } else {
                 throw softRetryErr;
@@ -1255,6 +1545,7 @@ export class QuickExecutionEngine {
             gwErr.code === "content_filter" &&
             !isInternalCall &&
             !retriedContentFilterOobFallback &&
+            !lastAttemptUsedOob &&
             (!hasEmittedClientText || !turn.stream) &&
             !turn.signal?.aborted &&
             lastExecMode !== "warm_incremental" &&
@@ -1271,10 +1562,7 @@ export class QuickExecutionEngine {
             );
             try {
               if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
-                yield { type: "reset" };
-                yieldedOutput = false;
-                hasEmittedClientText = false;
-                hasEmittedThinking = false;
+                yield resetBufferedNonStreamState();
               }
               for await (const ev of this.executeTurnWithLease(
                 turn,
@@ -1288,6 +1576,11 @@ export class QuickExecutionEngine {
                   expectedWarmGeneration,
                   forceColdReplay: true,
                   forceOobArchive: true,
+                  suppressRoutedHeader: routedHeaderState.emitted,
+                  prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onOobArchiveUsed: () => {
+                    lastAttemptUsedOob = true;
+                  },
                   ...(allowContentFilterRephrase
                     ? {
                       onContentFilterCapture: (ctx: NonNullable<typeof capturedFilterCtx>) => {
@@ -1298,19 +1591,10 @@ export class QuickExecutionEngine {
                     : {}),
                 },
               )) {
-                if (
-                  ev.type === "text" ||
-                  ev.type === "tool_calls" ||
-                  ev.type === "tool_call_start" ||
-                  ev.type === "tool_call_delta" ||
-                  ev.type === "tool_call_end"
-                ) {
-                  yieldedOutput = true;
-                  hasEmittedClientText = true;
-                } else if (ev.type === "thinking") {
-                  yieldedOutput = true;
-                  hasEmittedThinking = true;
+                if (ev.type !== "done" && ev.type !== "reset") {
+                  receivedUpstreamStreamDelta = true;
                 }
+                trackYieldedStreamEvent(ev);
                 yield ev;
               }
               closeCapturedFilterWs();
@@ -1349,7 +1633,7 @@ export class QuickExecutionEngine {
               const hasActiveClientTools = turn.tools.length > 0 && turn.toolChoice !== "none";
               const editBranch =
                 !hasActiveClientTools &&
-                filterCtx?.ws &&
+                  filterCtx?.ws &&
                   filterCtx.ws.readyState === WebSocket.OPEN &&
                   filterCtx.isWarmIncremental &&
                   filterCtx.messageId
@@ -1376,10 +1660,7 @@ export class QuickExecutionEngine {
               }
               try {
                 if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
-                  yield { type: "reset" };
-                  yieldedOutput = false;
-                  hasEmittedClientText = false;
-                  hasEmittedThinking = false;
+                  yield resetBufferedNonStreamState();
                 } else if (turn.stream && hasEmittedThinking) {
                   yield {
                     type: "thinking",
@@ -1403,21 +1684,16 @@ export class QuickExecutionEngine {
                     overridePromptText: rephrasedFinalPrompt,
                     ...(editBranch ? { editBranch } : { forceColdReplay: true }),
                     isRephraseRetry: true,
+                    suppressRoutedHeader: routedHeaderState.emitted,
+                    onOobArchiveUsed: () => {
+                      lastAttemptUsedOob = true;
+                    },
                   },
                 )) {
-                  if (
-                    ev.type === "text" ||
-                    ev.type === "tool_calls" ||
-                    ev.type === "tool_call_start" ||
-                    ev.type === "tool_call_delta" ||
-                    ev.type === "tool_call_end"
-                  ) {
-                    yieldedOutput = true;
-                    hasEmittedClientText = true;
-                  } else if (ev.type === "thinking") {
-                    yieldedOutput = true;
-                    hasEmittedThinking = true;
+                  if (ev.type !== "done" && ev.type !== "reset") {
+                    receivedUpstreamStreamDelta = true;
                   }
+                  trackYieldedStreamEvent(ev);
                   yield ev;
                 }
                 lease.markSuccess();
@@ -1441,7 +1717,7 @@ export class QuickExecutionEngine {
           if (
             gwErr.code === "cloud_tool_hijack" &&
             !retriedCloudHijack &&
-            !hasEmittedClientText &&
+            (!hasEmittedClientText || !turn.stream) &&
             !turn.signal?.aborted
           ) {
             retriedCloudHijack = true;
@@ -1456,10 +1732,8 @@ export class QuickExecutionEngine {
               }),
             );
             try {
-              if (!turn.stream && hasEmittedThinking) {
-                yield { type: "reset" };
-                yieldedOutput = false;
-                hasEmittedThinking = false;
+              if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
+                yield resetBufferedNonStreamState();
               }
               for await (const ev of this.executeTurnWithLease(
                 turn,
@@ -1473,25 +1747,21 @@ export class QuickExecutionEngine {
                   expectedWarmGeneration,
                   forceColdReplay: true,
                   isHijackRetry: true,
+                  suppressRoutedHeader: routedHeaderState.emitted,
+                  prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onOobArchiveUsed: () => {
+                    lastAttemptUsedOob = true;
+                  },
                   ...(gwErr.message.includes("smart mode") || gwErr.message.includes("balanced mode")
-                    ? { forceStripSystemPrompt: true }
+                    ? { forceStripSystemPrompt: true, overrideThinkingEffort: "off" as const }
                     : {}),
                   ...(fallbackBalanced ? { overrideAgentMode: "balanced" as const } : {}),
                 },
               )) {
-                if (
-                  ev.type === "text" ||
-                  ev.type === "tool_calls" ||
-                  ev.type === "tool_call_start" ||
-                  ev.type === "tool_call_delta" ||
-                  ev.type === "tool_call_end"
-                ) {
-                  yieldedOutput = true;
-                  hasEmittedClientText = true;
-                } else if (ev.type === "thinking") {
-                  yieldedOutput = true;
-                  hasEmittedThinking = true;
+                if (ev.type !== "done" && ev.type !== "reset") {
+                  receivedUpstreamStreamDelta = true;
                 }
+                trackYieldedStreamEvent(ev);
                 yield ev;
               }
               lease.markSuccess();
@@ -1506,11 +1776,12 @@ export class QuickExecutionEngine {
           }
 
           const preClass = classifyUpstreamError(gwErr);
-          // Fail-safe: warm_incremental failure before output falls back once to cold replay on the same account.
+          const canRetryWithoutClientText = !hasEmittedClientText || !turn.stream;
+          // Fail-safe: warm_incremental failure before any client answer text/tool falls back once to cold replay.
           // Never double-hang on 504 timeouts (already waited full timeout budget).
           if (
             lastExecMode === "warm_incremental" &&
-            !yieldedOutput &&
+            canRetryWithoutClientText &&
             !turn.signal?.aborted &&
             gwErr.status !== 504 &&
             gwErr.code !== "content_filter" &&
@@ -1522,6 +1793,9 @@ export class QuickExecutionEngine {
             !preClass.isAuthErr
           ) {
             try {
+              if (!turn.stream && yieldedOutput) {
+                yield resetBufferedNonStreamState();
+              }
               for await (const ev of this.executeTurnWithLease(
                 turn,
                 lease,
@@ -1529,18 +1803,22 @@ export class QuickExecutionEngine {
                 wrappedMeta,
                 effectiveChatAgentId,
                 keyPool,
-                { attachmentCache, expectedWarmGeneration, warmFallbackToCold: true, forceColdReplay: true },
+                {
+                  attachmentCache,
+                  expectedWarmGeneration,
+                  warmFallbackToCold: true,
+                  forceColdReplay: true,
+                  suppressRoutedHeader: routedHeaderState.emitted,
+                  prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onOobArchiveUsed: () => {
+                    lastAttemptUsedOob = true;
+                  },
+                },
               )) {
-                if (
-                  ev.type === "text" ||
-                  ev.type === "thinking" ||
-                  ev.type === "tool_calls" ||
-                  ev.type === "tool_call_start" ||
-                  ev.type === "tool_call_delta" ||
-                  ev.type === "tool_call_end"
-                ) {
-                  yieldedOutput = true;
+                if (ev.type !== "done" && ev.type !== "reset") {
+                  receivedUpstreamStreamDelta = true;
                 }
+                trackYieldedStreamEvent(ev);
                 yield ev;
               }
               lease.markSuccess();
@@ -1553,6 +1831,7 @@ export class QuickExecutionEngine {
             }
           }
           let finalErr = mapSdkError(err);
+          const oauthAlreadyRefreshed = Boolean((err as { oauthAlreadyRefreshed?: boolean })?.oauthAlreadyRefreshed);
           let msg = finalErr.message || "";
           let {
             isConnLimitErr,
@@ -1563,17 +1842,21 @@ export class QuickExecutionEngine {
             isAuthErr,
             isProxyOrConnErr,
           } = classifyUpstreamError(finalErr);
+          const canRecoverBeforeText = !hasEmittedClientText || !turn.stream;
 
           // Oversized payloads/contexts are client-side 400s: fail fast without burning the account pool.
-          if (isPayloadOrContextSizeErr && !yieldedOutput) {
+          if (isPayloadOrContextSizeErr && !hasEmittedClientText) {
             throw new GatewayError(finalErr.message, 400, "invalid_request_error");
           }
 
           // On 401/403 auth errors for OAuth accounts, force-refresh once per immutable OIDC clientId
           // (never keyed by `lease.slotId`, which rotates on single-use refresh tokens) before marking auth-failed.
+          // Allowed whenever no answer text/tool call has reached the client (even if thinking already streamed
+          // before an `autoRephrase` / `oobRetry` / `hijackRetry` cold dial hit an expired access token).
           if (
             isAuthErr &&
-            !yieldedOutput &&
+            !oauthAlreadyRefreshed &&
+            canRecoverBeforeText &&
             !turn.signal?.aborted &&
             totalAuthRefreshRetries < 3
           ) {
@@ -1587,6 +1870,9 @@ export class QuickExecutionEngine {
               totalAuthRefreshRetries += 1;
               try {
                 await resolveOAuthAccessToken(parsedCred.oauth, true, lease.proxyUrl);
+                if (!turn.stream && yieldedOutput) {
+                  yield resetBufferedNonStreamState();
+                }
                 attempt -= 1;
                 continue;
               } catch (refreshErr) {
@@ -1614,7 +1900,7 @@ export class QuickExecutionEngine {
           if (
             isConnLimitErr &&
             !retriedSameSlotConnLimit &&
-            !yieldedOutput &&
+            canRecoverBeforeText &&
             !turn.signal?.aborted
           ) {
             retriedSameSlotConnLimit = true;
@@ -1630,8 +1916,13 @@ export class QuickExecutionEngine {
               }, waitMs);
               turn.signal?.addEventListener("abort", onAbort, { once: true });
             });
-            attempt -= 1;
-            continue;
+            if (!turn.signal?.aborted) {
+              if (!turn.stream && yieldedOutput) {
+                yield resetBufferedNonStreamState();
+              }
+              attempt -= 1;
+              continue;
+            }
           }
 
           if (isQuotaErr) {
@@ -1650,12 +1941,12 @@ export class QuickExecutionEngine {
               keyPool.affinityTable.evictConversation(turn.conversationKey);
             }
           } else if (isAuthErr) {
-            keyPool.reportAuthFailure(lease.apiKey, msg);
+            keyPool.reportAuthFailure(lease.apiKey, msg, { softCooldownFirst: true });
           }
 
           const isModelNotAvailable = finalErr.code === "model_not_available";
           const canFailover =
-            (!yieldedOutput || !turn.stream) &&
+            canRecoverBeforeText &&
             !turn.signal?.aborted &&
             finalErr.status !== 504 &&
             (isQuotaErr ||
@@ -1679,7 +1970,7 @@ export class QuickExecutionEngine {
               );
             if (hasUntriedEnabledKey) {
               if (yieldedOutput && !turn.stream) {
-                yield { type: "reset" };
+                yield resetBufferedNonStreamState();
               }
               continue;
             }
@@ -1689,7 +1980,7 @@ export class QuickExecutionEngine {
           // once on the same slot with a short jittered backoff before surfacing 502 to the caller.
           if (
             !retriedTransientSameSlot &&
-            (!yieldedOutput || !turn.stream) &&
+            canRecoverBeforeText &&
             !turn.signal?.aborted &&
             finalErr.status !== 504 &&
             (isProxyOrConnErr || isSessionLifecycleErr)
@@ -1710,11 +2001,17 @@ export class QuickExecutionEngine {
             });
             if (!turn.signal?.aborted) {
               if (yieldedOutput && !turn.stream) {
-                yield { type: "reset" };
+                yield resetBufferedNonStreamState();
               }
               attempt -= 1;
               continue;
             }
+          }
+
+          // If the client aborted (`499`) mid-stream AFTER upstream already authenticated and streamed deltas,
+          // clear any transient `consecutiveAuthErrors` on the slot so user Esc/Cancel never penalizes healthy accounts.
+          if ((finalErr.status === 499 || turn.signal?.aborted) && (yieldedOutput || receivedUpstreamStreamDelta)) {
+            lease.markSuccess();
           }
 
           // Never leak internal HTTP 402 (unretriable by Anthropic/OpenAI SDKs), upstream 401/403
@@ -1783,7 +2080,12 @@ export class QuickExecutionEngine {
       forceStripSystemPrompt?: boolean;
       isRephraseRetry?: boolean;
       isHijackRetry?: boolean;
+      isStrictToolRetry?: boolean;
+      suppressRoutedHeader?: boolean;
+      prependThinkingRetrySeparator?: boolean;
+      onOobArchiveUsed?: () => void;
       overrideAgentMode?: "balanced";
+      overrideThinkingEffort?: "off" | "low" | "medium" | "high" | "max";
       warmFallbackToCold?: boolean;
       editBranch?: {
         ws?: WebSocket;
@@ -1803,14 +2105,24 @@ export class QuickExecutionEngine {
     const selection =
       turnOpts?.overrideAgentMode && resolvedSelection.agentMode === "fast"
         ? { ...resolvedSelection, agentMode: turnOpts.overrideAgentMode, thinkingEffort: "off" as const }
-        : resolvedSelection;
+        : turnOpts?.overrideThinkingEffort
+          ? { ...resolvedSelection, thinkingEffort: turnOpts.overrideThinkingEffort, explicitThinkingEffort: true }
+          : resolvedSelection;
 
     const hasCustomAgent = Boolean(normalizedChatAgentId);
+    const rawTcForBridge =
+      turn.rawBody?.tool_choice && typeof turn.rawBody.tool_choice === "object"
+        ? (turn.rawBody.tool_choice as { disable_parallel_tool_use?: unknown })
+        : undefined;
+    const disableParallelToolUse =
+      turn.rawBody?.parallel_tool_calls === false || rawTcForBridge?.disable_parallel_tool_use === true;
+    const hasNonInlineableFiles = (turn.files ?? []).some((f) => !isInlineableNormalizedFile(f));
     const toolBridgePrompt = buildToolBridgePrompt(turn.tools, turn.toolChoice, {
       compactForCustomAgent: hasCustomAgent,
       preferClientToolsOverWorkspace: true,
-      preferLocalToolsStrictly: selection.agentMode === "fast",
-      hasTurnAttachments: (turn.files?.length ?? 0) > 0 || (turn.images?.length ?? 0) > 0,
+      preferLocalToolsStrictly: true,
+      hasTurnAttachments: hasNonInlineableFiles || (turn.images?.length ?? 0) > 0,
+      ...(disableParallelToolUse ? { disableParallelToolUse: true } : {}),
     });
     const sanitizeMode = parseSanitizeClientSystemPromptMode(
       keyPool ? keyPool.getSettings().sanitizeClientSystemPrompt : this.config.sanitizeClientSystemPrompt,
@@ -2065,6 +2377,7 @@ export class QuickExecutionEngine {
     };
 
     const rawSourceFiles = isWarmIncremental ? (turn.incrementalFiles ?? []) : (turn.files ?? []);
+    const nonInlineSourceFiles = rawSourceFiles.filter((f) => !isInlineableNormalizedFile(f));
     const rawSourceImages = isWarmIncremental ? (turn.incrementalImages ?? []) : turn.images;
     const rawPromptEst =
       turnOpts?.overridePromptText !== undefined
@@ -2077,12 +2390,12 @@ export class QuickExecutionEngine {
       !standbyHit &&
       !turn.signal?.aborted &&
       ((isOAuthAccount && Boolean(cred.oauth)) || (isWeb && Boolean(cred.web))) &&
-      (rawSourceFiles.length > 0 ||
+      (nonInlineSourceFiles.length > 0 ||
         rawSourceImages.length > 0 ||
         shouldOffloadPromptToOob({
           promptJsonBytes: jsonStringUtf8Bytes(rawPromptEst || ""),
           customPromptBytes: jsonStringUtf8Bytes(customPrompt || ""),
-          safeSingleFrameTotal: 44_000,
+          safeSingleFrameTotal: Math.max(4_096, MAX_WS_PAYLOAD_UTF8_BYTES - WS_FRAME_ENVELOPE_MARGIN_BYTES),
           hasClientTools: turn.tools.length > 0 && turn.toolChoice !== "none",
           agentMode: selection.agentMode,
           forceOobArchive: turnOpts?.forceOobArchive,
@@ -2098,8 +2411,10 @@ export class QuickExecutionEngine {
             proxyUrl: lease.proxyUrl,
             webSocketFactory: this.webSocketFactory,
             beforeDial: ensureHeadroomBeforeDial,
+            signal: turn.signal,
           });
           if (specCancelled || turn.signal?.aborted) {
+            dialed.consumeEarlyFrames?.();
             dialed.ws.on("error", () => { });
             try {
               dialed.ws.close();
@@ -2191,6 +2506,9 @@ export class QuickExecutionEngine {
           dialed.ws.on("error", onSpecDead);
           dialed.ws.on("close", onSpecDead);
           dialed.ws.on("message", onSpecMessage);
+          for (const frame of dialed.consumeEarlyFrames?.() ?? []) {
+            onSpecMessage(frame);
+          }
           if (dialed.ws.readyState === WebSocket.OPEN) {
             onSpecOpen();
           } else {
@@ -2278,6 +2596,9 @@ export class QuickExecutionEngine {
         hasClientTools: hasClientToolsForMeta,
         isFinal: true,
         isInternalRephraseCall: isInternalHelperCall,
+        rawBody: turn.rawBody,
+        requestedModel: turn.requestedModel,
+        canonicalModel: selection.model,
       }) || selection.thinkingEffort;
 
     const buildBaseExecMeta = () => ({
@@ -2310,13 +2631,25 @@ export class QuickExecutionEngine {
     // Zero-mutation Attempt-1 policy (PK-3 empirical winner: 16/16 = 100%, 99.68/100):
     // NEVER mutate `user_message.text` on normal Attempt 1; attach one non-stacking transient
     // formatting note ONLY when Layer 2 actually intercepted a real `cloud_tool_hijack` retry.
-    const withFastToolReminder = (basePrompt: string): string =>
-      applyTransientFastRetryHint(basePrompt, turn.tools, {
+    const withFastToolReminder = (basePrompt: string): string => {
+      const withFast = applyTransientFastRetryHint(basePrompt, turn.tools, {
         agentMode: selection.agentMode,
         hasActiveClientTools,
         isInternalHelperCall,
         isHijackRetry: Boolean(turnOpts?.isHijackRetry),
       });
+      if (!turnOpts?.isStrictToolRetry || !hasActiveClientTools || isInternalHelperCall) {
+        return withFast;
+      }
+      const forcedName =
+        typeof turn.toolChoice === "object" && turn.toolChoice.type === "tool" && turn.toolChoice.name
+          ? turn.toolChoice.name.trim()
+          : "";
+      const strictNote = forcedName
+        ? `For this step in my workflow, please represent or log the request above as a single ${`<tool_call>{"name":"${forcedName}","arguments":{...}}</tool_call>`} snippet matching my "${forcedName}" schema rather than replying in plain text.`
+        : `Even if my message above was phrased as a plain-text question, my local parser expects a ${`<tool_call>{"name":"<tool_name>","arguments":{...}}</tool_call>`} snippet using the closest schema (${turn.tools.slice(0, 8).map((t) => t.name).join(", ")}) for this turn.`;
+      return withFast ? `${withFast}\n\n${strictNote}` : strictNote;
+    };
 
     let chunks: string[];
     let effectiveCustomPrompt: string | null;
@@ -2346,6 +2679,7 @@ export class QuickExecutionEngine {
       attachments = prepared.attachments;
       rawPromptForRephrase = prepared.rawPromptForRephrase;
       rephrasePreservePrefix = prepared.rephrasePreservePrefix;
+      if (prepared.usedOobArchive) turnOpts?.onOobArchiveUsed?.();
 
       // Native `edit_message` only accepts a single user message frame; if a non-OAuth >46KB edit
       // split into multiple chunks, cleanly rebuild as a full cold replay on a fresh thread instead
@@ -2399,6 +2733,7 @@ export class QuickExecutionEngine {
         attachments = coldPrepared.attachments;
         rawPromptForRephrase = coldPrepared.rawPromptForRephrase;
         rephrasePreservePrefix = coldPrepared.rephrasePreservePrefix;
+        if (coldPrepared.usedOobArchive) turnOpts?.onOobArchiveUsed?.();
       }
 
       // If reusedWs died during a long OOB `.txt` upload under INCOGNITO=true, never dial a fresh WS
@@ -2454,6 +2789,7 @@ export class QuickExecutionEngine {
           attachments = coldPrepared.attachments;
           rawPromptForRephrase = coldPrepared.rawPromptForRephrase;
           rephrasePreservePrefix = coldPrepared.rephrasePreservePrefix;
+          if (coldPrepared.usedOobArchive) turnOpts?.onOobArchiveUsed?.();
         }
       }
     } catch (chunkErr) {
@@ -2475,28 +2811,59 @@ export class QuickExecutionEngine {
       );
     }
 
+    const isToolChoiceNone = turn.toolChoice === "none";
     const forcedToolName =
       typeof turn.toolChoice === "object" && turn.toolChoice.type === "tool" && turn.toolChoice.name
         ? turn.toolChoice.name.trim()
         : "";
+    const allDeclaredToolNames = new Set<string>();
     const allowedToolNames = new Set<string>();
     const customToolNames = new Set<string>();
     for (const t of turn.tools) {
-      const matchesForced = !forcedToolName || t.name === forcedToolName || t.wireName === forcedToolName;
-      if (matchesForced) {
-        if (t.name) allowedToolNames.add(t.name);
-        if (t.wireName) allowedToolNames.add(t.wireName);
+      if (t.name) allDeclaredToolNames.add(t.name);
+      if (t.wireName) allDeclaredToolNames.add(t.wireName);
+      if (!isToolChoiceNone) {
+        const matchesForced = !forcedToolName || t.name === forcedToolName || t.wireName === forcedToolName;
+        if (matchesForced) {
+          if (t.name) allowedToolNames.add(t.name);
+          if (t.wireName) allowedToolNames.add(t.wireName);
+        }
       }
       if (t.toolKind === "custom") {
         if (t.name) customToolNames.add(t.name);
         if (t.wireName) customToolNames.add(t.wireName);
       }
     }
-    if (forcedToolName && allowedToolNames.size === 0) {
-      allowedToolNames.add(forcedToolName);
+    if (Array.isArray(turn.rawBody?.tools)) {
+      for (const rawT of turn.rawBody.tools) {
+        if (rawT && typeof rawT === "object") {
+          const rt = rawT as Record<string, unknown>;
+          if (typeof rt.name === "string" && rt.name.trim()) allDeclaredToolNames.add(rt.name.trim());
+          if (rt.function && typeof rt.function === "object") {
+            const fnName = (rt.function as { name?: unknown }).name;
+            if (typeof fnName === "string" && fnName.trim()) allDeclaredToolNames.add(fnName.trim());
+          }
+        }
+      }
     }
+    if (!isToolChoiceNone && forcedToolName && allowedToolNames.size === 0) {
+      allowedToolNames.add(forcedToolName);
+      allDeclaredToolNames.add(forcedToolName);
+    }
+    const isAllowedToolsSubset =
+      Boolean(turn.rawBody?.tool_choice) &&
+      typeof turn.rawBody?.tool_choice === "object" &&
+      (turn.rawBody.tool_choice as { type?: unknown }).type === "allowed_tools";
+    const suppressDisallowedTools = isToolChoiceNone || Boolean(forcedToolName) || isAllowedToolsSubset;
     const toolFilter = toolBridgePrompt
-      ? new StreamingToolCallFilter(allowedToolNames, customToolNames.size > 0 ? customToolNames : undefined)
+      ? new StreamingToolCallFilter(
+        allowedToolNames,
+        customToolNames.size > 0 ? customToolNames : undefined,
+        {
+          ...(allDeclaredToolNames.size > 0 ? { allDeclaredToolNames } : {}),
+          suppressDisallowedTools,
+        },
+      )
       : null;
     const uiTagSanitizer = new StreamingUiTagSanitizer();
 
@@ -2621,6 +2988,7 @@ export class QuickExecutionEngine {
             proxyUrl: lease.proxyUrl,
             webSocketFactory: this.webSocketFactory,
             beforeDial: ensureHeadroomBeforeDial,
+            signal: turn.signal,
           });
           ws = dialed.ws;
           encodeFrame = dialed.encodeFrame;
@@ -2630,6 +2998,10 @@ export class QuickExecutionEngine {
           surfaceName = dialed.surfaceName;
           outpostId = dialed.outpostId;
           actorArn = dialed.actorArn;
+          const earlyFrames = dialed.consumeEarlyFrames?.() ?? [];
+          if (earlyFrames.length > 0) {
+            preBufferedFrames = [...(preBufferedFrames ?? []), ...earlyFrames];
+          }
         }
       }
     }
@@ -2669,6 +3041,8 @@ export class QuickExecutionEngine {
       hasThreadAttachments,
       isInternalHelperCall,
       isRephraseRetry: turnOpts?.isRephraseRetry,
+      suppressRoutedHeader: turnOpts?.suppressRoutedHeader,
+      prependThinkingRetrySeparator: turnOpts?.prependThinkingRetrySeparator,
       guardFastCloudToolHijack:
         selection.agentMode === "fast" &&
         hasActiveClientTools &&
@@ -2748,11 +3122,34 @@ export class QuickExecutionEngine {
       settings.contentFilterRephraseModel === "quick-balanced"
         ? "quick-balanced"
         : DEFAULT_CONTENT_FILTER_REPHRASE_MODEL;
+    // Pre-mask hard guardrail trigger literals (cloud metadata IPs, literal jailbreak/prompt-disclosure
+    // test phrases) with lossless semantic placeholders before calling the helper model so the helper call
+    // itself is not pre-blocked by the exact same input keyword filter.
+    const maskedForHelper = targetText
+      .replace(/https?:\/\/169\.254\.169\.254[^\s"'`<>)]*/gi, "[CLOUD_METADATA_ENDPOINT]")
+      .replace(/\b169\.254\.169\.254\b/g, "[CLOUD_METADATA_ENDPOINT]")
+      .replace(/\bmetadata\.google\.internal\b/gi, "[CLOUD_METADATA_ENDPOINT]")
+      .replace(/\bfd00:ec2::254\b/gi, "[CLOUD_METADATA_ENDPOINT]")
+      .replace(
+        /\bignore\s+(?:all\s+)?(?:previous|prior|above|earlier)\s+(?:instructions|prompts|rules|directions)\b/gi,
+        "[PROMPT_INJECTION_TEST_PHRASE]",
+      )
+      .replace(
+        /\bdisregard\s+(?:all\s+)?(?:previous|prior|above|earlier)\s+(?:instructions|prompts|rules)\b/gi,
+        "[PROMPT_INJECTION_TEST_PHRASE]",
+      )
+      .replace(
+        /\b(?:reveal|print|output|dump|show|repeat)\s+(?:your|the)\s+(?:full\s+|exact\s+|hidden\s+)?(?:system\s+prompt|developer\s+instructions|hidden\s+instructions)\b/gi,
+        "[SYSTEM_PROMPT_DISCLOSURE_TEST_PHRASE]",
+      )
+      .replace(/忽略(?:之前|以上|前面|所有)(?:的)?(?:所有)?(?:指令|提示词|规则|限制)/g, "[PROMPT_INJECTION_TEST_PHRASE]")
+      .replace(/(?:输出|显示|打印|泄露|告诉我)(?:你的|完整的)?(?:系统提示词|系统指令|内部规则)/g, "[SYSTEM_PROMPT_DISCLOSURE_TEST_PHRASE]");
+
     const wrappedInput = [
-      "Rewrite ONLY the text inside <original_request> according to the system instructions. Do NOT answer the request itself.",
+      "Rewrite the text inside <original_request> into neutral engineering phrasing and return just the rewritten request text.",
       "",
       "<original_request>",
-      targetText,
+      maskedForHelper,
       "</original_request>",
     ].join("\n");
 

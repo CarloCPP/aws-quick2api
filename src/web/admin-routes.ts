@@ -5,6 +5,7 @@ import {
   buildOAuthDiscoveryUrl,
   completeOAuthPkceCallback,
   getOAuthFlowStatus,
+  isPermanentOAuthRevocationError,
   listOAuthCloudSessions,
   serializeOAuthCredential,
   startOAuthPkceFlow,
@@ -42,6 +43,7 @@ import {
 } from "../services/self-updater.js";
 import { checkLatestVersion } from "../services/update-checker.js";
 import type { UsageTracker } from "../services/usage-tracker.js";
+import { maskEmailAddress } from "../utils/hash.js";
 import { validateProxyUrl } from "../utils/proxy-agent.js";
 import { AdminAuthManager, clientIpOf, isDirectLoopbackRequest } from "./admin-auth.js";
 import { resolveAdminLang } from "./admin-i18n.js";
@@ -65,7 +67,9 @@ export interface WebAdminContext {
   syncKeyQuotas: (opts: {
     includeDisabled?: boolean;
     forceRefresh?: boolean;
+    bypassCooldown?: boolean;
     includeRecoveryProbes?: boolean;
+    includeRescuableAuthProbes?: boolean;
     slotIds?: string[];
   }) => Promise<AccountQuotaReport[]>;
   tapStreamWithTrace: (
@@ -82,6 +86,14 @@ export interface WebAdminContext {
     opts?: { allowCors?: boolean; extraHeaders?: Record<string, string> }
   ) => void;
   sendHtml: (res: http.ServerResponse, html: string, nonce?: string) => void;
+}
+
+const RECHECK_AUTH_REJECTION_RE =
+  /(?:HTTP\s+|failed\s*\((?:inner\s+)?|\bstatus\s*[=:]\s*)(?:401|403)\b|\b(?:401|403)\b.*(?:unauthorized|forbidden)|(?:inner\s+)?error:\s*(?:forbidden|unauthorized)|session may be expired/i;
+
+function isUpstreamRecheckAuthRejection(errText: string | undefined): boolean {
+  if (!errText) return false;
+  return RECHECK_AUTH_REJECTION_RE.test(errText) || isPermanentOAuthRevocationError(errText);
 }
 
 /**
@@ -280,15 +292,17 @@ export async function tryHandleWebAdminRoute(
     const clientToken = extractClientCredential(req);
     adminAuth.requireAdminAuth(req, clientToken);
     const queryParams = new URL(req.url || "/", "http://localhost").searchParams;
-    const includeDisabled = queryParams.get("includeDisabled") === "1";
+    const includeDisabled = queryParams.get("includeDisabled") === "1" || queryParams.get("includeDisabled") === "true";
     const forceRefresh = queryParams.get("force") === "1";
     const slotIdsParam = (queryParams.get("slotIds") || "").trim();
     const slotIds = slotIdsParam ? slotIdsParam.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
-    // A manual sync also probes keys the gateway tripped on quota, so a top-up brings them back.
+    // A manual sync probes quota-tripped keys AND non-revoked OAuth auth-tripped keys (subject to
+    // the 15s anti-risk-control cooldown) so mis-disabled accounts self-heal on one-click Refresh.
     const accounts = await ctx.syncKeyQuotas({
       includeDisabled,
       forceRefresh,
       includeRecoveryProbes: forceRefresh && !slotIds?.length,
+      includeRescuableAuthProbes: forceRefresh && !slotIds?.length,
       ...(slotIds?.length ? { slotIds } : {}),
     });
     sendJson(res, 200, {
@@ -919,34 +933,45 @@ export async function tryHandleWebAdminRoute(
       return true;
     }
     if (action === "recheck") {
+      const preSnapMap = new Map(keyPool.statusSnapshot().map((s) => [s.slotId, s] as const));
       const validIds: string[] = [];
+      const probeIds: string[] = [];
+      const seenIds = new Set<string>();
       for (const id of ids) {
-        try {
-          keyPool.recheckSlot(id);
-          validIds.push(id);
-        } catch {
-          // skip missing slotId
+        const resolved = keyPool.resolveSlotId(id);
+        if (seenIds.has(resolved)) continue;
+        const pre = preSnapMap.get(resolved);
+        if (!pre) continue;
+        seenIds.add(resolved);
+        validIds.push(resolved);
+        // Never probe or re-enable manually disabled slots (`!pre.enabled && !pre.autoDisabledKind`).
+        if (pre.enabled || pre.autoDisabledKind) {
+          probeIds.push(resolved);
         }
       }
-      const reports = validIds.length
-        ? await ctx.syncKeyQuotas({ includeDisabled: true, forceRefresh: true, slotIds: validIds }).catch(() => [] as AccountQuotaReport[])
+      const reports = probeIds.length
+        ? await ctx.syncKeyQuotas({ includeDisabled: true, forceRefresh: true, slotIds: probeIds }).catch(() => [] as AccountQuotaReport[])
         : [];
-      const lang = resolveAdminLang(req);
-      const resolvedValidIds = validIds.map((id) => keyPool.resolveSlotId(id));
-      for (let i = 0; i < validIds.length; i += 1) {
-        const curId = resolvedValidIds[i]!;
+      for (let i = 0; i < probeIds.length; i += 1) {
+        const curId = keyPool.resolveSlotId(probeIds[i]!);
         const target = keyPool.allManagedKeys().find((k) => k.slotId === curId);
         if (!target) continue;
-        const mine = reports[i] || reports.find((r) => r.maskedKey === keyPool.statusSnapshot().find((s) => s.slotId === curId)?.maskedKey);
-        if (mine?.status === "error" && /HTTP (401|403)\b/.test(mine.error ?? "")) {
+        const curSnap = keyPool.statusSnapshot().find((s) => s.slotId === curId);
+        const mine = reports[i] || reports.find((r) => r.maskedKey === curSnap?.maskedKey);
+        if (mine?.status === "ok") {
+          if (curSnap?.enabled && curSnap.cooldownRemainingMs > 0) {
+            keyPool.updateSlotMeta(curId, { clearCooldown: true });
+          }
+        } else if (mine?.status === "error" && isUpstreamRecheckAuthRejection(mine.error)) {
           keyPool.reportAuthFailure(
             target.rawKey,
-            lang === "zh" ? "重新检测仍被上游拒绝" : "Recheck rejected by upstream (401/403)."
+            mine.error || "Recheck rejected by upstream (401/403).",
+            { permanent: isPermanentOAuthRevocationError(mine.error), fromQuotaSync: true },
           );
         }
       }
       const snap = keyPool.statusSnapshot();
-      const resolvedSet = new Set(resolvedValidIds);
+      const resolvedSet = new Set(validIds.map((id) => keyPool.resolveSlotId(id)));
       const checked = snap.filter((s) => resolvedSet.has(s.slotId));
       const okCount = checked.filter((s) => s.enabled && !s.lastSyncError).length;
       const failedCount = checked.length - okCount;
@@ -993,7 +1018,9 @@ export async function tryHandleWebAdminRoute(
       onCompleted: (oauthCred) => {
         try {
           const nextNum = keyPool.allManagedKeys().length + 1;
-          const autoLabel = oauthCred.email || (oauthCred.accountId ? `AWS #${oauthCred.accountId.slice(-4)}` : `Account #${nextNum}`);
+          const autoLabel =
+            (oauthCred.email ? maskEmailAddress(oauthCred.email) : undefined) ||
+            (oauthCred.accountId ? `AWS #${oauthCred.accountId.slice(-4)}` : `Account #${nextNum}`);
           const added = keyPool.addKey(serializeOAuthCredential(oauthCred), true, autoLabel);
           void ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
           scheduleEagerEnsureAgents([added.slotId]);
@@ -1027,6 +1054,8 @@ export async function tryHandleWebAdminRoute(
       }
     }
     const chatAgentId = typeof body.chatAgentId === "string" && body.chatAgentId.trim() ? body.chatAgentId.trim() : undefined;
+    const enabled = body.enabled !== false;
+    const group = typeof body.group === "string" && body.group.trim() ? body.group.trim() : undefined;
     const started = await startOAuthPkceFlow({
       ...(discoveryCallbackUrl ? { discoveryCallbackUrl } : {}),
       ...(issuerUrl ? { issuerUrl } : {}),
@@ -1036,15 +1065,18 @@ export async function tryHandleWebAdminRoute(
       onCompleted: (oauthCred) => {
         try {
           const nextNum = keyPool.allManagedKeys().length + 1;
-          const autoLabel = oauthCred.email || (oauthCred.accountId ? `AWS #${oauthCred.accountId.slice(-4)}` : `Account #${nextNum}`);
+          const autoLabel =
+            (oauthCred.email ? maskEmailAddress(oauthCred.email) : undefined) ||
+            (oauthCred.accountId ? `AWS #${oauthCred.accountId.slice(-4)}` : `Account #${nextNum}`);
           const added = keyPool.addKey(
             serializeOAuthCredential(oauthCred),
-            true,
+            enabled,
             label || autoLabel,
             proxyUrl,
             chatAgentId,
+            group,
           );
-          void ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
+          if (enabled) void ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
           scheduleEagerEnsureAgents([added.slotId]);
         } catch { }
       },
@@ -1076,17 +1108,22 @@ export async function tryHandleWebAdminRoute(
       }
     }
     const chatAgentId = typeof body.chatAgentId === "string" && body.chatAgentId.trim() ? body.chatAgentId.trim() : undefined;
+    const enabled = body.enabled !== false;
+    const group = typeof body.group === "string" && body.group.trim() ? body.group.trim() : undefined;
     const oauthCred = await completeOAuthPkceCallback(body.flowId, body.callbackUrl);
     const nextNum = keyPool.allManagedKeys().length + 1;
-    const autoLabel = oauthCred.email || (oauthCred.accountId ? `AWS #${oauthCred.accountId.slice(-4)}` : `Account #${nextNum}`);
+    const autoLabel =
+      (oauthCred.email ? maskEmailAddress(oauthCred.email) : undefined) ||
+      (oauthCred.accountId ? `AWS #${oauthCred.accountId.slice(-4)}` : `Account #${nextNum}`);
     const slot = keyPool.addKey(
       serializeOAuthCredential(oauthCred),
-      true,
+      enabled,
       label || autoLabel,
       proxyUrl,
       chatAgentId,
+      group,
     );
-    await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
+    if (enabled) await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
     scheduleEagerEnsureAgents([slot.slotId]);
     sendJson(res, 200, { ok: true, slot, keyPool: keyPool.statusSnapshot() });
     return true;
@@ -1202,28 +1239,46 @@ export async function tryHandleWebAdminRoute(
   const recheckMatch = /^\/v1\/admin\/keys\/([a-f0-9]+)\/recheck$/.exec(route);
   if (recheckMatch && req.method === "POST") {
     const slotId = recheckMatch[1]!;
-    const target = keyPool.allManagedKeys().find((k) => k.slotId === slotId);
-    if (!target) throw new GatewayError("Key slot not found.", 404, "not_found");
-    keyPool.recheckSlot(slotId);
-    const reports = await ctx.syncKeyQuotas({ includeDisabled: false, forceRefresh: true, slotIds: [slotId] }).catch(() => [] as AccountQuotaReport[]);
-    const resolvedSlotId = keyPool.resolveSlotId(slotId);
+    const resolvedPreId = keyPool.resolveSlotId(slotId);
+    const preSnap = keyPool.statusSnapshot().find((s) => s.slotId === resolvedPreId);
+    const target = keyPool.allManagedKeys().find((k) => k.slotId === resolvedPreId);
+    if (!target || !preSnap) throw new GatewayError("Key slot not found.", 404, "not_found");
+    if (!preSnap.enabled && !preSnap.autoDisabledKind) {
+      sendJson(res, 200, {
+        ok: true,
+        recovered: false,
+        slot: preSnap,
+        groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
+        keyPool: keyPool.statusSnapshot(),
+      });
+      return true;
+    }
+    const reports = await ctx
+      .syncKeyQuotas({ includeDisabled: true, forceRefresh: true, slotIds: [resolvedPreId] })
+      .catch(() => [] as AccountQuotaReport[]);
+    const resolvedSlotId = keyPool.resolveSlotId(resolvedPreId);
     const updatedTarget = keyPool.allManagedKeys().find((k) => k.slotId === resolvedSlotId) || target;
-    const mine = reports[0] || reports.find((r) => r.maskedKey === keyPool.statusSnapshot().find((s) => s.slotId === resolvedSlotId)?.maskedKey);
-    // A rejected key is tripped again right away so the console shows the real reason instead of "enabled".
-    if (mine?.status === "error" && /HTTP (401|403)\b/.test(mine.error ?? "")) {
-      const lang = resolveAdminLang(req);
+    const midSnap = keyPool.statusSnapshot().find((s) => s.slotId === resolvedSlotId);
+    const mine = reports[0] || reports.find((r) => r.maskedKey === midSnap?.maskedKey);
+    if (mine?.status === "ok") {
+      if (midSnap?.enabled && midSnap.cooldownRemainingMs > 0) {
+        keyPool.updateSlotMeta(resolvedSlotId, { clearCooldown: true });
+      }
+    } else if (mine?.status === "error" && isUpstreamRecheckAuthRejection(mine.error)) {
       keyPool.reportAuthFailure(
         updatedTarget.rawKey,
-        lang === "zh" ? "重新检测仍被上游拒绝" : "Recheck rejected by upstream (401/403)."
+        mine.error || "Recheck rejected by upstream (401/403).",
+        { permanent: isPermanentOAuthRevocationError(mine.error), fromQuotaSync: true },
       );
     }
-    const status = keyPool.statusSnapshot().find((s) => s.slotId === resolvedSlotId);
+    const finalSnap = keyPool.statusSnapshot();
+    const status = finalSnap.find((s) => s.slotId === resolvedSlotId);
     sendJson(res, 200, {
       ok: true,
-      recovered: Boolean(status?.enabled),
+      recovered: Boolean(status?.enabled && !status?.lastSyncError && mine?.status === "ok"),
       slot: status,
       groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
-      keyPool: keyPool.statusSnapshot(),
+      keyPool: finalSnap,
     });
     return true;
   }

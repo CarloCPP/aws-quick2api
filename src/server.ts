@@ -3,7 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SDKModel } from "./aws-quick/types.js";
-import { closeAllOAuthServers } from "./aws-quick/oauth-client.js";
+import { closeAllOAuthServers, isAccountSuspendedError, isPermanentOAuthRevocationError } from "./aws-quick/oauth-client.js";
 import {
   assertDataDirWritable,
   findInsecurePlaceholderConfig,
@@ -30,8 +30,10 @@ import { ClientGatewayKeyManager } from "./services/client-keys.js";
 import { ModelAccessController } from "./services/model-access.js";
 import {
   contextWindowForModel,
+  DEFAULT_MODEL_CREATED_UNIX,
   formatOpenAiModelList,
   listLiveModels,
+  resolveEffectiveCapabilityModelId,
   resolveKnownModelId,
   resolveModelSelection,
 } from "./services/model-catalog.js";
@@ -41,6 +43,7 @@ import { EXIT_CODE_SELF_UPDATE_RESTART } from "./services/self-updater.js";
 import { readPackageVersion } from "./services/update-checker.js";
 import { UsageLedger } from "./services/usage-ledger.js";
 import { UsageTracker } from "./services/usage-tracker.js";
+import { maskEmailAddress, maskEmailsInText, redactSecrets } from "./utils/hash.js";
 import { classifyClient, sanitizeUserAgent } from "./utils/user-agent.js";
 import { AdminAuthManager, AuthFailureThrottle, clientIpOf, isDirectLoopbackRequest } from "./web/admin-auth.js";
 import { localizeAdminError, resolveAdminLang } from "./web/admin-i18n.js";
@@ -190,11 +193,12 @@ function anthropicModelEntry(m: {
   context_length?: number;
   max_input_tokens?: number;
 }): Record<string, unknown> {
+  const createdSec = m.created && m.created > 0 ? m.created : DEFAULT_MODEL_CREATED_UNIX;
   return {
     type: "model",
     id: m.id,
     display_name: m.name || m.id,
-    created_at: new Date((m.created || 0) * 1000).toISOString(),
+    created_at: new Date(createdSec * 1000).toISOString(),
     max_input_tokens: m.max_input_tokens ?? m.context_length ?? contextWindowForModel(m.id),
   };
 }
@@ -478,8 +482,8 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
       .reverse()
       .filter((r) => typeof r.metrics?.resolvedModel === "string" && r.metrics.resolvedModel.trim().length > 0)
       .map((r) => {
-        let agentMode: string | undefined;
-        if (r.requestedModel && resolveKnownModelId(r.requestedModel)) {
+        let agentMode = r.agentMode;
+        if (!agentMode && r.requestedModel && resolveKnownModelId(r.requestedModel)) {
           try {
             agentMode = resolveModelSelection(r.requestedModel, {}).selection.agentMode;
           } catch {
@@ -502,13 +506,16 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
   keyPool.setStandbyProbe((slotId) => engine.hasOpenStandbyForSlot(slotId, keyPool.getSettings().incognitoMode));
 
   /** Reject unknown base model ids with 404 before any account-pool / spend-guard logic runs. Does not touch pool scheduling state. */
-  async function assertModelExists(requestedModel: string): Promise<void> {
+  async function assertModelExists(requestedModel: string, accountGroup?: string | null): Promise<void> {
     const canonical = resolveKnownModelId(requestedModel);
     if (!canonical) {
       throw new GatewayError(`Model '${requestedModel}' not found.`, 404, "model_not_found", "model");
     }
     if (!options.modelListFetcher) return;
-    const probeKey = keyPool.allManagedKeys().find((k) => k.enabled)?.rawKey;
+    const probeKey =
+      keyPool.enabledKeyCount(accountGroup) > 0
+        ? keyPool.peekKeyForCatalog(accountGroup)
+        : undefined;
     if (!probeKey) return;
     let catalog: Awaited<ReturnType<typeof listLiveModels>>;
     try {
@@ -629,7 +636,9 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
   const syncKeyQuotas = async (opts: {
     includeDisabled?: boolean;
     forceRefresh?: boolean;
+    bypassCooldown?: boolean;
     includeRecoveryProbes?: boolean;
+    includeRescuableAuthProbes?: boolean;
     slotIds?: string[];
   } = {}) => {
     const managed = keyPool.allManagedKeys();
@@ -643,11 +652,14 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
       ? targetManaged.map((m) => m.rawKey)
       : [];
     if (opts.includeRecoveryProbes && !slotFilter) {
-      for (const k of keyPool.recoveryProbeKeys()) if (!rawKeys.includes(k)) rawKeys.push(k);
+      for (const k of keyPool.recoveryProbeKeys({ includeRescuableAuth: Boolean(opts.includeRescuableAuthProbes) })) {
+        if (!rawKeys.includes(k)) rawKeys.push(k);
+      }
     }
 
     const reports = await fetchAllAccountQuotas(rawKeys, {
       forceRefresh: opts.forceRefresh,
+      bypassCooldown: opts.bypassCooldown,
       fetcher: options.quotaHttpFetcher,
       meFetcher: options.meFetcher,
       proxyByKey: (k) => keyPool.proxyUrlForKey(k),
@@ -659,13 +671,18 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         keyPool.updateSlotQuotaCache(rawKey, rep.identity, rep.quota, rep.bot, {
           cloudSessionCount: rep.cloudSessionCount,
           tokenRemainingSec: rep.tokenRemainingSec,
+          capabilities: rep.capabilities,
           syncError: rep.status === "error" ? (rep.error || "Sync failed") : null,
         });
-        if (
-          rep.status === "error" &&
-          /invalid_grant|invalid_client|unauthorized_client|expired_token|access_denied|invalid refresh token/i.test(rep.error || "")
-        ) {
-          keyPool.reportAuthFailure(rawKey, "OAuth token revoked/expired — please re-authorize");
+        if (rep.status === "error" && (isPermanentOAuthRevocationError(rep.error) || isAccountSuspendedError(rep.error))) {
+          keyPool.reportAuthFailure(
+            rawKey,
+            rep.error || "OAuth token revoked/expired (invalid_grant) — please re-authorize",
+            {
+              permanent: true,
+              fromQuotaSync: true,
+            },
+          );
         }
         const detectedEmail = rep.identity?.userEmail;
         if (detectedEmail && detectedEmail.includes("@")) {
@@ -677,7 +694,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
               : undefined);
           const curLabel = (slot?.label || "").trim();
           if (slot && (!curLabel || /^(Account #\d+|AWS #[A-Za-z0-9]+)$/i.test(curLabel))) {
-            keyPool.updateSlotMeta(slot.slotId, { label: detectedEmail });
+            keyPool.updateSlotMeta(slot.slotId, { label: maskEmailAddress(detectedEmail) });
           }
         }
       }
@@ -688,7 +705,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
   // Upstream quota is fetched on explicit admin action AND as a single debounced one-shot probe
   // when an account trips runtime quota exhaustion (so 5h burst trips immediately learn AWS's exact resume_in_minutes).
   keyPool.setOnQuotaExhausted((slotId) => {
-    void syncKeyQuotas({ includeDisabled: true, forceRefresh: true, slotIds: [slotId] }).catch(() => undefined);
+    void syncKeyQuotas({ includeDisabled: true, forceRefresh: true, bypassCooldown: true, slotIds: [slotId] }).catch(() => undefined);
   });
 
   const activeByClientKey = new Map<string, number>();
@@ -749,6 +766,13 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         return;
       }
 
+      // Claude Code CLI startup connectivity probe (`HEAD /api/hello` / `GET /api/hello`)
+      if (route === "/api/hello" && (req.method === "GET" || req.method === "HEAD")) {
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(req.method === "HEAD" ? undefined : '{"message":"hello"}');
+        return;
+      }
+
       // 1. Liveness Probe (`/health` & `/healthz`)
       if ((route === "/health" || route === "/healthz") && (req.method === "GET" || req.method === "HEAD")) {
         const detailed = isDirectLoopbackRequest(req);
@@ -797,7 +821,10 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
       // 3. Standard Protocol Layer: Models Catalog (`GET /v1/models` & `/v1/models/:id`)
       if ((route === "/v1/models" || route === "/models") && req.method === "GET") {
         const clientAuth = authenticateProtocolClient(req, { checkQuotaCap: false });
-        const catalogKey = keyPool.enabledKeyCount() > 0 ? keyPool.peekKeyForCatalog() : "";
+        const catalogKey =
+          keyPool.enabledKeyCount(clientAuth.accountGroup) > 0
+            ? keyPool.peekKeyForCatalog(clientAuth.accountGroup)
+            : "";
         const models = await listLiveModels(catalogKey, options.modelListFetcher);
         const globallyEnabled = modelAccess.filterOpenAiModels(formatOpenAiModelList(models));
         const permittedForKey = clientKeys.filterModelsForClient(clientAuth, globallyEnabled);
@@ -824,7 +851,10 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         } catch {
           throw new GatewayError("Malformed model identifier.", 400, "invalid_request_error", "model");
         }
-        const catalogKey = keyPool.enabledKeyCount() > 0 ? keyPool.peekKeyForCatalog() : "";
+        const catalogKey =
+          keyPool.enabledKeyCount(clientAuth.accountGroup) > 0
+            ? keyPool.peekKeyForCatalog(clientAuth.accountGroup)
+            : "";
         const rawModels = await listLiveModels(catalogKey, options.modelListFetcher);
         const canonicalId = resolveKnownModelId(targetId);
         if (!canonicalId) {
@@ -841,8 +871,12 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         if (!found) {
           throw new GatewayError(`Model '${targetId}' not found.`, 404, "model_not_found", "model");
         }
+        const { selection: detailSelection } = resolveModelSelection(targetId, {});
+        const effectiveDetailId = resolveEffectiveCapabilityModelId(detailSelection);
         modelAccess.assertModelAllowed(canonicalId);
+        modelAccess.assertModelAllowed(effectiveDetailId);
         clientKeys.assertModelPermitted(clientAuth, canonicalId);
+        clientKeys.assertModelPermitted(clientAuth, effectiveDetailId);
         sendJson(res, 200, anthropicModels ? anthropicModelEntry(found) : found, { allowCors: true });
         return;
       }
@@ -857,9 +891,15 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             : undefined;
         if (typeof rawCountModel === "string" && rawCountModel.trim()) {
           const canonicalModelId = resolveKnownModelId(rawCountModel) ?? rawCountModel;
-          await assertModelExists(canonicalModelId);
-          modelAccess.assertModelAllowed(canonicalModelId);
-          clientKeys.assertModelPermitted(clientAuth, canonicalModelId);
+          await assertModelExists(canonicalModelId, clientAuth.accountGroup);
+          const countBodyObj =
+            body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+          const { selection: countSelection } = resolveModelSelection(rawCountModel, countBodyObj);
+          const effectiveCountModelId = resolveEffectiveCapabilityModelId(countSelection);
+          modelAccess.assertModelAllowed(canonicalModelId, countBodyObj);
+          modelAccess.assertModelAllowed(effectiveCountModelId);
+          clientKeys.assertModelPermitted(clientAuth, canonicalModelId, countBodyObj);
+          clientKeys.assertModelPermitted(clientAuth, effectiveCountModelId);
         }
         sendJson(res, 200, { input_tokens: estimateAnthropicTokens(body) }, { allowCors: true });
         return;
@@ -958,9 +998,13 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             : null;
           try {
             const canonicalModelId = resolveKnownModelId(turn.requestedModel) ?? turn.requestedModel;
-            await assertModelExists(canonicalModelId);
-            modelAccess.assertModelAllowed(canonicalModelId);
-            clientKeys.assertModelPermitted(clientAuth, canonicalModelId);
+            await assertModelExists(canonicalModelId, clientAuth.accountGroup);
+            const { selection: reqSelection } = resolveModelSelection(turn.requestedModel, turn.rawBody);
+            const effectiveModelId = resolveEffectiveCapabilityModelId(reqSelection);
+            modelAccess.assertModelAllowed(canonicalModelId, turn.rawBody);
+            modelAccess.assertModelAllowed(effectiveModelId);
+            clientKeys.assertModelPermitted(clientAuth, canonicalModelId, turn.rawBody);
+            clientKeys.assertModelPermitted(clientAuth, effectiveModelId);
             clientKeys.tryReserveRequest(clientKeyId);
           } catch (err) {
             const gwErr = mapSdkError(err);
@@ -1004,8 +1048,11 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             turn,
             keyPool,
             (meta) => {
-              traceLogger.bindExecutionMeta(traceId, meta);
-              ledgerMeta.account = meta.accountLabel || meta.maskedKey;
+              traceLogger.bindExecutionMeta(traceId, {
+                ...meta,
+                ...(meta.accountLabel ? { accountLabel: maskEmailsInText(meta.accountLabel) } : {}),
+              });
+              ledgerMeta.account = maskEmailsInText(meta.accountLabel || meta.maskedKey);
               ledgerMeta.execMode = meta.execMode;
               ledgerMeta.usedProxy = Boolean(meta.usedProxy);
               if (meta.agentMode) routingHeadersState.mode = meta.agentMode;
@@ -1013,7 +1060,12 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
               if (meta.flushEarlyReady === false) {
                 routingHeadersState.routedModel = undefined;
               }
-              if (meta.resolvedModel) routingHeadersState.routedModel = meta.resolvedModel;
+              if (meta.resolvedModel) {
+                routingHeadersState.routedModel = meta.resolvedModel;
+              } else if (!routingHeadersState.routedModel && meta.agentMode) {
+                const hinted = engine.getObservedModelHint(meta.slotId || "", meta.agentMode);
+                if (hinted) routingHeadersState.routedModel = hinted;
+              }
               if (meta.flushEarlyReady !== undefined) {
                 setFlushEarlyArmed(meta.flushEarlyReady !== false);
               }
@@ -1332,10 +1384,11 @@ if (isMain) {
   });
 
   process.on("unhandledRejection", (reason) => {
-    console.error(JSON.stringify({ event: "unhandled_rejection", message: reason instanceof Error ? reason.message : String(reason) }));
+    const msg = reason instanceof Error ? reason.message : String(reason);
+    console.error(JSON.stringify({ event: "unhandled_rejection", message: redactSecrets(msg) }));
   });
   process.on("uncaughtException", (err) => {
-    console.error(JSON.stringify({ event: "uncaught_exception", message: err.message }));
+    console.error(JSON.stringify({ event: "uncaught_exception", message: redactSecrets(err.message) }));
   });
 
   const shutdown = async (sig: string) => {
