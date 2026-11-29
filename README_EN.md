@@ -19,7 +19,7 @@ Single-process **OpenAI & Anthropic API gateway** for **AWS Quick**. Runs on Lin
 
 ## What It Does
 
-- **Dual-Protocol API**: Exposes OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/models`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) endpoints with SSE streaming, tool/function calling, thinking blocks, and multimodal image inputs (base64 & SSRF-checked remote URLs up to 10 MB).
+- **Dual-Protocol API**: Exposes OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/models`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) endpoints with SSE streaming, standard streaming `stop` / `stop_sequences` truncation (immediately dispatches upstream `stop_generation` to save quota while sparing thinking and tool-call JSON), tool/function calling, thinking blocks, and multimodal image inputs (base64 & SSRF-checked remote URLs up to 10 MB).
 - **Headless Auth (No Desktop App Required)**:
   - **2-step OAuth PKCE wizard** in the Web Console (universal multi-cell tenant discovery, 90-day auto-refresh, automatic email & display name extraction).
   - **Web Cookie import** (`Copy as cURL` from `quick.aws.com`), batch JSON backup/restore, and optional macOS `local-outpost` reuse.
@@ -109,11 +109,11 @@ Open the Web Console (`http://127.0.0.1:3456/dashboard`) and click **+ Add Crede
 | `quick-fast` | `fast` | `off` | `us.anthropic.claude-haiku-5-5` | Fast everyday Q&A and high concurrency |
 | `quick-balanced` | `balanced` | `off` | `us.anthropic.claude-sonnet-5-5` | General coding and balanced daily use (default) |
 | `quick-balanced-think` | `balanced` | `medium` | `us.anthropic.claude-sonnet-5-5` | Balanced tasks with thinking enabled |
-| `quick-smart` | `smart` | `off` | `us.anthropic.claude-opus-5-5` | Complex reasoning and architecture tasks |
-| `quick-smart-think` | `smart` | `high` | `us.anthropic.claude-opus-5-5` | Deep reasoning with high thinking effort |
+| `quick-smart` | `smart` | `off` | `us.anthropic.claude-sonnet-5` / `us.anthropic.claude-opus-5-5` (dynamic) | Complex reasoning and architecture tasks |
+| `quick-smart-think` | `smart` | `high` | `us.anthropic.claude-sonnet-5` / `us.anthropic.claude-opus-5-5` (dynamic) | Deep reasoning with high thinking effort |
 | `quick-advanced` | `advanced` | `high` | Account-dependent | Requires Advanced plan (disable on Free tier) |
 
-> **Dynamic Routing**: Underlying models are assigned server-side and may change with AWS upstream routing policies. With `SHOW_ROUTED_MODEL_IN_THINKING=true` (default), line 1 of the opening thinking block surfaces mode, thinking effort, and the live observed routed model (`routed=` / `routed≈`; non-streaming responses always show exact `routed=`) on thinking-enabled turns (`effort != off` or upstream thinking) while keeping plain `effort=off` replies clean. Every request also exposes HTTP response headers (`x-quick-mode`, `x-quick-effort`, `x-quick-routed-model`), OpenAI `system_fingerprint`, and console request logs. Hot-toggleable in **Routing & Strategy** (`true` / `always` / `false`).
+> **Dynamic Routing (Important)**: Underlying models are assigned server-side by AWS Quick and cannot be pinned from the client. In live probes, `fast` typically lands on `claude-haiku-5-5`, `balanced` on `claude-sonnet-5-5`, and **`smart` is dynamically routed by AWS Quick to `claude-sonnet-5` or `claude-opus-5-5`** depending on upstream routing policies. With `SHOW_ROUTED_MODEL_IN_THINKING=true` (default), line 1 of the opening thinking block surfaces mode, thinking effort, and the live observed routed model (`routed=` / `routed≈`; non-streaming responses always show exact `routed=`) on thinking-enabled turns (`effort != off` or upstream thinking) while keeping plain `effort=off` replies clean. Every request also exposes HTTP response headers (`x-quick-mode`, `x-quick-effort`, `x-quick-routed-model`), OpenAI `system_fingerprint`, and console request logs. Hot-toggleable in **Routing & Strategy** (`true` / `always` / `false`).
 >
 > **Aliases & Overrides**: Parenthetical hints (e.g. `quick-balanced(Sonnet)`, `quick-smart(max)`) are accepted automatically. Reasoning effort (`off` / `low` / `medium` / `high` / `max`) can be overridden and passed through natively via `reasoning_effort`, `reasoning.effort`, `thinking.enabled`, `enable_thinking`, `-max` suffixes, or bracket syntax (`quick-smart[effort=max]`).
 

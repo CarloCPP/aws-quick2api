@@ -11,6 +11,7 @@ import {
 } from "../core/types.js";
 import { computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialogItem } from "../utils/hash.js";
 import { deriveConversationAffinityKey } from "../core/session-affinity.js";
+import { parseStopSequences } from "../core/stop-sequence-matcher.js";
 import { formatHistoryToolCall } from "../core/tool-bridge.js";
 import { buildStructuredOutputBridgePrompt, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
 
@@ -315,6 +316,7 @@ export function parseChatCompletionsRequest(
     throw new GatewayError("`messages` must be a non-empty array.", 400, "invalid_request_error", "messages");
   }
   const structuredPrompt = resolveStructuredOptionsAndValidate(body);
+  const stopSequences = parseStopSequences(body.stop, "stop");
 
   const requestedModel = requireModelField(body);
   const { customTools: tools, nativeSdkTools } = parseOpenAiTools(body.tools);
@@ -483,6 +485,7 @@ export function parseChatCompletionsRequest(
     hasToolResults: items.some((it) => it.role === "tool") || trailingToolResults.length > 0,
     stream: body.stream === true,
     includeStreamUsage: isRecord(body.stream_options) && body.stream_options.include_usage === true,
+    ...(stopSequences ? { stopSequences } : {}),
     estimatedInputTokens: Math.max(1, Math.ceil((systemJoined.length + fullTranscriptText.length) / 4)) + estimateImageTokens(allImages.length + allFiles.length),
     signal
   };
@@ -498,6 +501,10 @@ export function parseResponsesRequest(
   }
 
   const structuredPrompt = resolveStructuredOptionsAndValidate(body);
+  const stopSequences =
+    body.stop !== undefined
+      ? parseStopSequences(body.stop, "stop")
+      : parseStopSequences(body.stop_sequences, "stop_sequences");
   if (typeof body.previous_response_id === "string" && body.previous_response_id.trim()) {
     throw new GatewayError(
       "`previous_response_id` is not supported: this gateway does not store responses. Resend the full conversation in `input`.",
@@ -750,6 +757,7 @@ export function parseResponsesRequest(
     ...(trailingImages.length ? { trailingImages } : {}),
     hasToolResults,
     stream: body.stream === true,
+    ...(stopSequences ? { stopSequences } : {}),
     estimatedInputTokens: Math.max(1, Math.ceil((systemJoined.length + fullTranscriptText.length) / 4)) + estimateImageTokens(allImages.length + allFiles.length),
     signal
   };
@@ -803,13 +811,14 @@ export const openAiChatAdapter: ProtocolAdapter = {
       }));
     }
 
+    const finishReason = stopReason === "stop_sequence" ? "stop" : stopReason;
     return {
       id,
       object: "chat.completion",
       created,
       model: turn.requestedModel,
       ...(metrics.resolvedModel ? { system_fingerprint: metrics.resolvedModel } : {}),
-      choices: [{ index: 0, message, finish_reason: stopReason }],
+      choices: [{ index: 0, message, finish_reason: finishReason }],
       usage: formatOpenAiUsageObject(metrics)
     };
   },
@@ -902,7 +911,7 @@ export const openAiChatAdapter: ProtocolAdapter = {
           sentRole = true;
           yield makeChunk({ role: "assistant", content: "" });
         }
-        yield makeChunk({}, ev.stopReason);
+        yield makeChunk({}, ev.stopReason === "stop_sequence" ? "stop" : ev.stopReason);
         if (turn.includeStreamUsage) {
           yield makeChunk({}, null, formatOpenAiUsageObject(lastMetrics ?? fallbackMetrics()));
         }
@@ -1071,7 +1080,7 @@ export const openAiResponsesAdapter: ProtocolAdapter = {
     let fullText = "";
     let sawMessage = false;
     let sawToolCalls = false;
-    let finalStopReason: "stop" | "tool_calls" | "length" = "stop";
+    let finalStopReason: "stop" | "tool_calls" | "length" | "stop_sequence" = "stop";
     let metrics: TurnTokenMetrics = {
       inputTokens: Math.max(1, turn.estimatedInputTokens || 1),
       outputTokens: 1,

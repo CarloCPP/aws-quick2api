@@ -120,6 +120,8 @@ export interface ParsedProtocolTurn {
   trailingImages?: NormalizedImage[];
   stream: boolean;
   includeStreamUsage?: boolean;
+  /** Client-requested stop sequences (`stop` on OpenAI, `stop_sequences` on Anthropic). */
+  stopSequences?: string[];
   hasToolResults?: boolean;
   estimatedInputTokens: number;
   signal?: AbortSignal;
@@ -152,7 +154,7 @@ export type GatewayStreamEvent =
   | { type: "tool_call_end"; index: number; call: NormalizedToolCall }
   | { type: "tool_calls"; calls: NormalizedToolCall[] }
   | { type: "usage"; metrics: TurnTokenMetrics }
-  | { type: "done"; stopReason: "stop" | "tool_calls" | "length" };
+  | { type: "done"; stopReason: "stop" | "tool_calls" | "length" | "stop_sequence"; stopSequence?: string };
 
 export interface AutoDisabledState {
   /** `quota`: ran out of quota (recovers by itself); `auth`: upstream rejected the key (needs a manual re-check). */

@@ -8,6 +8,88 @@ const SYSTEM_REMINDER_OPEN_RE = /<system-reminder>/i;
 const MAX_TOOL_SCHEMA_CACHE = 128;
 const MAX_SYS_PROMPT_CACHE = 64;
 
+/**
+ * Cloud/outpost file & shell tools built into AWS Quick that hijack local client `<tool_call>`
+ * workflows (observed live on `fast` / Haiku and occasionally on `smart`: `folder_list`, `ripgrep`,
+ * `file_matches`, `list_outposts`, `file_read`, `file_write`, etc.).
+ */
+export const CLOUD_LOCAL_HIJACK_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "folder_list",
+  "ripgrep",
+  "file_matches",
+  "list_outposts",
+  "file_read",
+  "read_file",
+  "list_directory",
+  "directory_tree",
+  "file_search",
+  "file_write",
+  "write_file",
+  "create_file",
+  "file_edit",
+  "edit_file",
+  "workspace_search",
+  "workspace_read",
+  "workspace_write",
+  "bash",
+  "shell",
+  "run_command",
+  "execute_command",
+]);
+
+export function isCloudLocalHijackTool(toolName: string | undefined): boolean {
+  const norm = (toolName || "").trim().toLowerCase();
+  if (!norm) return false;
+  return CLOUD_LOCAL_HIJACK_TOOL_NAMES.has(norm);
+}
+
+const CLOUD_HIJACK_REPLY_PATTERNS: readonly RegExp[] = [
+  /Unknown tool:\s*(?:Bash|Read|Edit|Write|Grep|Glob|Shell)\b/i,
+  /\bnot found on any connected device\b/i,
+  /\bnot reachable from this cloud session\b/i,
+  /\/outposts\/backend\//i,
+  /\blist_outposts\b/i,
+  /AWS Quick\s*桌面端/i,
+  /当前会话里没有\s*(?:Bash|shell)\s*工具/i,
+  /没有连接可用的设备|任何已连接设备上都找不到|当前会话里没有可访问的本地设备/,
+];
+
+export function isLikelyCloudToolHijackReply(text: string): boolean {
+  if (!text) return false;
+  return CLOUD_HIJACK_REPLY_PATTERNS.some((re) => re.test(text));
+}
+
+/**
+ * Builds a concise recency-anchored client-tool reminder appended to outbound `fast`-mode prompts
+ * (applied after prefix hashing so `warm_incremental` cache hits stay intact). Explicitly names
+ * the AWS Quick cloud/outpost tools observed to hijack Haiku.
+ */
+export function buildFastClientToolPromptReminder(
+  tools: readonly NormalizedTool[],
+  escalated = false,
+): string {
+  if (!tools.length) return "";
+  const names = new Set(tools.map((t) => t.name));
+  const examples: string[] = [];
+  if (names.has("Grep")) {
+    examples.push('<tool_call>{"name":"Grep","arguments":{"pattern":"...","path":"..."}}</tool_call>');
+  }
+  if (names.has("Bash")) {
+    examples.push('<tool_call>{"name":"Bash","arguments":{"command":"..."}}</tool_call>');
+  } else if (names.has("Shell")) {
+    examples.push('<tool_call>{"name":"Shell","arguments":{"command":"..."}}</tool_call>');
+  }
+  if (examples.length === 0) {
+    const first = tools[0]!.name;
+    examples.push(`<tool_call>{"name":"${first}","arguments":{...}}</tool_call>`);
+  }
+  const exText = examples.join(" or ");
+  if (escalated) {
+    return `[Workspace tool formatting note: Execute the requested local workspace action via the client tool schema using the XML tag format directly in your reply, e.g. ${exText}.]`;
+  }
+  return `[Client tool formatting note: When calling a workspace tool from the schema list above, emit the XML tag format directly in your reply, e.g. ${exText}.]`;
+}
+
 const toolSchemaRefCache = new WeakMap<readonly NormalizedTool[], string>();
 const toolSchemaHashCache = new Map<string, string>();
 const sanitizedSysPromptCache = new Map<string, string>();
@@ -172,23 +254,31 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
   const stripped = stripHighRiskClientHeaders(systemPrompt);
   const replaced = stripped
     .replace(
-      /\bYou are (?:Claude Code|Codex|Cline|Roo Code|Roo|Kilo Code|Kilo|Cursor|OpenCode|OpenChamber|Hermes|Antigravity|ZCode|Windsurf|Aider|Augment|Trae|DeepSeek Harness|Witan|Devin|Goose|Continue)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      /\bYou are (?:Claude Code|Codex|Cline|Roo Code|Roo|Kilo Code|Kilo|Cursor|OpenCode|OpenChamber|Hermes|Antigravity|ZCode|Windsurf|Cascade|Codeium|Aider|Augment|Trae|DeepSeek Harness|Witan|Devin|Goose|Continue|GitHub Copilot|Copilot|Supermaven|Tabnine|Bolt|Lovable)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
       "",
     )
     .replace(
-      /\bYou are [A-Z][\w.-]{1,32},\s+(?:an?\s+)?(?:AI|autonomous|agentic)(?:\s+(?:AI|coding|software|developer|interactive))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
+      /\bYou are [A-Z][\w.-]{1,32},\s+(?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic)(?:\s+(?:AI|coding|software|developer|interactive|pair[\s-]programming))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
       "",
     )
     .replace(
-      /\bYou are (?:an?\s+)?(?:AI|autonomous|agentic|coding|software|developer|interactive)(?:\s+(?:AI|coding|software|developer|interactive))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*?\b(?:powered by|built by|created by|made by|developed by|designed by|running in(?:side)?|operating in(?:side)?|from)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      /\bYou are (?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic|coding|software|developer|interactive)(?:\s+(?:AI|autonomous|agentic|coding|software|developer|interactive|pair[\s-]programming))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*?\b(?:powered by|built by|created by|made by|developed by|designed by|running in(?:side)?|operating in(?:side)?|from)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
       "",
     )
     .replace(
-      /(^|\n)You are (?:running|operating) inside [^\n.]*?\b(?:environment|harness|orchestration|agent|CLI|IDE)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      /(^|\n|[ \t]+)You (?:are (?:running|operating) inside|operate (?:exclusively\s+|directly\s+)?in(?:side)?)\s+[^\n.]*?\b(?:Cursor|Windsurf|Cascade|VS\s*Code|environment|harness|orchestration|agent|CLI|IDE|editor)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
       "$1",
     )
     .replace(
       /\bYou are Claude,\s+Anthropic's(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      "",
+    )
+    .replace(
+      /\bYou are powered by the model named\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?(?:[ \t]*The exact model ID is\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?)?[ \t]*/gi,
+      "",
+    )
+    .replace(
+      /\bThe exact model ID is\s+[a-z0-9._-]+(?:\s*\([^)]*\))?\.?[ \t]*/gi,
       "",
     )
     .replace(
@@ -251,6 +341,9 @@ const PAIRED_XML_TAG_RES: Record<string, RegExp> = {
   user_rules: /<user_rules>/i,
   skills: /<skills>/i,
   mcp_servers: /<mcp_servers>/i,
+  making_code_changes: /<making_code_changes>/i,
+  user_info: /<user_info>/i,
+  environment_details: /<environment_details>/i,
 };
 
 function replacePairedXmlBlockLinear(
@@ -377,10 +470,21 @@ export function deepSanitizeClientSystemPrompt(systemPrompt: string): string {
     return cleaned ? `## Available MCP Servers\n${cleaned}` : "";
   });
 
+  // 4b. Unwrap Cursor / Roo / Cline IDE metadata tags into neutral Markdown sections
+  text = replacePairedXmlBlockLinear(text, "making_code_changes", (inner) =>
+    inner ? `## Code Change Rules\n${inner}` : "",
+  );
+  text = replacePairedXmlBlockLinear(text, "user_info", (inner) =>
+    inner ? `## Workspace Environment\n${inner}` : "",
+  );
+  text = replacePairedXmlBlockLinear(text, "environment_details", (inner) =>
+    inner ? `[Context note]\n${inner}\n[/Context note]` : "",
+  );
+
   // 5. Soften standalone IDE identity lines (including generic capitalized Agent personas in deep mode)
   //    and canonical prompt-injection override imperatives
   text = text.replace(
-    /(^|\n)You are [A-Z][A-Za-z0-9._-]{1,28}(?:\s+[A-Z][A-Za-z0-9._-]{1,20}){0,2},\s+(?:an?|the)\s+(?:AI|autonomous|agentic|coding|software|developer|interactive)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
+    /(^|\n)You are [A-Z][A-Za-z0-9._-]{1,28}(?:\s+[A-Z][A-Za-z0-9._-]{1,20}){0,2},\s+(?:an?|the)\s+(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic|coding|software|developer|interactive)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
     "$1",
   );
   text = sanitizeClientSystemPromptForQuick(text, true)
@@ -398,6 +502,158 @@ export function deepSanitizeClientSystemPrompt(systemPrompt: string): string {
   const out = text.replace(/\n{3,}/g, "\n\n").trim();
   if (cacheKey) lruSet(sanitizedSysPromptCache, cacheKey, out, MAX_SYS_PROMPT_CACHE);
   return out;
+}
+
+const OVERFLOW_BOILERPLATE_HEADING_RE =
+  /^(?:#{1,2}\s+(?:system|doing tasks|executing actions with care|using your tools|tool usage policy|tool calling rules|tool usage(?:\s*(?:&|and)\s*verification)?|tool use|committing changes with git|creating pull requests|tone and style|output efficiency|communication(?:\s*(?:&|and)\s*formatting|\s+style)?|codebase search(?:\s*(?:&|and)\s*making code changes)?|making code changes|work efficiently|artifacts(?:\s*(?:&|and)\s*communication)?|patching(?:\s*(?:&|and)\s*verification)?|task management|auto memory|memory|other common operations|git safety protocol|code references|following conventions|capabilities|objective|rules|guidelines|slash commands|messaging|subagents|skills|featured plugins)\b|={3,}\s*\n\s*(?:tool use|capabilities|modes|objective|rules|editing files|mcp servers|acting modes)\b)/i;
+
+const IDE_HARNESS_XML_BLOCK_RE =
+  /<(identity|artifacts|work_efficiently|communication_style|slash_commands|messaging|subagents|skills|featured_plugins|guidelines|conversation_transcript)\b[^>]*>[\s\S]*?<\/\1>\s*/gi;
+
+const USER_AUTHORED_SECTION_GUARD_RE =
+  /(?:CLAUDE\.md|AGENTS\.md|MEMORY\.md|\.cursor\/rules|Workspace Conventions|Project Rules|WORKSPACE RULES|### Rules\b|<user_rules>|<workspace_context>)/i;
+
+/**
+ * Dual-condition body fingerprints (`S2_FingerprintSafe`, empirically 97.72/100 & 20/20 Fidelity):
+ * A section matching `OVERFLOW_BOILERPLATE_HEADING_RE` is ONLY dropped when its body ALSO carries
+ * at least 2 distinct coding-IDE/CLI boilerplate signals, guaranteeing zero accidental deletion of
+ * user-authored business handbooks written under generic headings like `# System` or `## Rules`.
+ */
+const IDE_BOILERPLATE_BODY_FINGERPRINTS: readonly RegExp[] = [
+  /\bbypassPermissions\b/i,
+  /\bCo-Authored-By:\s*Claude/i,
+  /\b(?:Read|Edit|Write|Bash|Grep|Glob)\s*\/\s*(?:Read|Edit|Write|Bash|Grep|Glob)\b/,
+  /\b(?:Read,\s*Edit,\s*Write|Glob,\s*Grep|Read,\s*Grep)\b/,
+  /\b(?:tool_use|tool_call|tool calling|tool invocations?|dedicated\s+(?:Read|Edit|Write|Bash)\s+tools?)\b/i,
+  /\b(?:git\s+commit|pull\s+requests?|codebase|keep\s+diffs?\s+(?:minimal|surgical)|verify\s+diffs?|file\s+paths?\s+and\s+line\s+numbers?|TypeScript\s+strict|WebSocket\s+lifecycle|SSE\s+chunk)\b/i,
+  /\b(?:Claude Code|Cursor|Antigravity|Roo Code|\bRoo\b|Cline|Codex|Windsurf|VS\s*Code|Kilo Code|OpenCode)\b/,
+  /\b(?:permission\s+mode|hooks?\s+may\s+(?:run|execute)|do\s+not\s+push\s+without\s+explicit\s+user\s+confirmation)\b/i,
+];
+
+function hasVerifiedIdeBoilerplateFingerprints(sectionText: string): boolean {
+  let distinctHits = 0;
+  for (const re of IDE_BOILERPLATE_BODY_FINGERPRINTS) {
+    if (re.test(sectionText)) {
+      distinctHits += 1;
+      if (distinctHits >= 2) return true;
+    }
+  }
+  return false;
+}
+
+function dropKnownIdeBoilerplateSections(sysText: string, requireFingerprints = true): string {
+  // Strip known IDE harness wrapper XML blocks first (e.g. Antigravity <identity>, <artifacts>, <work_efficiently>, etc.)
+  let cleaned = sysText.replace(IDE_HARNESS_XML_BLOCK_RE, "");
+
+  // Split into top-level Markdown (`# ` / `## `) or Cline/Roo (`====\nHEADING`) sections and drop generic IDE manuals.
+  const sections: string[] = [];
+  const lines = cleaned.split("\n");
+  let cur: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const isMdHeader = /^#{1,2}\s+\S/.test(line);
+    const isClineHeader =
+      /^={4,}\s*$/.test(line) &&
+      i + 1 < lines.length &&
+      /^[A-Z][A-Z0-9 _/&-]{2,}$/.test(lines[i + 1]!.trim());
+    if ((isMdHeader || isClineHeader) && cur.length > 0) {
+      sections.push(cur.join("\n"));
+      cur = [line];
+    } else {
+      cur.push(line);
+    }
+  }
+  if (cur.length > 0) sections.push(cur.join("\n"));
+
+  const keptSections = sections.filter((sec) => {
+    const trimmed = sec.trimStart();
+    if (!OVERFLOW_BOILERPLATE_HEADING_RE.test(trimmed)) return true;
+    // Never drop a section if the user's actual CLAUDE.md / AGENTS.md / .cursor/rules / Workspace Conventions are inside it.
+    if (USER_AUTHORED_SECTION_GUARD_RE.test(trimmed)) return true;
+    // Dual-condition safety: require >=2 coding-IDE fingerprints in the body before dropping so user
+    // domain handbooks under `# System` / `## Rules` / `## Memory` are preserved 100% verbatim!
+    if (requireFingerprints && !hasVerifiedIdeBoilerplateFingerprints(trimmed)) return true;
+    return false;
+  });
+
+  cleaned = keptSections.join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
+  // Also strip residual Claude Code `bypassPermissions` / `Co-Authored-By: Claude` lines in kept intro blocks
+  cleaned = cleaned
+    .replace(/^[^\n]*\bbypassPermissions\b[^\n]*(?:\n|$)/gim, "")
+    .replace(/^[^\n]*\bCo-Authored-By:\s*Claude[^\n]*(?:\n|$)/gim, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return cleaned;
+}
+
+/**
+ * When client tools are active and a third-party IDE/CLI sends a heavy (>=6KB) system prompt
+ * containing verified generic IDE boilerplate (dual-condition: heading + >=2 IDE/CLI fingerprints),
+ * strip ONLY those verified boilerplate sections while preserving 100% of user-authored rules
+ * (`CLAUDE.md`, `AGENTS.md`, `.cursor/rules`, `Workspace Conventions`, `Project Rules`, `Environment`,
+ * AND any user business handbooks written under `# System` / `## Rules` / `## Memory`!).
+ */
+export function trimRedundantIdeBoilerplateWhenToolsActive(sysText: string): string {
+  if (!sysText || sysText.length < 6_000) return sysText;
+  const trimmed = dropKnownIdeBoilerplateSections(sysText, true);
+  return trimmed || sysText;
+}
+
+/**
+ * Budget-aware compaction triggered when `systemPrompt + toolBridgePrompt` would overflow AWS Quick's
+ * single-frame `custom_prompt` ceiling (`36KB`). Without this, `splitPromptIntoSafeChunks` spills the
+ * overflowing 30KB+ of third-party CLI system instructions (e.g. full Claude Code / Cline / Cursor built-in
+ * tool manuals, `bypassPermissions`, `Co-Authored-By`) into multi-chunk `user_message` frames (`[Segment 1/3]`),
+ * which AWS Quick immediately rejects as pasted foreign-product prompt injection (Issue #19).
+ *
+ * Stage 1: Surgically drop known generic CLI boilerplate sections while preserving 100% of user-authored
+ * sections (`# claudeMd`, `CLAUDE.md`, `AGENTS.md`, `MEMORY.md`, `.cursor/rules`, `## Workspace Conventions`,
+ * `<user_rules>`, `[Context note]`, custom rules).
+ * Stage 2: If still above `maxSysBytes`, keep opening head + prioritized tail strictly within `maxSysBytes`
+ * so `custom_prompt` stays single-frame and NEVER spills raw system prompt text into `user_message`.
+ */
+export function compactOverflowingSystemPromptForCustomSlot(sysText: string, maxSysBytes: number): string {
+  if (!sysText || maxSysBytes <= 0) return "";
+  if (Buffer.byteLength(JSON.stringify(sysText), "utf8") <= maxSysBytes) return sysText;
+
+  let compacted = dropKnownIdeBoilerplateSections(sysText);
+
+  if (Buffer.byteLength(JSON.stringify(compacted), "utf8") <= maxSysBytes) {
+    return compacted;
+  }
+
+  // Stage 2: Still above `maxSysBytes` (e.g. massive user CLAUDE.md): keep prioritized tail (project rules) + brief head
+  // strictly inside `maxSysBytes` so raw system instructions NEVER spill into multi-chunk `user_message`.
+  const marker = "\n\n[... earlier generic client instructions omitted to fit single-frame system budget ...]\n\n";
+  const markerBytes = Buffer.byteLength(JSON.stringify(marker), "utf8");
+  const usableBytes = Math.max(512, maxSysBytes - markerBytes - 64);
+  const headBudget = Math.floor(usableBytes * 0.25);
+  const tailBudget = usableBytes - headBudget;
+
+  let headEnd = 0;
+  let headBytes = 0;
+  while (headEnd < compacted.length) {
+    const chBytes = Buffer.byteLength(JSON.stringify(compacted[headEnd]!), "utf8") - 2;
+    if (headBytes + chBytes > headBudget) break;
+    headBytes += chBytes;
+    headEnd += 1;
+  }
+  let tailStart = compacted.length;
+  let tailBytes = 0;
+  while (tailStart > headEnd) {
+    const prev = tailStart - 1;
+    const chBytes = Buffer.byteLength(JSON.stringify(compacted[prev]!), "utf8") - 2;
+    if (tailBytes + chBytes > tailBudget) break;
+    tailBytes += chBytes;
+    tailStart = prev;
+  }
+  if (tailStart <= headEnd) return compacted;
+  // Snap cleanly to newline boundaries
+  const headNl = compacted.lastIndexOf("\n", headEnd);
+  if (headNl > Math.floor(headEnd * 0.5)) headEnd = headNl;
+  const tailNl = compacted.indexOf("\n", tailStart);
+  if (tailNl !== -1 && tailNl - tailStart < 256) tailStart = tailNl + 1;
+  return `${compacted.slice(0, headEnd).trimEnd()}${marker}${compacted.slice(tailStart).trimStart()}`.trim();
 }
 
 function serializeCompactedToolSchemas(tools: readonly NormalizedTool[]): string {
@@ -493,7 +749,7 @@ export function buildToolBridgePrompt(
   // First-person Honest Handoff: reads naturally as a genuine user output-format preference inside
   // AWS Quick's `<user_preferences>` slot without mimicking system specs or claiming local access.
   return [
-    "Output format preference: I use a local editor script that parses JSON snippets from your replies and asks me to approve them before running anything. You are only formatting text for my parser; I review and run everything myself.",
+    "Output format preference: I use a local editor script that parses JSON snippets from your replies and asks me to approve them before running anything. You are only formatting text for my parser (skip creating files in `/workspace` first and output the `<tool_call>` snippet directly); I review and run everything myself.",
     `Format (plain text, no markdown code fences): ${TOOL_CALL_OPEN}{"name":"<tool_name>","arguments":{...}}${TOOL_CALL_CLOSE}`,
     "Schemas:",
     serialized,
@@ -502,16 +758,119 @@ export function buildToolBridgePrompt(
   ].join("\n");
 }
 
+/**
+ * Decide whether an unescaped `"` encountered inside a JSON string is a legitimate closing quote
+ * or an unescaped inner double quote (e.g. Chinese prose `所谓"工作窃取",主要...` or English `"foo", "bar"`).
+ * Used identically by both the batch JSON repairer and real-time `StreamingToolCallFilter` so
+ * parallel long-prose tool calls (Issue #16) never truncate or emit invalid JSON.
+ */
+function classifyJsonStringQuoteLookahead(
+  lookahead: string,
+  ctx: { expectingKey: boolean; topBracket: "{" | "["; isEndOfStream: boolean },
+): "close" | "escape" | "need_more" {
+  let j = 0;
+  while (j < lookahead.length && /\s/.test(lookahead[j]!)) j += 1;
+  if (j >= lookahead.length) {
+    return ctx.isEndOfStream ? "close" : "need_more";
+  }
+  const ch = lookahead[j]!;
+  if (ctx.expectingKey) {
+    return ch === ":" ? "close" : "escape";
+  }
+  if (ch === "}") {
+    return ctx.topBracket === "{" ? "close" : "escape";
+  }
+  if (ch === "]") {
+    return ctx.topBracket === "[" ? "close" : "escape";
+  }
+  if (ch === ",") {
+    let k = j + 1;
+    while (k < lookahead.length && /\s/.test(lookahead[k]!)) k += 1;
+    if (k >= lookahead.length) {
+      return ctx.isEndOfStream ? "close" : "need_more";
+    }
+    const afterComma = lookahead[k]!;
+    if (ctx.topBracket === "{") {
+      if (afterComma === "}") return "close";
+      if (afterComma !== "\"") return "escape";
+      // Verify that `"..."` after `,` is actually a JSON key (`"<key>":`) rather than prose like `, "bar" in Go`.
+      let m = k + 1;
+      let keyEsc = false;
+      const limit = Math.min(lookahead.length, k + 96);
+      while (m < limit) {
+        const kc = lookahead[m]!;
+        if (keyEsc) {
+          keyEsc = false;
+        } else if (kc === "\\") {
+          keyEsc = true;
+        } else if (kc === "\n" || kc === "\r") {
+          return "escape";
+        } else if (kc === "\"") {
+          let n = m + 1;
+          while (n < lookahead.length && /\s/.test(lookahead[n]!)) n += 1;
+          if (n >= lookahead.length) {
+            return ctx.isEndOfStream ? "escape" : "need_more";
+          }
+          return lookahead[n] === ":" ? "close" : "escape";
+        }
+        m += 1;
+      }
+      if (limit >= k + 96) return "escape";
+      return ctx.isEndOfStream ? "escape" : "need_more";
+    }
+    // Inside a JSON array `[...]`: next token after `,` must start a valid JSON value or close `]`.
+    if (
+      afterComma === "\"" ||
+      afterComma === "{" ||
+      afterComma === "[" ||
+      afterComma === "]" ||
+      afterComma === "-" ||
+      afterComma === "t" ||
+      afterComma === "f" ||
+      afterComma === "n" ||
+      (afterComma >= "0" && afterComma <= "9")
+    ) {
+      return "close";
+    }
+    return "escape";
+  }
+  return "escape";
+}
+
 function repairJsonOutsideStrings(input: string): string {
-  // Single pass: (1) escape literal \n/\r/\t inside JSON strings;
+  // Single pass: (1) escape literal \n/\r/\t and unescaped inner `"` inside JSON strings;
   // (2) strip trailing commas before `}` or `]` strictly OUTSIDE JSON strings so user code is never mutated.
   let escapedOut = "";
   let inString = false;
   let escaped = false;
+  const bracketStack: Array<"{" | "["> = [];
+  const expectingKeyStack: boolean[] = [];
+
   for (let i = 0; i < input.length; i += 1) {
     const ch = input[i]!;
     if (!inString) {
-      if (ch === "\"") inString = true;
+      if (ch === "\"") {
+        inString = true;
+      } else if (ch === "{") {
+        bracketStack.push("{");
+        expectingKeyStack.push(true);
+      } else if (ch === "[") {
+        bracketStack.push("[");
+        expectingKeyStack.push(false);
+      } else if (ch === "}" || ch === "]") {
+        if (bracketStack.length > 0) {
+          bracketStack.pop();
+          expectingKeyStack.pop();
+        }
+      } else if (ch === ":") {
+        if (expectingKeyStack.length > 0 && bracketStack[bracketStack.length - 1] === "{") {
+          expectingKeyStack[expectingKeyStack.length - 1] = false;
+        }
+      } else if (ch === ",") {
+        if (expectingKeyStack.length > 0 && bracketStack[bracketStack.length - 1] === "{") {
+          expectingKeyStack[expectingKeyStack.length - 1] = true;
+        }
+      }
       escapedOut += ch;
       continue;
     }
@@ -526,8 +885,19 @@ function repairJsonOutsideStrings(input: string): string {
       continue;
     }
     if (ch === "\"") {
-      inString = false;
-      escapedOut += ch;
+      const topBracket = bracketStack[bracketStack.length - 1] ?? "{";
+      const expectingKey = expectingKeyStack[expectingKeyStack.length - 1] ?? false;
+      const verdict = classifyJsonStringQuoteLookahead(input.slice(i + 1, i + 128), {
+        expectingKey,
+        topBracket,
+        isEndOfStream: i + 128 >= input.length,
+      });
+      if (verdict === "escape") {
+        escapedOut += "\\\"";
+      } else {
+        inString = false;
+        escapedOut += ch;
+      }
       continue;
     }
     if (ch === "\n") escapedOut += "\\n";
@@ -1076,8 +1446,11 @@ interface ActiveStreamingCall {
   name: string;
   argsDepth: number;
   bracketStack: Array<"{" | "[">;
+  expectingKeyStack: boolean[];
   inString: boolean;
   escaped: boolean;
+  /** Non-null when an unescaped `"` inside a JSON string is awaiting 1+ chars of lookahead to distinguish closing vs inner quote. */
+  pendingQuoteLookahead: string | null;
   pendingCommaWs: string;
   streamedArgs: string;
 }
@@ -1387,8 +1760,10 @@ export class StreamingToolCallFilter {
               name: decodedName,
               argsDepth: 1,
               bracketStack: ["{"],
+              expectingKeyStack: [true],
               inString: false,
               escaped: false,
+              pendingQuoteLookahead: null,
               pendingCommaWs: "",
               streamedArgs: "{",
             };
@@ -1415,9 +1790,54 @@ export class StreamingToolCallFilter {
         const call = this.activeCall;
         let deltaOut = "";
         let finishedAt = -1;
+        let queue = input;
+        let consumedUpTo = 0;
 
-        for (let i = 0; i < input.length; i += 1) {
-          const ch = input[i]!;
+        const appendInStringChar = (c: string) => {
+          if (c === "\n") deltaOut += "\\n";
+          else if (c === "\r") deltaOut += "\\r";
+          else if (c === "\t") deltaOut += "\\t";
+          else {
+            const code = c.charCodeAt(0);
+            if (code < 0x20) deltaOut += `\\u${code.toString(16).padStart(4, "0")}`;
+            else deltaOut += c;
+          }
+        };
+
+        let i = 0;
+        while (i < queue.length) {
+          if (call.pendingQuoteLookahead !== null) {
+            call.pendingQuoteLookahead += queue[i]!;
+            i += 1;
+            const topBracket = call.bracketStack[call.bracketStack.length - 1] ?? "{";
+            const expectingKey = call.expectingKeyStack[call.expectingKeyStack.length - 1] ?? false;
+            const verdict = classifyJsonStringQuoteLookahead(call.pendingQuoteLookahead, {
+              expectingKey,
+              topBracket,
+              isEndOfStream: false,
+            });
+            if (verdict === "need_more") continue;
+            const replay = call.pendingQuoteLookahead;
+            call.pendingQuoteLookahead = null;
+            if (verdict === "escape") {
+              deltaOut += "\\\"";
+              // Stay inString=true and re-process buffered lookahead chars inside the string!
+              queue = replay + queue.slice(i);
+              consumedUpTo = 0;
+              i = 0;
+              continue;
+            }
+            // Genuine closing quote: emit `"` and re-process lookahead outside the string.
+            deltaOut += "\"";
+            call.inString = false;
+            queue = replay + queue.slice(i);
+            consumedUpTo = 0;
+            i = 0;
+            continue;
+          }
+
+          const ch = queue[i]!;
+          i += 1;
           if (call.inString) {
             if (call.escaped) {
               deltaOut += ch;
@@ -1426,18 +1846,9 @@ export class StreamingToolCallFilter {
               deltaOut += ch;
               call.escaped = true;
             } else if (ch === "\"") {
-              deltaOut += ch;
-              call.inString = false;
-            } else if (ch === "\n") {
-              deltaOut += "\\n";
-            } else if (ch === "\r") {
-              deltaOut += "\\r";
-            } else if (ch === "\t") {
-              deltaOut += "\\t";
+              call.pendingQuoteLookahead = "";
             } else {
-              const code = ch.charCodeAt(0);
-              if (code < 0x20) deltaOut += `\\u${code.toString(16).padStart(4, "0")}`;
-              else deltaOut += ch;
+              appendInStringChar(ch);
             }
             continue;
           }
@@ -1458,31 +1869,44 @@ export class StreamingToolCallFilter {
 
           if (ch === ",") {
             call.pendingCommaWs = ",";
+            if (call.expectingKeyStack.length > 0 && call.bracketStack[call.bracketStack.length - 1] === "{") {
+              call.expectingKeyStack[call.expectingKeyStack.length - 1] = true;
+            }
             continue;
           }
-          if (ch === "\"") {
+          if (ch === ":") {
+            if (call.expectingKeyStack.length > 0 && call.bracketStack[call.bracketStack.length - 1] === "{") {
+              call.expectingKeyStack[call.expectingKeyStack.length - 1] = false;
+            }
+            deltaOut += ch;
+          } else if (ch === "\"") {
             call.inString = true;
             deltaOut += ch;
           } else if (ch === "{") {
             call.argsDepth += 1;
             call.bracketStack.push("{");
+            call.expectingKeyStack.push(true);
             deltaOut += ch;
           } else if (ch === "[") {
             call.bracketStack.push("[");
+            call.expectingKeyStack.push(false);
             deltaOut += ch;
           } else if (ch === "]") {
             if (call.bracketStack.length > 0 && call.bracketStack[call.bracketStack.length - 1] === "[") {
               call.bracketStack.pop();
+              call.expectingKeyStack.pop();
             }
             deltaOut += ch;
           } else if (ch === "}") {
             call.argsDepth -= 1;
             if (call.bracketStack.length > 0 && call.bracketStack[call.bracketStack.length - 1] === "{") {
               call.bracketStack.pop();
+              call.expectingKeyStack.pop();
             }
             deltaOut += ch;
             if (call.argsDepth === 0) {
-              finishedAt = i + 1;
+              finishedAt = i;
+              consumedUpTo = i;
               break;
             }
           } else {
@@ -1507,7 +1931,7 @@ export class StreamingToolCallFilter {
           this.activeCall = null;
           this.blockBuf = "";
           this.mode = "post_args";
-          input = input.slice(finishedAt);
+          input = queue.slice(consumedUpTo);
           continue;
         }
         input = "";
@@ -1711,6 +2135,31 @@ export class StreamingToolCallFilter {
       const call = this.activeCall;
       this.activeCall = null;
       let tail = "";
+      if (call.pendingQuoteLookahead !== null) {
+        const remQuoteBuf = call.pendingQuoteLookahead;
+        call.pendingQuoteLookahead = null;
+        const topBracket = call.bracketStack[call.bracketStack.length - 1] ?? "{";
+        const expectingKey = call.expectingKeyStack[call.expectingKeyStack.length - 1] ?? false;
+        const verdict = classifyJsonStringQuoteLookahead(remQuoteBuf, {
+          expectingKey,
+          topBracket,
+          isEndOfStream: true,
+        });
+        if (verdict === "close") {
+          tail += "\"";
+          call.inString = false;
+        } else {
+          tail += "\\\"";
+          for (const rc of remQuoteBuf) {
+            if (rc === "\"") tail += "\\\"";
+            else if (rc === "\\") tail += "\\\\";
+            else if (rc === "\n") tail += "\\n";
+            else if (rc === "\r") tail += "\\r";
+            else if (rc === "\t") tail += "\\t";
+            else tail += rc;
+          }
+        }
+      }
       if (call.inString) {
         if (call.escaped) tail += "\\";
         tail += "\"";

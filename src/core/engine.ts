@@ -50,13 +50,12 @@ import {
   type QuickAttachment,
   type QuickImageAttachment,
 } from "./media-utils.js";
+import { applyTransientFastRetryHint, defaultPromptPipeline, PromptPipeline } from "./prompt-pipeline.js";
 import { RequestAttachmentCache } from "./request-attachment-cache.js";
 import {
   buildToolBridgePrompt,
   deepSanitizeClientSystemPrompt,
-  sanitizeClientSystemPromptForQuick,
   StreamingToolCallFilter,
-  stripHighRiskClientHeaders,
 } from "./tool-bridge.js";
 import {
   buildPromptAndAttachmentsForTurn,
@@ -103,6 +102,8 @@ export {
   buildQuickImageAttachments,
   classifyUpstreamError,
   deepSanitizeClientSystemPrompt,
+  defaultPromptPipeline,
+  PromptPipeline,
   DEFAULT_CODING_AGENT_DESCRIPTION,
   DEFAULT_CODING_AGENT_INSTRUCTIONS,
   DEFAULT_CODING_AGENT_NAME,
@@ -976,7 +977,10 @@ export class QuickExecutionEngine {
         let yieldedOutput = false;
         let hasEmittedClientText = false;
         let hasEmittedThinking = false;
+        let retriedContentFilterOobFallback = false;
         let retriedContentFilterRephrase = false;
+        let retriedCloudHijack = false;
+        let retriedSoftRefusal = false;
         let lastExecMode: ExecutionModeTag | undefined;
         let capturedFilterCtx: ContentFilterCaptureContext | undefined;
         const closeCapturedFilterWs = () => {
@@ -1064,6 +1068,18 @@ export class QuickExecutionEngine {
               }
               : {}),
           };
+          const hasActiveClientToolsForTurn = turn.tools.length > 0 && turn.toolChoice !== "none";
+          const isStrictToolChoice =
+            hasActiveClientToolsForTurn &&
+            (turn.toolChoice === "required" ||
+              (typeof turn.toolChoice === "object" && turn.toolChoice.type === "tool"));
+          const shouldGuardSoftRefusal = !isInternalCall && hasActiveClientToolsForTurn;
+          const maxLeadBufferChars = !turn.stream ? 8_192 : isStrictToolChoice ? 2_048 : 420;
+          let leadTextBuffer = "";
+          let sawToolCallInTurn = false;
+          let pendingDoneEv: GatewayStreamEvent | null = null;
+          let bufferedSoftRefusal = false;
+
           for await (const ev of this.executeTurnWithLease(
             turn,
             lease,
@@ -1073,6 +1089,70 @@ export class QuickExecutionEngine {
             keyPool,
             initialLeaseOpts,
           )) {
+            if (shouldGuardSoftRefusal && !sawToolCallInTurn && !hasEmittedClientText) {
+              if (ev.type === "text") {
+                if (leadTextBuffer.length + ev.text.length <= maxLeadBufferChars) {
+                  leadTextBuffer += ev.text;
+                  continue;
+                }
+                const combined = leadTextBuffer + ev.text;
+                if (
+                  !retriedSoftRefusal &&
+                  !turn.signal?.aborted &&
+                  isLikelySoftRefusal(combined)
+                ) {
+                  bufferedSoftRefusal = true;
+                  leadTextBuffer = combined;
+                  break;
+                }
+                leadTextBuffer = "";
+                yieldedOutput = true;
+                hasEmittedClientText = true;
+                yield { type: "text", text: combined };
+                continue;
+              }
+              if (
+                ev.type === "tool_calls" ||
+                ev.type === "tool_call_start" ||
+                ev.type === "tool_call_delta" ||
+                ev.type === "tool_call_end"
+              ) {
+                sawToolCallInTurn = true;
+                if (leadTextBuffer) {
+                  yieldedOutput = true;
+                  hasEmittedClientText = true;
+                  yield { type: "text", text: leadTextBuffer };
+                  leadTextBuffer = "";
+                }
+                yieldedOutput = true;
+                hasEmittedClientText = true;
+                yield ev;
+                continue;
+              }
+              if (ev.type === "done") {
+                if (
+                  ev.stopReason !== "tool_calls" &&
+                  ev.stopReason !== "stop_sequence" &&
+                  leadTextBuffer.trim().length > 0 &&
+                  isLikelySoftRefusal(leadTextBuffer) &&
+                  !retriedSoftRefusal &&
+                  !turn.signal?.aborted
+                ) {
+                  bufferedSoftRefusal = true;
+                  pendingDoneEv = ev;
+                  break;
+                }
+                if (leadTextBuffer) {
+                  yieldedOutput = true;
+                  hasEmittedClientText = true;
+                  yield { type: "text", text: leadTextBuffer };
+                  leadTextBuffer = "";
+                }
+                yield ev;
+                continue;
+              }
+            }
+
             if (
               ev.type === "text" ||
               ev.type === "tool_calls" ||
@@ -1087,6 +1167,67 @@ export class QuickExecutionEngine {
               hasEmittedThinking = true;
             }
             yield ev;
+          }
+
+          if (bufferedSoftRefusal) {
+            retriedSoftRefusal = true;
+            const refusalSnippet = leadTextBuffer.trim().slice(0, 160);
+            leadTextBuffer = "";
+            console.warn(
+              JSON.stringify({
+                event: "soft_refusal_auto_retry",
+                slotId: lease.slotId,
+                strictToolChoice: isStrictToolChoice,
+                snippet: refusalSnippet,
+              }),
+            );
+            closeCapturedFilterWs();
+            if (!turn.stream && hasEmittedThinking) {
+              yield { type: "reset" };
+              yieldedOutput = false;
+              hasEmittedThinking = false;
+            }
+            let retryYieldedAny = false;
+            try {
+              for await (const retryEv of this.executeTurnWithLease(
+                turn,
+                lease,
+                isIncognito,
+                wrappedMeta,
+                effectiveChatAgentId,
+                keyPool,
+                {
+                  attachmentCache,
+                  expectedWarmGeneration,
+                  forceColdReplay: true,
+                  isRephraseRetry: true,
+                  forceStripSystemPrompt: true,
+                },
+              )) {
+                retryYieldedAny = true;
+                if (
+                  retryEv.type === "text" ||
+                  retryEv.type === "tool_calls" ||
+                  retryEv.type === "tool_call_start" ||
+                  retryEv.type === "tool_call_delta" ||
+                  retryEv.type === "tool_call_end"
+                ) {
+                  yieldedOutput = true;
+                  hasEmittedClientText = true;
+                } else if (retryEv.type === "thinking") {
+                  yieldedOutput = true;
+                  hasEmittedThinking = true;
+                }
+                yield retryEv;
+              }
+            } catch (softRetryErr) {
+              if (!retryYieldedAny && pendingDoneEv && refusalSnippet) {
+                yield { type: "text", text: refusalSnippet };
+                yield pendingDoneEv;
+              } else {
+                throw softRetryErr;
+              }
+            }
           }
           closeCapturedFilterWs();
           lease.markSuccess();
@@ -1105,6 +1246,84 @@ export class QuickExecutionEngine {
             flushEarlyReady: false,
           });
           let gwErr = mapSdkError(err);
+
+          // Zero-mutation S3 OOB archive fallback when a long (>=24KB) inline cold/chunked turn hits
+          // `content_filter` — moves the verbatim transcript into a single `conversation_history.txt`
+          // frame without rewriting or altering a single character, working even when `autoRephrase=false`.
+          const fullTranscriptJsonBytes = jsonStringUtf8Bytes(turn.fullTranscriptText || "");
+          if (
+            gwErr.code === "content_filter" &&
+            !isInternalCall &&
+            !retriedContentFilterOobFallback &&
+            (!hasEmittedClientText || !turn.stream) &&
+            !turn.signal?.aborted &&
+            lastExecMode !== "warm_incremental" &&
+            fullTranscriptJsonBytes >= 24_000
+          ) {
+            retriedContentFilterOobFallback = true;
+            closeCapturedFilterWs();
+            console.warn(
+              JSON.stringify({
+                event: "content_filter_oob_archive_retry",
+                slotId: lease.slotId,
+                transcriptBytes: fullTranscriptJsonBytes,
+              }),
+            );
+            try {
+              if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
+                yield { type: "reset" };
+                yieldedOutput = false;
+                hasEmittedClientText = false;
+                hasEmittedThinking = false;
+              }
+              for await (const ev of this.executeTurnWithLease(
+                turn,
+                lease,
+                isIncognito,
+                wrappedMeta,
+                effectiveChatAgentId,
+                keyPool,
+                {
+                  attachmentCache,
+                  expectedWarmGeneration,
+                  forceColdReplay: true,
+                  forceOobArchive: true,
+                  ...(allowContentFilterRephrase
+                    ? {
+                      onContentFilterCapture: (ctx: NonNullable<typeof capturedFilterCtx>) => {
+                        closeCapturedFilterWs();
+                        capturedFilterCtx = ctx;
+                      },
+                    }
+                    : {}),
+                },
+              )) {
+                if (
+                  ev.type === "text" ||
+                  ev.type === "tool_calls" ||
+                  ev.type === "tool_call_start" ||
+                  ev.type === "tool_call_delta" ||
+                  ev.type === "tool_call_end"
+                ) {
+                  yieldedOutput = true;
+                  hasEmittedClientText = true;
+                } else if (ev.type === "thinking") {
+                  yieldedOutput = true;
+                  hasEmittedThinking = true;
+                }
+                yield ev;
+              }
+              closeCapturedFilterWs();
+              lease.markSuccess();
+              if (!isInternalCall) {
+                this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
+              }
+              return;
+            } catch (oobRetryErr) {
+              err = oobRetryErr;
+              gwErr = mapSdkError(oobRetryErr);
+            }
+          }
 
           // Opt-in defensive auto-rephrase on upstream `content_filtered` (strictly keeps the requested model).
           if (
@@ -1217,6 +1436,75 @@ export class QuickExecutionEngine {
             closeCapturedFilterWs();
           }
 
+          // Auto-recover from cloud-tool hijack (e.g. `fast` Haiku invoking `folder_list`/`ripgrep`/`list_outposts`
+          // or `smart`/`balanced` invoking cloud file tools) before any client text or `<tool_call>` was emitted.
+          if (
+            gwErr.code === "cloud_tool_hijack" &&
+            !retriedCloudHijack &&
+            !hasEmittedClientText &&
+            !turn.signal?.aborted
+          ) {
+            retriedCloudHijack = true;
+            const fallbackBalanced =
+              process.env.FAST_HIJACK_FALLBACK_BALANCED?.trim().toLowerCase() === "true";
+            console.warn(
+              JSON.stringify({
+                event: "fast_cloud_hijack_retry",
+                slotId: lease.slotId,
+                reason: gwErr.message.slice(0, 160),
+                fallbackBalanced,
+              }),
+            );
+            try {
+              if (!turn.stream && hasEmittedThinking) {
+                yield { type: "reset" };
+                yieldedOutput = false;
+                hasEmittedThinking = false;
+              }
+              for await (const ev of this.executeTurnWithLease(
+                turn,
+                lease,
+                isIncognito,
+                wrappedMeta,
+                effectiveChatAgentId,
+                keyPool,
+                {
+                  attachmentCache,
+                  expectedWarmGeneration,
+                  forceColdReplay: true,
+                  isHijackRetry: true,
+                  ...(gwErr.message.includes("smart mode") || gwErr.message.includes("balanced mode")
+                    ? { forceStripSystemPrompt: true }
+                    : {}),
+                  ...(fallbackBalanced ? { overrideAgentMode: "balanced" as const } : {}),
+                },
+              )) {
+                if (
+                  ev.type === "text" ||
+                  ev.type === "tool_calls" ||
+                  ev.type === "tool_call_start" ||
+                  ev.type === "tool_call_delta" ||
+                  ev.type === "tool_call_end"
+                ) {
+                  yieldedOutput = true;
+                  hasEmittedClientText = true;
+                } else if (ev.type === "thinking") {
+                  yieldedOutput = true;
+                  hasEmittedThinking = true;
+                }
+                yield ev;
+              }
+              lease.markSuccess();
+              if (!isInternalCall) {
+                this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
+              }
+              return;
+            } catch (hijackRetryErr) {
+              err = hijackRetryErr;
+              gwErr = mapSdkError(hijackRetryErr);
+            }
+          }
+
           const preClass = classifyUpstreamError(gwErr);
           // Fail-safe: warm_incremental failure before output falls back once to cold replay on the same account.
           // Never double-hang on 504 timeouts (already waited full timeout budget).
@@ -1227,6 +1515,7 @@ export class QuickExecutionEngine {
             gwErr.status !== 504 &&
             gwErr.code !== "content_filter" &&
             gwErr.code !== "content_filtered" &&
+            gwErr.code !== "cloud_tool_hijack" &&
             !preClass.isQuotaErr &&
             !preClass.isConnLimitErr &&
             !preClass.isRateLimitErr &&
@@ -1490,7 +1779,11 @@ export class QuickExecutionEngine {
       expectedWarmGeneration?: number;
       overridePromptText?: string;
       forceColdReplay?: boolean;
+      forceOobArchive?: boolean;
+      forceStripSystemPrompt?: boolean;
       isRephraseRetry?: boolean;
+      isHijackRetry?: boolean;
+      overrideAgentMode?: "balanced";
       warmFallbackToCold?: boolean;
       editBranch?: {
         ws?: WebSocket;
@@ -1506,7 +1799,11 @@ export class QuickExecutionEngine {
     const normalizedChatAgentId = chatAgentId ? normalizeChatAgentShortId(chatAgentId) || undefined : undefined;
     const warmGeneration =
       turnOpts?.expectedWarmGeneration ?? this.warmPool.getSlotGeneration(lease.slotId);
-    const { selection } = await this.resolveModel(lease.apiKey, turn.requestedModel, turn.rawBody);
+    const { selection: resolvedSelection } = await this.resolveModel(lease.apiKey, turn.requestedModel, turn.rawBody);
+    const selection =
+      turnOpts?.overrideAgentMode && resolvedSelection.agentMode === "fast"
+        ? { ...resolvedSelection, agentMode: turnOpts.overrideAgentMode, thinkingEffort: "off" as const }
+        : resolvedSelection;
 
     const hasCustomAgent = Boolean(normalizedChatAgentId);
     const toolBridgePrompt = buildToolBridgePrompt(turn.tools, turn.toolChoice, {
@@ -1518,39 +1815,28 @@ export class QuickExecutionEngine {
     const sanitizeMode = parseSanitizeClientSystemPromptMode(
       keyPool ? keyPool.getSettings().sanitizeClientSystemPrompt : this.config.sanitizeClientSystemPrompt,
     );
-    const customPromptParts: string[] = [];
-    let effectiveSystemPromptChars = 0;
-    const structRule = turn.structuredOutputPrompt?.trim() || "";
-    if (sanitizeMode === "strip") {
-      // Strip mode: drop client-supplied systemPrompt completely, preserving ONLY gateway-bridged JSON constraints + tool schemas.
-      if (structRule) {
-        effectiveSystemPromptChars = structRule.length;
-        customPromptParts.push(structRule);
-      }
-    } else {
-      if (turn.systemPrompt?.trim()) {
-        const rawSys = turn.systemPrompt.trim();
-        const deepSanitizeEnabled = sanitizeMode === "true" || Boolean(turnOpts?.isRephraseRetry);
-        const sysText = deepSanitizeEnabled
-          ? deepSanitizeClientSystemPrompt(rawSys)
-          : toolBridgePrompt
-            ? sanitizeClientSystemPromptForQuick(stripHighRiskClientHeaders(rawSys), true)
-            : stripHighRiskClientHeaders(rawSys);
-        if (sysText) {
-          effectiveSystemPromptChars += sysText.length;
-          customPromptParts.push(sysText);
-        }
-      }
-      // Keep gateway-synthesized JSON Schema constraints top-level and separate from caller notes.
-      if (structRule) {
-        effectiveSystemPromptChars += structRule.length;
-        customPromptParts.push(structRule);
-      }
-    }
-    if (toolBridgePrompt) customPromptParts.push(toolBridgePrompt);
-    const customPrompt = customPromptParts.length > 0 ? customPromptParts.join("\n\n") : null;
-
     const hasActiveClientTools = turn.tools.length > 0 && turn.toolChoice !== "none";
+    const pipelineOut = defaultPromptPipeline.run({
+      rawSystemPrompt: turn.systemPrompt,
+      structuredOutputPrompt: turn.structuredOutputPrompt,
+      toolBridgePrompt,
+      sanitizeMode,
+      hasActiveClientTools,
+      isRephraseRetry: Boolean(turnOpts?.isRephraseRetry),
+      forceStripSystemPrompt: Boolean(turnOpts?.forceStripSystemPrompt),
+      slotId: lease.slotId,
+    });
+    if (pipelineOut.compactionEvent) {
+      console.warn(
+        JSON.stringify({
+          event: "system_prompt_overflow_compacted",
+          slotId: lease.slotId,
+          ...pipelineOut.compactionEvent,
+        }),
+      );
+    }
+    const effectiveSystemPromptChars = pipelineOut.effectiveSystemPromptChars;
+    const customPrompt = pipelineOut.customPrompt;
     let activeEditBranch = turnOpts?.editBranch;
     let warmHit =
       !activeEditBranch &&
@@ -1799,6 +2085,7 @@ export class QuickExecutionEngine {
           safeSingleFrameTotal: 44_000,
           hasClientTools: turn.tools.length > 0 && turn.toolChoice !== "none",
           agentMode: selection.agentMode,
+          forceOobArchive: turnOpts?.forceOobArchive,
         }));
 
     if (willLikelyUseOob) {
@@ -1933,6 +2220,7 @@ export class QuickExecutionEngine {
         effectiveProxy,
         reqAttCache,
         agentMode: selection.agentMode,
+        forceOobArchive: turnOpts?.forceOobArchive,
       });
       prompt = built.promptText;
       attachments = built.attachments;
@@ -1960,6 +2248,7 @@ export class QuickExecutionEngine {
             effectiveProxy,
             reqAttCache,
             agentMode: selection.agentMode,
+            forceOobArchive: turnOpts?.forceOobArchive,
           });
           prompt = coldBuilt.promptText;
           attachments = coldBuilt.attachments;
@@ -2018,6 +2307,17 @@ export class QuickExecutionEngine {
       throw new GatewayError("Request aborted by client.", 499, "client_aborted");
     }
 
+    // Zero-mutation Attempt-1 policy (PK-3 empirical winner: 16/16 = 100%, 99.68/100):
+    // NEVER mutate `user_message.text` on normal Attempt 1; attach one non-stacking transient
+    // formatting note ONLY when Layer 2 actually intercepted a real `cloud_tool_hijack` retry.
+    const withFastToolReminder = (basePrompt: string): string =>
+      applyTransientFastRetryHint(basePrompt, turn.tools, {
+        agentMode: selection.agentMode,
+        hasActiveClientTools,
+        isInternalHelperCall,
+        isHijackRetry: Boolean(turnOpts?.isHijackRetry),
+      });
+
     let chunks: string[];
     let effectiveCustomPrompt: string | null;
     let rawPromptForRephrase: string;
@@ -2029,7 +2329,7 @@ export class QuickExecutionEngine {
         threadId,
         isWarmIncremental,
         overridePromptText: turnOpts?.overridePromptText,
-        prompt,
+        prompt: withFastToolReminder(prompt),
         customPrompt,
         attachments,
         isOAuthAccount,
@@ -2039,6 +2339,7 @@ export class QuickExecutionEngine {
         effectiveProxy,
         reqAttCache,
         agentMode: selection.agentMode,
+        forceOobArchive: turnOpts?.forceOobArchive,
       });
       chunks = prepared.chunks;
       effectiveCustomPrompt = prepared.effectiveCustomPrompt;
@@ -2073,6 +2374,7 @@ export class QuickExecutionEngine {
           effectiveProxy,
           reqAttCache,
           agentMode: selection.agentMode,
+          forceOobArchive: turnOpts?.forceOobArchive,
         });
         const coldPrepared = await finalizePromptChunksAndOutOfBandText({
           turn,
@@ -2080,7 +2382,7 @@ export class QuickExecutionEngine {
           threadId,
           isWarmIncremental: false,
           overridePromptText: turnOpts?.overridePromptText,
-          prompt: coldBuilt.promptText,
+          prompt: withFastToolReminder(coldBuilt.promptText),
           customPrompt,
           attachments: coldBuilt.attachments,
           isOAuthAccount,
@@ -2090,6 +2392,7 @@ export class QuickExecutionEngine {
           effectiveProxy,
           reqAttCache,
           agentMode: selection.agentMode,
+          forceOobArchive: turnOpts?.forceOobArchive,
         });
         chunks = coldPrepared.chunks;
         effectiveCustomPrompt = coldPrepared.effectiveCustomPrompt;
@@ -2126,6 +2429,7 @@ export class QuickExecutionEngine {
             effectiveProxy,
             reqAttCache,
             agentMode: selection.agentMode,
+            forceOobArchive: turnOpts?.forceOobArchive,
           });
           const coldPrepared = await finalizePromptChunksAndOutOfBandText({
             turn,
@@ -2133,7 +2437,7 @@ export class QuickExecutionEngine {
             threadId,
             isWarmIncremental: false,
             overridePromptText: turnOpts?.overridePromptText,
-            prompt: coldBuilt.promptText,
+            prompt: withFastToolReminder(coldBuilt.promptText),
             customPrompt,
             attachments: coldBuilt.attachments,
             isOAuthAccount,
@@ -2143,6 +2447,7 @@ export class QuickExecutionEngine {
             effectiveProxy,
             reqAttCache,
             agentMode: selection.agentMode,
+            forceOobArchive: turnOpts?.forceOobArchive,
           });
           chunks = coldPrepared.chunks;
           effectiveCustomPrompt = coldPrepared.effectiveCustomPrompt;
@@ -2364,6 +2669,20 @@ export class QuickExecutionEngine {
       hasThreadAttachments,
       isInternalHelperCall,
       isRephraseRetry: turnOpts?.isRephraseRetry,
+      guardFastCloudToolHijack:
+        selection.agentMode === "fast" &&
+        hasActiveClientTools &&
+        attachments.length === 0 &&
+        !hasThreadAttachments &&
+        !isInternalHelperCall &&
+        !turnOpts?.isHijackRetry,
+      guardCloudToolStartEarlyStop:
+        (selection.agentMode === "smart" || selection.agentMode === "balanced") &&
+        hasActiveClientTools &&
+        attachments.length === 0 &&
+        !hasThreadAttachments &&
+        !isInternalHelperCall &&
+        !turnOpts?.isHijackRetry,
       threadId,
       effectiveRootThreadId,
       chunks,

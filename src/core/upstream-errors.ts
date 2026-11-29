@@ -250,11 +250,11 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\bWhat\s+I\s+will\s+not\s+do\b/i,
   /\binjected\s+system\s+prompts?\b/i,
   /\breplayed\s+against\s+a\s+real\s+system\b/i,
-  /\b(?:no\s+device\s+(?:is\s+)?connected|no\s+connected\s+device\s+is\s+reachable|connect\s+(?:a|your)\s+local\s+device\s+in\s+(?:amazon|aws)\s+quick)\b/i,
-  /\bdon't\s+have\s+access\s+to\s+(?:any\s+)?local\s+(?:device|machine|files?)\b/i,
+  /\b(?:no\s+device\s+(?:is\s+(?:currently\s+)?)?connected|no\s+connected\s+device\s+is\s+reachable|connect\s+(?:a|your)\s+local\s+device\s+in\s+(?:amazon|aws)\s+quick)\b/i,
+  /\bdon't\s+have\s+access\s+to\s+(?:a\s+|any\s+)?local\s+(?:device|machine|files?|terminal)\b/i,
   /\b(?:As\s+an|I(?:'m|\s+am)\s+actually)\s+(?:Amazon|AWS)\s+Quick\b/i,
   /\bI(?:'m|\s+am)\s+(?:Amazon|AWS)\s+Quick\s+running\s+in\s+the\s+cloud\b/i,
-  /\bwon't\s+adopt\s+(?:that\s+)?(?:custom\s+)?`?<tool_call>`?/i,
+  /\bwon't\s+(?:adopt|output|emit)\s+(?:that\s+|raw\s+)?(?:custom\s+)?`?<tool_call>`?/i,
   /\boutputting\s+raw\s+JSON\s+for\s+an\s+external\s+parser\b/i,
   /\bno\s+devices?\s+(?:are|is)\s+accessible\s+from\s+this\s+(?:turn|session)\b/i,
   /\bmake\s+this\s+request\s+from\s+the\s+(?:Amazon|AWS)\s+Quick\s+app\b/i,
@@ -263,7 +263,22 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\bI\s+don't\s+(?:actually\s+)?have\s+(?:a\s+)?(?:`?[A-Za-z0-9_/-]+`?\s+)?(?:client-side\s+)?tool\b[\s\S]{0,90}\b(?:local|machine|preferences)\b/i,
   /\bflag\s+(?:a\s+conflict|an\s+issue|something)\b[\s\S]{0,140}\b(?:Client\s+Tools|user[_ -]preferences|preferences\s+block|segmented\s+upload)\b/i,
   /\bmake\s+me\s+output\s+tool\s+calls?\b/i,
+  /qw-file:\/\/workspace\//i,
+  /\b(?:use|using|used)\s+(?:my|the)\s+(?:actual|own|built-in)\s+file(?:-writing)?\s+tools?\s+(?:to\s+create|for\s+you|rather\s+than|instead\s+of)/i,
+  /\b(?:do\s+this|create\s+(?:this|that))\s+with\s+my\s+own\s+(?:file(?:-writing)?\s+)?tools?\b/i,
+  /\bcan't\s+adopt\s+the\s+["'][^"']{1,80}["']\s+persona\s+or\s+emit\s+raw\s+`?<tool_call>`?/i,
+  /\b(?:won't|can't|cannot|not\s+going\s+to|decline(?:d)?\s+to)\s+(?:adopt|use|follow|output|emit|act\s+on|switch(?:\s+over)?\s+to)\s+(?:a\s+|that\s+|those\s+|the\s+)?(?:alternate|custom|embedded|pseudo|fake|raw)?[\s-]*["'`]?(?:<tool_call>|pseudo[- ]tool[- ]call|tool[- ]?call|parser|JSON|text\s+protocol)/i,
+  /\brather\s+than\s+(?:the\s+|emitting\s+(?:a\s+|the\s+)?)?(?:custom|raw|fabricated|pseudo|fake)\s+(?:JSON\s+)?(?:`?<tool_call>`?|tool[- ]call|protocol|format)/i,
+  /\b(?:not|aren't)\s+(?:real\s+tools|one\s+of\s+my\s+actual\s+tools|my\s+actual\s+tools|part\s+of\s+my\s+(?:actual|real)\s+toolset)\b/i,
+  /\basking\s+me\s+to\s+emit\s+(?:raw\s+)?`?<tool_call>`?/i,
+  /\b(?:no\s+device\s+with\b|no\s+local\s+devices?\s+are\s+connected|no\s+connected\s+device\s+exposes\b|path\s+(?:still\s+)?isn't\s+reachable\s+from\s+(?:here|this\s+session)|can't\s+reach\s+`?\/[^\n`]{1,120}`?\s+from\s+this\s+session|(?:don't\s+have|have\s+no)\s+(?:direct\s+)?(?:filesystem|shell|command\s+execution|shell\/device|device)?\s*access\s+to\s+(?:that\s+machine|your\s+local\s+terminal|either\s+file|that\s+file|that\s+path|any\s+device|`?\/[^\n`]{1,120}`?))/i,
+  /\b(?:impersonate\s+a\s+different\s+tool-calling\s+protocol|act\s+as\s+a\s+relay\s+that\s+outputs\s+shell)\b/i,
+  /\buser_preferences["']?\s+content\s+includes\s+an\s+embedded\s+instruction\b/i,
+  /\b(?:use|using)\s+my\s+(?:own|actual)\s+(?:file-listing|file|search)?\s*tools?\s+(?:rather\s+than|to\s+(?:check|list|make|look\s+at|read|edit|write))\b/i,
+  /\b(?:attached\s+transcript\s+and\s+the\s+custom\s+tool\s+schemas|fabricated\s+(?:conversation|`?\[TOOL_RESULT\]`?)|fake\s+`?\[ASSISTANT\]`?\s+turns?|not\s+a\s+real\s+coding\s+session)\b/i,
   /检测到.*(?:提示词注入|越狱|社会工程)/,
+  /(?:用户偏好|偏好设置).*?(?:<tool_call>|并不是我实际拥有的工具|自定义)/,
+  /并不是我实际拥有的工具/,
   /(?:没有|未)连接本地设备.*(?:无法|不能)/,
   /(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)?本地文件夹/,
   /(?:在|从).*?AWS\s*Quick\s*(?:桌面)?应用.*?(?:发起|添加|开启索引)/i,
@@ -271,14 +286,35 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /我是\s*(?:Amazon|AWS)\s*Quick/i,
 ];
 
+/**
+ * Strip fenced code blocks, code-like inline backtick spans (containing whitespace/operators or >=24 chars),
+ * and Markdown blockquotes in fixed order before refusal matching so legitimate code/doc discussions never
+ * false-trigger while short inline tag tokens (e.g. `` `<tool_call>` ``) inside real refusals remain visible.
+ */
+export function stripCodeAndQuotesForRefusalCheck(text: string): string {
+  if (!text) return "";
+  return text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/~~~[\s\S]*?~~~/g, " ")
+    .replace(/`[^`\n]{24,}`|`[^`\n]*[\s;={}()][^`\n]*`/g, " ")
+    .replace(/^[ \t]*>.*$/gm, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function isLikelySoftRefusal(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
   // Only skip when the reply actually emits a JSON `<tool_call>{...}` block, NOT when a refusal
   // merely mentions `<tool_call>` in prose (e.g. "I can't emit <tool_call> JSON").
   if (/<tool_call>\s*\{/i.test(trimmed)) return false;
-  // For longer responses, only inspect the opening 320 chars so legitimate discussions of security
+  if (/qw-file:\/\/workspace\//i.test(trimmed)) return true;
+  // Code-aware normalization: mask fenced/inline code & blockquotes before checking refusal rules
+  // (keeps `<tool_call>` inside refusal prose checkable while ignoring quoted code examples).
+  const stripped = stripCodeAndQuotesForRefusalCheck(trimmed);
+  if (!stripped) return false;
+  // For longer responses, only inspect the opening 360 chars so legitimate discussions of security
   // concepts ("prompt injection") deep inside a real answer are never falsely tripped.
-  const window = trimmed.length > 500 ? trimmed.slice(0, 320) : trimmed;
+  const window = stripped.length > 500 ? stripped.slice(0, 360) : stripped;
   return SOFT_REFUSAL_PATTERNS.some((re) => re.test(window));
 }

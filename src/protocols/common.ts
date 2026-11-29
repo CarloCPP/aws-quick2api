@@ -12,7 +12,8 @@ export interface CollectedTurnResult {
   thinking: string;
   text: string;
   toolCalls: NormalizedToolCall[];
-  stopReason: "stop" | "tool_calls" | "length";
+  stopReason: "stop" | "tool_calls" | "length" | "stop_sequence";
+  stopSequence?: string;
   metrics: TurnTokenMetrics;
 }
 
@@ -43,7 +44,8 @@ export async function collectTurnEvents(
   let thinking = "";
   let text = "";
   let toolCalls: NormalizedToolCall[] = [];
-  let stopReason: "stop" | "tool_calls" | "length" = "stop";
+  let stopReason: "stop" | "tool_calls" | "length" | "stop_sequence" = "stop";
+  let stopSequence: string | undefined;
   let metrics: TurnTokenMetrics = {
     inputTokens: 1,
     outputTokens: 1,
@@ -57,6 +59,7 @@ export async function collectTurnEvents(
       text = "";
       toolCalls = [];
       stopReason = "stop";
+      stopSequence = undefined;
     } else if (ev.type === "thinking") {
       if (ev.lateRoutingCorrection && ev.actualRoutedModel) {
         const upgraded = upgradeRoutedHeaderExact(thinking, ev.actualRoutedModel);
@@ -72,7 +75,10 @@ export async function collectTurnEvents(
       if (ev.metrics.resolvedModel) {
         thinking = upgradeRoutedHeaderExact(thinking, ev.metrics.resolvedModel);
       }
-    } else if (ev.type === "done") stopReason = ev.stopReason;
+    } else if (ev.type === "done") {
+      stopReason = ev.stopReason;
+      stopSequence = ev.stopSequence;
+    }
   }
 
   if (toolCalls.length === 0 && opts?.allowedToolNames && opts.allowedToolNames.size > 0 && text) {
@@ -81,10 +87,11 @@ export async function collectTurnEvents(
       text = recovered.cleanText;
       toolCalls = opts.disableParallelToolUse ? recovered.toolCalls.slice(0, 1) : recovered.toolCalls;
       stopReason = "tool_calls";
+      stopSequence = undefined;
     }
   }
 
-  return { thinking, text, toolCalls, stopReason, metrics };
+  return { thinking, text, toolCalls, stopReason, ...(stopSequence !== undefined ? { stopSequence } : {}), metrics };
 }
 
 /**

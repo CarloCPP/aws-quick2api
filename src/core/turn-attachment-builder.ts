@@ -23,12 +23,11 @@ import { normalizeSystemReminderTagsForUpstream, stripHighRiskClientHeaders } fr
 import { GatewayError, type ParsedProtocolTurn } from "./types.js";
 
 export const MAX_INLINE_CHUNKS = 12;
-// Empirically calibrated OOB vs inline-first split (measured live across 60KB–180KB):
-// - Pure chat & `balanced` (Sonnet): fast 1-frame OOB at >46.5KB (~5.6–6.3s, 100% tool pass on Sonnet).
-// - `smart` (Opus 5.5), `advanced` (Opus Max), & `fast` (Haiku) with client tools: stay inline-first
-//   (2–4 pure-text frames with `attachments: []`, intermediate ack frames on `fast` with `thinking_effort: "off"`)
-//   up to 185KB (~60 turns) so AWS Quick's attachment file-agent affordance never hijacks local `<tool_call>` tools.
-export const DEFAULT_TOOL_OOB_MIN_PROMPT_BYTES = 185_000;
+// Empirically calibrated OOB vs inline-first split (Stage 1 PK-4 56-req real-codebase A/B curve):
+// - Pure chat & `balanced` (Sonnet): fast 1-frame OOB at >46.5KB.
+// - `smart` / `advanced` / `fast` with client tools: stay inline-first (2–3 frames) up to 140KB,
+//   then switch to 1-frame S3 OOB (eliminates 5-chunk latency spikes at 150–185KB: -24% P50 / -34% P95).
+export const DEFAULT_TOOL_OOB_MIN_PROMPT_BYTES = 140_000;
 const MAX_SAFE_INLINE_OOB_THRESHOLD_BYTES = 460_000;
 
 export function resolveToolOobMinPromptBytes(): number {
@@ -50,6 +49,7 @@ export function shouldOffloadPromptToOob(params: {
   agentMode?: string;
   isWarmIncremental?: boolean;
   hasExistingAttachments?: boolean;
+  forceOobArchive?: boolean;
 }): boolean {
   const {
     promptJsonBytes,
@@ -59,8 +59,10 @@ export function shouldOffloadPromptToOob(params: {
     agentMode,
     isWarmIncremental,
     hasExistingAttachments,
+    forceOobArchive,
   } = params;
   if (promptJsonBytes <= 2_048) return false;
+  if (forceOobArchive && promptJsonBytes > 4_096) return true;
   if (promptJsonBytes + customPromptBytes <= safeSingleFrameTotal) return false;
   // On already-warm incremental turns (e.g. a single >46.5KB `[TOOL_RESULT]`) or turns that already
   // carry cloud attachments (`direct_chat` is already `false`), offload directly in 1 OOB frame
@@ -87,6 +89,7 @@ export interface TurnAttachmentBuildInput {
   effectiveProxy?: string;
   reqAttCache?: RequestAttachmentCache;
   agentMode?: string;
+  forceOobArchive?: boolean;
 }
 
 export async function buildPromptAndAttachmentsForTurn(
@@ -106,6 +109,7 @@ export async function buildPromptAndAttachmentsForTurn(
     effectiveProxy,
     reqAttCache,
     agentMode,
+    forceOobArchive,
   } = input;
 
   const rawSourceImages = incremental ? (turn.incrementalImages ?? []) : turn.images;
@@ -274,6 +278,7 @@ export async function buildPromptAndAttachmentsForTurn(
           hasClientTools: hasClientToolsForImg,
           agentMode,
           isWarmIncremental: incremental,
+          forceOobArchive,
         });
       const willChunkInline = approxTextBytes > baseSafeForImg && !willUseOutOfBandText;
       const adaptiveImageBudget = willUseOutOfBandText
@@ -337,6 +342,7 @@ export async function buildPromptAndAttachmentsForTurn(
           agentMode,
           isWarmIncremental: incremental,
           hasExistingAttachments: true,
+          forceOobArchive,
         })
       ) {
         const suffix = incremental ? `_${crypto.randomUUID().slice(0, 4)}` : "";
@@ -410,6 +416,7 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
   effectiveProxy?: string;
   reqAttCache?: RequestAttachmentCache;
   agentMode?: string;
+  forceOobArchive?: boolean;
 }): Promise<{
   chunks: string[];
   effectiveCustomPrompt: string | null;
@@ -430,6 +437,7 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
     effectiveProxy,
     reqAttCache,
     agentMode,
+    forceOobArchive,
   } = params;
   let prompt = params.prompt;
   let customPrompt = params.customPrompt;
@@ -450,7 +458,8 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
     // Offload to an OOB `.txt` attachment only when warranted:
     // - pure chat & `balanced` (Sonnet): >46.5KB single frame (fast 1-frame OOB);
     // - `smart` / `advanced` / `fast` client-tool sessions: inline-first up to ~185KB (2–4 frames, `attachments: []`)
-    //   to prevent AWS Quick's attachment file-agent mode from hijacking 20–60 turn coding cold-replays.
+    //   to prevent AWS Quick's attachment file-agent mode from hijacking 20–60 turn coding cold-replays,
+    //   unless `forceOobArchive` is set on automatic `content_filtered` recovery.
     if (
       shouldOffloadPromptToOob({
         promptJsonBytes,
@@ -460,6 +469,7 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
         agentMode,
         isWarmIncremental,
         hasExistingAttachments: attachments.length > 0,
+        forceOobArchive,
       })
     ) {
       const uploadTimeoutSignal = turn.signal

@@ -183,11 +183,40 @@ export function buildOutOfBandContextPrompt(
   return [header, "", ...bodyParts].join("\n") + toolFooter;
 }
 
+/**
+ * Fast pixel-header & stream integrity check so corrupted/truncated client images fail immediately
+ * with `400 invalid_image` (<0.5ms) instead of reaching AWS Quick and triggering `502 service_error`
+ * failovers across healthy accounts in the pool.
+ */
+async function validateDecodableImageBuffer(buf: Buffer, mimeHint: string): Promise<{ width: number; height: number }> {
+  try {
+    const meta = await sharp(buf).metadata();
+    const width = meta.width || 0;
+    const height = meta.height || 0;
+    if (width <= 0 || height <= 0) {
+      throw new Error("missing dimensions");
+    }
+    // For compact images (<=128KB), also decode pixel stream (`failOn: "error"`) to catch truncated/corrupt
+    // zlib IDAT or Huffman data whose 16-byte header still looked superficially valid.
+    if (buf.byteLength <= 131_072) {
+      await sharp(buf, { failOn: "error" }).raw().toBuffer();
+    }
+    return { width, height };
+  } catch {
+    throw new GatewayError(
+      `Invalid or corrupted image payload (${mimeHint || "image"}); could not decode image data.`,
+      400,
+      "invalid_image",
+    );
+  }
+}
+
 async function compressImageForQuickFrame(
   buf: Buffer,
   mimeType: string,
   maxBase64Chars: number,
 ): Promise<{ buf: Buffer; mimeType: string; base64: string }> {
+  await validateDecodableImageBuffer(buf, mimeType);
   const maxRawBytes = Math.floor(maxBase64Chars / 4) * 3;
   if (buf.byteLength <= maxRawBytes) {
     const origBase64 = buf.toString("base64");
@@ -353,15 +382,9 @@ export async function prepareHighResImageForOutOfBand(
 ): Promise<{ buf: Buffer; mimeType: string }> {
   const baseMime = mimeType.split(";")[0]?.trim().toLowerCase() || "image/png";
   const normMime = baseMime === "image/jpg" ? "image/jpeg" : baseMime;
+  const { width: w, height: h } = await validateDecodableImageBuffer(buf, normMime);
   if (OAUTH_DIRECT_IMAGE_MIMES.has(normMime) && buf.byteLength <= MAX_HIGHRES_RAW_BYTES) {
-    try {
-      const meta = await sharp(buf).metadata();
-      const w = meta.width || 0;
-      const h = meta.height || 0;
-      if (w <= MAX_HIGHRES_IMAGE_DIMENSION && h <= MAX_HIGHRES_IMAGE_DIMENSION) {
-        return { buf, mimeType: normMime };
-      }
-    } catch {
+    if (w <= MAX_HIGHRES_IMAGE_DIMENSION && h <= MAX_HIGHRES_IMAGE_DIMENSION) {
       return { buf, mimeType: normMime };
     }
   }
@@ -394,9 +417,6 @@ export async function prepareHighResImageForOutOfBand(
     }
     return { buf: outBuf, mimeType: "image/jpeg" };
   } catch {
-    if (OAUTH_DIRECT_IMAGE_MIMES.has(normMime)) {
-      return { buf, mimeType: normMime };
-    }
     throw new GatewayError(
       `Unsupported or corrupted image format (${normMime}); could not convert to JPEG/PNG for AWS Quick upload.`,
       400,

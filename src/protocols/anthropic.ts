@@ -11,6 +11,7 @@ import {
 } from "../core/types.js";
 import { computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialogItem } from "../utils/hash.js";
 import { deriveConversationAffinityKey } from "../core/session-affinity.js";
+import { parseStopSequences } from "../core/stop-sequence-matcher.js";
 import { formatHistoryToolCall } from "../core/tool-bridge.js";
 import { resolveKnownModelId } from "../services/model-catalog.js";
 import { buildStructuredOutputBridgePrompt, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
@@ -30,10 +31,14 @@ function parseAnthropicImageBlock(block: Record<string, unknown>): NormalizedIma
   const source = block.source;
   if (!isRecord(source)) return null;
   if (source.type === "base64" && typeof source.data === "string") {
+    const clean = source.data.replace(/\s+/g, "");
+    if (!clean) {
+      throw new GatewayError("Invalid or empty base64 image data.", 400, "invalid_image");
+    }
     const mimeType = typeof source.media_type === "string" && source.media_type.trim()
       ? source.media_type.trim().toLowerCase()
       : "image/png";
-    return { mimeType, data: source.data.replace(/\s+/g, "") };
+    return { mimeType, data: clean };
   }
   if (source.type === "url" && typeof source.url === "string") {
     return parseDataUrlOrRemoteImage(source.url);
@@ -356,6 +361,7 @@ export function parseAnthropicMessagesRequest(
   const structuredOutputPrompt = isRecord(body.output_config)
     ? buildStructuredOutputBridgePrompt(body.output_config.format, "output_config.format")
     : null;
+  const stopSequences = parseStopSequences(body.stop_sequences, "stop_sequences", { allowSingleString: false });
 
   const rawBody: Record<string, unknown> = { ...body };
 
@@ -533,6 +539,7 @@ export function parseAnthropicMessagesRequest(
     ...(trailingImages.length ? { trailingImages } : {}),
     hasToolResults: items.some((it) => it.hasTools) || trailingToolResults.length > 0,
     stream: body.stream === true,
+    ...(stopSequences ? { stopSequences } : {}),
     estimatedInputTokens: estimateAnthropicTokens(body),
     signal
   };
@@ -642,11 +649,18 @@ export const anthropicMessagesAdapter: ProtocolAdapter = {
   parse: (body, headers, signal) => parseAnthropicMessagesRequest(body, headers, signal),
   async collectJson(events, turn) {
     const id = `msg_${crypto.randomUUID().replace(/-/g, "")}`;
-    const { thinking, text, toolCalls, stopReason: rawStop, metrics } = await collectTurnEvents(
+    const { thinking, text, toolCalls, stopReason: rawStop, stopSequence, metrics } = await collectTurnEvents(
       events,
       toolRecoverySetsForTurn(turn),
     );
-    const stopReason = rawStop === "tool_calls" ? "tool_use" : rawStop === "length" ? "max_tokens" : "end_turn";
+    const stopReason =
+      rawStop === "tool_calls"
+        ? "tool_use"
+        : rawStop === "length"
+          ? "max_tokens"
+          : rawStop === "stop_sequence"
+            ? "stop_sequence"
+            : "end_turn";
 
     const content: Array<Record<string, unknown>> = [];
     if (thinking) {
@@ -666,7 +680,7 @@ export const anthropicMessagesAdapter: ProtocolAdapter = {
       model: turn.requestedModel,
       content,
       stop_reason: stopReason,
-      stop_sequence: null,
+      stop_sequence: stopReason === "stop_sequence" ? (stopSequence ?? null) : null,
       usage: stabilizeAnthropicUsage(metrics, turn),
     };
   },
@@ -843,10 +857,15 @@ export const anthropicMessagesAdapter: ProtocolAdapter = {
             ? "tool_use"
             : ev.stopReason === "length"
               ? "max_tokens"
-              : "end_turn";
+              : ev.stopReason === "stop_sequence"
+                ? "stop_sequence"
+                : "end_turn";
           yield sse("message_delta", {
             type: "message_delta",
-            delta: { stop_reason: stopReason, stop_sequence: null },
+            delta: {
+              stop_reason: stopReason,
+              stop_sequence: stopReason === "stop_sequence" ? (ev.stopSequence ?? null) : null,
+            },
             usage: stabilizeAnthropicUsage(metrics, turn),
           });
           yield sse("message_stop", { type: "message_stop" });

@@ -245,7 +245,7 @@ function sendHtml(res: http.ServerResponse, html: string, nonce = ""): void {
 /** Sampling / length hints AWS Quick cannot honour. Accepted for compatibility, but declared in a header. */
 const IGNORED_REQUEST_PARAMS = [
   "temperature", "top_p", "top_k", "max_tokens", "max_completion_tokens", "max_output_tokens",
-  "stop", "stop_sequences", "seed", "presence_penalty", "frequency_penalty", "logit_bias", "logprobs"
+  "seed", "presence_penalty", "frequency_penalty", "logit_bias", "logprobs"
 ] as const;
 
 function ignoredParamsHeader(body: unknown): Record<string, string> {
@@ -945,146 +945,146 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
           res.once("finish", release);
         }
         try {
-        const ua = sanitizeUserAgent(req.headers["user-agent"]);
-        const recordedIp = config.recordClientIp !== false ? clientIpOf(req, config.trustProxy) : "";
-        const traceId = config.enableDashboard
-          ? traceLogger.startTrace(protocolEntry.tag, turn, {
-            keyId: clientKeyId,
-            keyName: clientAuth.keyName,
-            ...(clientAuth.accountGroup ? { accountGroup: clientAuth.accountGroup } : {}),
-            clientIp: recordedIp,
-            userAgent: ua,
-          })
-          : null;
-        try {
-          const canonicalModelId = resolveKnownModelId(turn.requestedModel) ?? turn.requestedModel;
-          await assertModelExists(canonicalModelId);
-          modelAccess.assertModelAllowed(canonicalModelId);
-          clientKeys.assertModelPermitted(clientAuth, canonicalModelId);
-          clientKeys.tryReserveRequest(clientKeyId);
-        } catch (err) {
-          const gwErr = mapSdkError(err);
-          traceLogger.finishError(traceId, gwErr.status, gwErr.message);
-          throw gwErr;
-        }
-        const ledgerMeta = { account: "", execMode: "", usedProxy: false, startedAt: Date.now() };
-        const sanitizeHeaderVal = (v?: string): string | undefined => {
-          if (!v) return undefined;
-          const clean = v.replace(/[^\x21-\x7e]/g, "").slice(0, 128);
-          return clean || undefined;
-        };
-        const routingHeadersState: { mode?: string; effort?: string; routedModel?: string } = {};
-        const buildProtocolResponseHeaders = (): Record<string, string> => {
-          const mode = sanitizeHeaderVal(routingHeadersState.mode);
-          const effort = sanitizeHeaderVal(routingHeadersState.effort);
-          const routedModel = sanitizeHeaderVal(routingHeadersState.routedModel);
-          return {
-            ...ignoredParamsHeader(turn.rawBody),
-            ...(mode ? { "x-quick-mode": mode } : {}),
-            ...(effort ? { "x-quick-effort": effort } : {}),
-            ...(routedModel ? { "x-quick-routed-model": routedModel } : {}),
-          };
-        };
-        let flushEarlyArmed: boolean | undefined;
-        let flushEarlyListener: ((armed: boolean) => void) | null = null;
-        const setFlushEarlyArmed = (armed: boolean) => {
-          flushEarlyArmed = armed;
-          flushEarlyListener?.(armed);
-        };
-        const flushEarlyController = {
-          subscribe(cb: (armed: boolean) => void) {
-            flushEarlyListener = cb;
-            if (flushEarlyArmed !== undefined) cb(flushEarlyArmed);
-            return () => {
-              if (flushEarlyListener === cb) flushEarlyListener = null;
-            };
-          },
-        };
-        const rawEvents = engine.executeTurnWithPool(
-          turn,
-          keyPool,
-          (meta) => {
-            traceLogger.bindExecutionMeta(traceId, meta);
-            ledgerMeta.account = meta.accountLabel || meta.maskedKey;
-            ledgerMeta.execMode = meta.execMode;
-            ledgerMeta.usedProxy = Boolean(meta.usedProxy);
-            if (meta.agentMode) routingHeadersState.mode = meta.agentMode;
-            if (meta.thinkingEffort) routingHeadersState.effort = meta.thinkingEffort;
-            if (meta.flushEarlyReady === false) {
-              routingHeadersState.routedModel = undefined;
-            }
-            if (meta.resolvedModel) routingHeadersState.routedModel = meta.resolvedModel;
-            if (meta.flushEarlyReady !== undefined) {
-              setFlushEarlyArmed(meta.flushEarlyReady !== false);
-            }
-          },
-          { accountGroup: clientAuth.accountGroup },
-        );
-        const events = tapStreamWithLedger(
-          tapStreamWithTrace(rawEvents, traceId, clientKeyId),
-          {
-            model: turn.requestedModel,
-            key: clientAuth.keyName || "master",
-            ip: recordedIp,
-            ua,
-            protocol: protocolEntry.tag,
-            stream: Boolean(turn.stream),
-            meta: ledgerMeta
+          const ua = sanitizeUserAgent(req.headers["user-agent"]);
+          const recordedIp = config.recordClientIp !== false ? clientIpOf(req, config.trustProxy) : "";
+          const traceId = config.enableDashboard
+            ? traceLogger.startTrace(protocolEntry.tag, turn, {
+              keyId: clientKeyId,
+              keyName: clientAuth.keyName,
+              ...(clientAuth.accountGroup ? { accountGroup: clientAuth.accountGroup } : {}),
+              clientIp: recordedIp,
+              userAgent: ua,
+            })
+            : null;
+          try {
+            const canonicalModelId = resolveKnownModelId(turn.requestedModel) ?? turn.requestedModel;
+            await assertModelExists(canonicalModelId);
+            modelAccess.assertModelAllowed(canonicalModelId);
+            clientKeys.assertModelPermitted(clientAuth, canonicalModelId);
+            clientKeys.tryReserveRequest(clientKeyId);
+          } catch (err) {
+            const gwErr = mapSdkError(err);
+            traceLogger.finishError(traceId, gwErr.status, gwErr.message);
+            throw gwErr;
           }
-        );
+          const ledgerMeta = { account: "", execMode: "", usedProxy: false, startedAt: Date.now() };
+          const sanitizeHeaderVal = (v?: string): string | undefined => {
+            if (!v) return undefined;
+            const clean = v.replace(/[^\x21-\x7e]/g, "").slice(0, 128);
+            return clean || undefined;
+          };
+          const routingHeadersState: { mode?: string; effort?: string; routedModel?: string } = {};
+          const buildProtocolResponseHeaders = (): Record<string, string> => {
+            const mode = sanitizeHeaderVal(routingHeadersState.mode);
+            const effort = sanitizeHeaderVal(routingHeadersState.effort);
+            const routedModel = sanitizeHeaderVal(routingHeadersState.routedModel);
+            return {
+              ...ignoredParamsHeader(turn.rawBody),
+              ...(mode ? { "x-quick-mode": mode } : {}),
+              ...(effort ? { "x-quick-effort": effort } : {}),
+              ...(routedModel ? { "x-quick-routed-model": routedModel } : {}),
+            };
+          };
+          let flushEarlyArmed: boolean | undefined;
+          let flushEarlyListener: ((armed: boolean) => void) | null = null;
+          const setFlushEarlyArmed = (armed: boolean) => {
+            flushEarlyArmed = armed;
+            flushEarlyListener?.(armed);
+          };
+          const flushEarlyController = {
+            subscribe(cb: (armed: boolean) => void) {
+              flushEarlyListener = cb;
+              if (flushEarlyArmed !== undefined) cb(flushEarlyArmed);
+              return () => {
+                if (flushEarlyListener === cb) flushEarlyListener = null;
+              };
+            },
+          };
+          const rawEvents = engine.executeTurnWithPool(
+            turn,
+            keyPool,
+            (meta) => {
+              traceLogger.bindExecutionMeta(traceId, meta);
+              ledgerMeta.account = meta.accountLabel || meta.maskedKey;
+              ledgerMeta.execMode = meta.execMode;
+              ledgerMeta.usedProxy = Boolean(meta.usedProxy);
+              if (meta.agentMode) routingHeadersState.mode = meta.agentMode;
+              if (meta.thinkingEffort) routingHeadersState.effort = meta.thinkingEffort;
+              if (meta.flushEarlyReady === false) {
+                routingHeadersState.routedModel = undefined;
+              }
+              if (meta.resolvedModel) routingHeadersState.routedModel = meta.resolvedModel;
+              if (meta.flushEarlyReady !== undefined) {
+                setFlushEarlyArmed(meta.flushEarlyReady !== false);
+              }
+            },
+            { accountGroup: clientAuth.accountGroup },
+          );
+          const events = tapStreamWithLedger(
+            tapStreamWithTrace(rawEvents, traceId, clientKeyId),
+            {
+              model: turn.requestedModel,
+              key: clientAuth.keyName || "master",
+              ip: recordedIp,
+              ua,
+              protocol: protocolEntry.tag,
+              stream: Boolean(turn.stream),
+              meta: ledgerMeta
+            }
+          );
 
-        if (turn.stream) {
-          let flushEarly = false;
-          if (keyPool.enabledKeyCount(clientAuth.accountGroup) > 0) {
-            if (
-              (protocolEntry.tag === "anthropic-messages" && turn.tools.length > 0) ||
-              turn.images.length > 0 ||
-              (turn.files && turn.files.length > 0) ||
-              /(?:smart|think|max)/i.test(turn.requestedModel)
-            ) {
-              flushEarly = true;
-            } else {
-              const transcriptStr = turn.fullTranscriptText || "";
-              const sysStr = turn.systemPrompt || "";
-              // Fast UTF-16 length lower-bound avoids UTF-8 byte scans and `JSON.stringify(turn.tools)` on large payloads.
-              if (transcriptStr.length + sysStr.length > SSE_EARLY_FLUSH_BYTES) {
+          if (turn.stream) {
+            let flushEarly = false;
+            if (keyPool.enabledKeyCount(clientAuth.accountGroup) > 0) {
+              if (
+                (protocolEntry.tag === "anthropic-messages" && turn.tools.length > 0) ||
+                turn.images.length > 0 ||
+                (turn.files && turn.files.length > 0) ||
+                /(?:smart|think|max)/i.test(turn.requestedModel)
+              ) {
                 flushEarly = true;
               } else {
-                const textBytes = Buffer.byteLength(transcriptStr, "utf8") + Buffer.byteLength(sysStr, "utf8");
-                if (textBytes > SSE_EARLY_FLUSH_BYTES) {
+                const transcriptStr = turn.fullTranscriptText || "";
+                const sysStr = turn.systemPrompt || "";
+                // Fast UTF-16 length lower-bound avoids UTF-8 byte scans and `JSON.stringify(turn.tools)` on large payloads.
+                if (transcriptStr.length + sysStr.length > SSE_EARLY_FLUSH_BYTES) {
                   flushEarly = true;
-                } else if (turn.tools.length > 0) {
-                  flushEarly = textBytes + Buffer.byteLength(JSON.stringify(turn.tools), "utf8") > SSE_EARLY_FLUSH_BYTES;
+                } else {
+                  const textBytes = Buffer.byteLength(transcriptStr, "utf8") + Buffer.byteLength(sysStr, "utf8");
+                  if (textBytes > SSE_EARLY_FLUSH_BYTES) {
+                    flushEarly = true;
+                  } else if (turn.tools.length > 0) {
+                    flushEarly = textBytes + Buffer.byteLength(JSON.stringify(turn.tools), "utf8") > SSE_EARLY_FLUSH_BYTES;
+                  }
                 }
               }
             }
+            await pipeSseStream(
+              res,
+              protocolAdapter.streamSse(events, turn),
+              (err) => protocolAdapter.formatSseErrorFrame(err),
+              buildProtocolResponseHeaders,
+              {
+                flushEarly,
+                ...(flushEarly
+                  ? {
+                    flushEarlyController,
+                    ...(options.flushEarlyDelayMs !== undefined ? { flushEarlyDelayMs: options.flushEarlyDelayMs } : {}),
+                    ...(options.flushEarlyMaxTotalWaitMs !== undefined
+                      ? { flushEarlyMaxTotalWaitMs: options.flushEarlyMaxTotalWaitMs }
+                      : {}),
+                  }
+                  : {}),
+                ...(protocolEntry.tag === "anthropic-messages"
+                  ? { postStartKeepAliveFrame: 'event: ping\ndata: {"type":"ping"}\n\n' }
+                  : {}),
+              }
+            );
+          } else {
+            const json = await protocolAdapter.collectJson(events, turn);
+            sendJson(res, 200, json, { allowCors: true, extraHeaders: buildProtocolResponseHeaders() });
           }
-          await pipeSseStream(
-            res,
-            protocolAdapter.streamSse(events, turn),
-            (err) => protocolAdapter.formatSseErrorFrame(err),
-            buildProtocolResponseHeaders,
-            {
-              flushEarly,
-              ...(flushEarly
-                ? {
-                  flushEarlyController,
-                  ...(options.flushEarlyDelayMs !== undefined ? { flushEarlyDelayMs: options.flushEarlyDelayMs } : {}),
-                  ...(options.flushEarlyMaxTotalWaitMs !== undefined
-                    ? { flushEarlyMaxTotalWaitMs: options.flushEarlyMaxTotalWaitMs }
-                    : {}),
-                }
-                : {}),
-              ...(protocolEntry.tag === "anthropic-messages"
-                ? { postStartKeepAliveFrame: 'event: ping\ndata: {"type":"ping"}\n\n' }
-                : {}),
-            }
-          );
-        } else {
-          const json = await protocolAdapter.collectJson(events, turn);
-          sendJson(res, 200, json, { allowCors: true, extraHeaders: buildProtocolResponseHeaders() });
-        }
-        return;
+          return;
         } finally {
           releaseConcurrency?.();
         }
