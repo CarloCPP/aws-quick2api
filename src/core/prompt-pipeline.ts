@@ -1,12 +1,14 @@
 import { jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES } from "./media-utils.js";
 import {
+  defaultSystemPromptStrategyRegistry,
+  runIdeBoilerplateTrim,
+  type SystemPromptStrategyRegistry,
+} from "./system-prompt-strategies.js";
+import {
   buildFastClientToolPromptReminder,
   compactOverflowingSystemPromptForCustomSlot,
-  deepSanitizeClientSystemPrompt,
   normalizeSystemReminderTagsForUpstream,
-  sanitizeClientSystemPromptForQuick,
   stripHighRiskClientHeaders,
-  trimRedundantIdeBoilerplateWhenToolsActive,
 } from "./tool-bridge.js";
 import type { NormalizedTool, SanitizeClientSystemPromptMode } from "./types.js";
 
@@ -24,7 +26,6 @@ export interface PromptPipelineContext {
   readonly toolBridgePrompt: string;
   readonly sanitizeMode: SanitizeClientSystemPromptMode;
   readonly hasActiveClientTools: boolean;
-  readonly isRephraseRetry: boolean;
   readonly forceStripSystemPrompt: boolean;
   readonly slotId?: string;
   /** Mutable working system prompt text transformed across stages. */
@@ -33,7 +34,7 @@ export interface PromptPipelineContext {
   appliedStages: string[];
   /** Non-empty when compaction reduced an overflowing/bloated system prompt. */
   compactionEvent?: {
-    reason: "ide_boilerplate_trimmed" | "single_frame_budget";
+    reason: "ide_boilerplate_trimmed" | "whitelist_ide_diet" | "single_frame_budget";
     beforeBytes: number;
     afterBytes: number;
     maxSysBytes?: number;
@@ -57,6 +58,11 @@ export interface PromptPipelineResult {
 export class PromptPipeline {
   private readonly stages: PromptPipelineStage[] = [];
   private readonly stageNames = new Set<string>();
+  private readonly strategyRegistry: SystemPromptStrategyRegistry;
+
+  constructor(strategyRegistry: SystemPromptStrategyRegistry = defaultSystemPromptStrategyRegistry) {
+    this.strategyRegistry = strategyRegistry;
+  }
 
   registerStage(stage: PromptPipelineStage): this {
     const name = stage?.name?.trim();
@@ -84,7 +90,6 @@ export class PromptPipeline {
     toolBridgePrompt?: string;
     sanitizeMode: SanitizeClientSystemPromptMode;
     hasActiveClientTools: boolean;
-    isRephraseRetry?: boolean;
     forceStripSystemPrompt?: boolean;
     slotId?: string;
     disabledStages?: ReadonlySet<string>;
@@ -95,19 +100,16 @@ export class PromptPipeline {
     if (input.sanitizeMode === "strip" || input.forceStripSystemPrompt) {
       const parts: string[] = [];
       let effectiveSystemPromptChars = 0;
-      // When auto-recovering from a soft refusal / cloud hijack (`forceStripSystemPrompt`),
-      // preserve Claude Code's compact deferred-tool index (`The following deferred tools are now
-      // available via ToolSearch:...`) so `ToolSearch` can still discover deferred MCP tools.
-      if (input.forceStripSystemPrompt && input.sanitizeMode !== "strip" && input.rawSystemPrompt) {
-        const deferredMatch =
-          /(?:^|\n)(The following deferred tools are now available via ToolSearch[^\n]*\n[\s\S]{1,2500}?)(?=\n\n|$)/i.exec(
-            input.rawSystemPrompt,
-          );
-        if (deferredMatch?.[1]?.trim()) {
-          const deferredBlock = deferredMatch[1].trim();
-          effectiveSystemPromptChars += deferredBlock.length;
-          parts.push(deferredBlock);
-        }
+      const stripStrategy = this.strategyRegistry.resolve("strip");
+      const stripped = stripStrategy.transform({
+        sysText: input.rawSystemPrompt?.trim() || "",
+        rawSystemPrompt: input.rawSystemPrompt || "",
+        hasTools: input.hasActiveClientTools || Boolean(toolBridgePrompt),
+        preserveDeferredToolSearch: Boolean(input.forceStripSystemPrompt && input.sanitizeMode !== "strip"),
+      });
+      if (stripped.sysText) {
+        effectiveSystemPromptChars += stripped.sysText.length;
+        parts.push(stripped.sysText);
       }
       if (structRule) {
         effectiveSystemPromptChars += structRule.length;
@@ -128,7 +130,6 @@ export class PromptPipeline {
       toolBridgePrompt,
       sanitizeMode: input.sanitizeMode,
       hasActiveClientTools: input.hasActiveClientTools,
-      isRephraseRetry: Boolean(input.isRephraseRetry),
       forceStripSystemPrompt: Boolean(input.forceStripSystemPrompt),
       slotId: input.slotId,
       sysText: rawSys,
@@ -168,8 +169,10 @@ export class PromptPipeline {
   }
 }
 
-export function createDefaultPromptPipeline(): PromptPipeline {
-  const pipeline = new PromptPipeline();
+export function createDefaultPromptPipeline(
+  strategyRegistry: SystemPromptStrategyRegistry = defaultSystemPromptStrategyRegistry,
+): PromptPipeline {
+  const pipeline = new PromptPipeline(strategyRegistry);
 
   pipeline
     .registerStage({
@@ -187,10 +190,26 @@ export function createDefaultPromptPipeline(): PromptPipeline {
         Boolean(ctx.sysText) &&
         !ctx.hasActiveClientTools &&
         !ctx.toolBridgePrompt &&
-        ctx.sanitizeMode !== "true" &&
-        !ctx.isRephraseRetry,
+        ctx.sanitizeMode !== "true",
       apply: (ctx) => {
         ctx.sysText = normalizeSystemReminderTagsForUpstream(ctx.sysText);
+      },
+    })
+    .registerStage({
+      name: "whitelist_ide_system_prompt",
+      phase: "sanitize",
+      enabled: (ctx) =>
+        Boolean(ctx.sysText) &&
+        ctx.sanitizeMode === "whitelist" &&
+        (ctx.hasActiveClientTools || Boolean(ctx.toolBridgePrompt)),
+      apply: (ctx) => {
+        const res = strategyRegistry.resolve("whitelist").transform({
+          sysText: ctx.sysText,
+          rawSystemPrompt: ctx.rawSystemPrompt,
+          hasTools: true,
+        });
+        ctx.sysText = res.sysText;
+        if (res.compactionEvent) ctx.compactionEvent = res.compactionEvent;
       },
     })
     .registerStage({
@@ -198,16 +217,19 @@ export function createDefaultPromptPipeline(): PromptPipeline {
       phase: "sanitize",
       enabled: (ctx) =>
         Boolean(ctx.sysText) &&
+        ctx.sanitizeMode !== "whitelist" &&
         (ctx.sanitizeMode === "true" ||
-          ctx.isRephraseRetry ||
           ctx.hasActiveClientTools ||
           Boolean(ctx.toolBridgePrompt)),
       apply: (ctx) => {
-        if (ctx.sanitizeMode === "true" || ctx.isRephraseRetry) {
-          ctx.sysText = deepSanitizeClientSystemPrompt(ctx.sysText);
-        } else {
-          ctx.sysText = sanitizeClientSystemPromptForQuick(ctx.sysText, true);
-        }
+        const strategy = strategyRegistry.resolve(ctx.sanitizeMode === "true" ? "true" : "false");
+        const res = strategy.transform({
+          sysText: ctx.sysText,
+          rawSystemPrompt: ctx.rawSystemPrompt,
+          hasTools: ctx.hasActiveClientTools || Boolean(ctx.toolBridgePrompt),
+        });
+        ctx.sysText = res.sysText;
+        if (res.compactionEvent) ctx.compactionEvent = res.compactionEvent;
       },
     })
     .registerStage({
@@ -215,19 +237,13 @@ export function createDefaultPromptPipeline(): PromptPipeline {
       phase: "budget",
       enabled: (ctx) =>
         Boolean(ctx.sysText) &&
+        ctx.sanitizeMode !== "whitelist" &&
         (ctx.hasActiveClientTools || Boolean(ctx.toolBridgePrompt)) &&
         ctx.sysText.length >= 6_000,
       apply: (ctx) => {
-        const beforeBytes = jsonStringUtf8Bytes(ctx.sysText);
-        const trimmed = trimRedundantIdeBoilerplateWhenToolsActive(ctx.sysText);
-        if (trimmed.length < ctx.sysText.length) {
-          ctx.sysText = trimmed;
-          ctx.compactionEvent = {
-            reason: "ide_boilerplate_trimmed",
-            beforeBytes,
-            afterBytes: jsonStringUtf8Bytes(trimmed),
-          };
-        }
+        const res = runIdeBoilerplateTrim(ctx.sysText);
+        ctx.sysText = res.sysText;
+        if (res.compactionEvent) ctx.compactionEvent = res.compactionEvent;
       },
     })
     .registerStage({

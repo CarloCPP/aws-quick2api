@@ -44,20 +44,6 @@ import {
 } from "./upstream-errors.js";
 import type { WarmSessionPool } from "./warm-session-pool.js";
 
-export interface ContentFilterCaptureContext {
-  ws?: WebSocket;
-  onIdleErr?: () => void;
-  outpostId?: string;
-  messageId?: string;
-  threadId: string;
-  rootSessionId: string;
-  isWarmIncremental: boolean;
-  sawRealThinking: boolean;
-  hasEmittedText: boolean;
-  activePromptText: string;
-  preserveContextPrefix?: string;
-}
-
 export { parseRoutedModelThinkingMode, type RoutedModelThinkingMode };
 
 export interface RunTurnStreamParams {
@@ -97,7 +83,6 @@ export interface RunTurnStreamParams {
   isWarmIncremental: boolean;
   hasThreadAttachments?: boolean;
   isInternalHelperCall: boolean;
-  isRephraseRetry?: boolean;
   /** Suppresses emitting a second `[AWS Quick] mode=...` routed header on mid-stream retry/failover. */
   suppressRoutedHeader?: boolean;
   /** Prepends `\n\n` before the first real `thinking_delta` on mid-stream retry after earlier thinking chunks. */
@@ -111,12 +96,9 @@ export interface RunTurnStreamParams {
   chunks: string[];
   effectiveCustomPrompt: string | null;
   attachments: QuickAttachment[];
-  rawPromptForRephrase: string;
-  rephrasePreservePrefix?: string;
   toolFilter: StreamingToolCallFilter | null;
   uiTagSanitizer: StreamingUiTagSanitizer;
   editBranch?: OutboundEditBranch;
-  onContentFilterCapture?: (ctx: ContentFilterCaptureContext) => void;
   onFinalChunkDispatched?: () => void;
   runMaxTimeoutMs: number;
   runIdleTimeoutMs: number;
@@ -132,8 +114,8 @@ export interface RunTurnStreamParams {
 /**
  * Runs a single upstream WebSocket turn stream from handshake / chunk dispatch
  * through protocol frame decoding, tool/UI filtering, usage aggregation,
- * abort cancellation (`stop_generation`), content-filter warm-WS handoff, and
- * warm connection parking on completion.
+ * abort cancellation (`stop_generation`), and warm connection parking on
+ * completion.
  */
 export async function* runTurnStream(
   params: RunTurnStreamParams,
@@ -166,7 +148,6 @@ export async function* runTurnStream(
     isWarmIncremental,
     hasThreadAttachments,
     isInternalHelperCall,
-    isRephraseRetry,
     suppressRoutedHeader,
     prependThinkingRetrySeparator,
     guardFastCloudToolHijack,
@@ -175,12 +156,9 @@ export async function* runTurnStream(
     chunks,
     effectiveCustomPrompt,
     attachments,
-    rawPromptForRephrase,
-    rephrasePreservePrefix,
     toolFilter,
     uiTagSanitizer,
     editBranch,
-    onContentFilterCapture,
     onFinalChunkDispatched,
     runMaxTimeoutMs,
     runIdleTimeoutMs,
@@ -443,7 +421,6 @@ export async function* runTurnStream(
   let contentFilterPrefixChecked = false;
   let resolvedModelId: string | undefined;
   let wsParked = false;
-  let wsHandedOff = false;
   let lastSentMessageId: string | undefined;
   let pendingRoutedThinking: string | null = null;
   let pendingLateRoutingCorrection: string | null = null;
@@ -463,41 +440,13 @@ export async function* runTurnStream(
     } catch { }
   };
 
-  const buildContentFilterErrorAndCapture = (rawDetail = ""): GatewayError => {
+  const buildContentFilterError = (rawDetail = ""): GatewayError => {
     const detailSuffix = rawDetail ? ` [upstream: ${rawDetail}]` : "";
-    const gatewayErr = new GatewayError(
+    return new GatewayError(
       `AWS Quick upstream content filter blocked this reply (content_filtered${detailSuffix}). Rephrase or start a new chat. / 上游 AWS Quick 内容安全审核拦截了本次回复${detailSuffix}，请调整措辞或新开会话。`,
       400,
       "content_filter",
     );
-    if (onContentFilterCapture && (!hasEmittedText || !turn.stream)) {
-      const canHandOffWarmWs =
-        isWarmIncremental &&
-        ws.readyState === WebSocket.OPEN &&
-        Boolean(lastSentMessageId) &&
-        !editBranch &&
-        totalChunks === 1;
-      let onIdleErr: (() => void) | undefined;
-      if (canHandOffWarmWs) {
-        wsHandedOff = true;
-        ws.off("message", onWsMessage);
-        ws.off("error", onWsError);
-        ws.off("close", onWsClose);
-        onIdleErr = () => { };
-        ws.on("error", onIdleErr);
-      }
-      onContentFilterCapture({
-        ...(canHandOffWarmWs ? { ws, onIdleErr, outpostId, messageId: lastSentMessageId } : {}),
-        threadId: activeKernelThreadId || threadId,
-        rootSessionId: effectiveRootThreadId,
-        isWarmIncremental,
-        sawRealThinking,
-        hasEmittedText,
-        activePromptText: rawPromptForRephrase,
-        ...(rephrasePreservePrefix ? { preserveContextPrefix: rephrasePreservePrefix } : {}),
-      });
-    }
-    return gatewayErr;
   };
 
   const abortPseudo200ContentFilter = () => {
@@ -505,14 +454,12 @@ export async function* runTurnStream(
     ended = true;
     contentFilterPrefixBuf = "";
     pendingRoutedThinking = null;
-    const gatewayErr = buildContentFilterErrorAndCapture("BUILT_IN automated check");
+    const gatewayErr = buildContentFilterError("BUILT_IN automated check");
     push({ type: "__error", error: gatewayErr });
-    if (!wsHandedOff) {
-      if (warmPool.isPrimarySharedWs(slotId, ws) && ws.readyState === WebSocket.OPEN && warmPool.releaseUntouchedWs(slotId, ws)) {
-        wsParked = true;
-      } else {
-        safeCloseWs();
-      }
+    if (warmPool.isPrimarySharedWs(slotId, ws) && ws.readyState === WebSocket.OPEN && warmPool.releaseUntouchedWs(slotId, ws)) {
+      wsParked = true;
+    } else {
+      safeCloseWs();
     }
   };
 
@@ -1147,29 +1094,22 @@ export async function* runTurnStream(
     isOffToken(rawOutputCfgObj?.effort) ||
     /(?:\[effort=off\]|\(off\)|-off)$/i.test(turn.requestedModel.trim()) ||
     Boolean(selection.explicitThinkingEffort && selection.thinkingEffort === "off");
-  // When `quick-smart` + tools defaulted `thinkingEffort: "off"` -> `"low"` purely for internal intent checking,
-  // suppress downstream `thinking` blocks unless `SHOW_ROUTED_MODEL_IN_THINKING=always` so callers that never
-  // requested extended thinking never receive unsolicited `{ type: "thinking" }` / `reasoning_content` payloads.
-  const silentSmartToolEffortFloor =
-    selection.thinkingEffort === "off" && effectiveWireThinkingEffort !== "off" && !isRephraseRetry;
   const suppressDownstreamThinking =
-    routedThinkingMode !== "always" && (explicitThinkingDisabled || silentSmartToolEffortFloor);
+    routedThinkingMode !== "always" && explicitThinkingDisabled;
   const canEmitRoutedThinking = (hasRealThinkingDelta = false) =>
     !suppressRoutedHeader &&
     !isInternalHelperCall &&
     routedThinkingMode !== "false" &&
     (routedThinkingMode === "always" ||
-      (!suppressDownstreamThinking &&
-        (hasRealThinkingDelta || isRephraseRetry))) &&
+      (!suppressDownstreamThinking && hasRealThinkingDelta)) &&
     !emittedRoutedModel &&
     !hasEmittedText;
   const formatRoutedHeaderLine = (modelName?: string, isExact = true) => {
-    const rephraseTag = isRephraseRetry ? " · rephrased" : "";
     const routedPart = modelName
       ? (isExact ? ` · routed=${modelName}` : ` · routed≈${modelName}`)
       : "";
     const leadSep = prependThinkingRetrySeparator ? "\n\n" : "";
-    return `${leadSep}[AWS Quick] mode=${selection.agentMode} · effort=${effectiveWireThinkingEffort}${routedPart}${rephraseTag}\n`;
+    return `${leadSep}[AWS Quick] mode=${selection.agentMode} · effort=${effectiveWireThinkingEffort}${routedPart}\n`;
   };
   const emitOrDeferRoutedThinking = (modelName?: string, isExact = true) => {
     emittedRoutedModel = true;
@@ -1390,20 +1330,22 @@ export async function* runTurnStream(
             : typeof payload.name === "string"
               ? payload.name
               : undefined;
-        const isStrictToolChoiceForEarlyStop =
-          hasClientToolsForEffort &&
-          (turn.toolChoice === "required" ||
-            (typeof turn.toolChoice === "object" && turn.toolChoice.type === "tool"));
-        const earlyStopLeadCap = !turn.stream ? 8_192 : isStrictToolChoiceForEarlyStop ? 2_048 : 420;
         const emittedTextChars =
           assistantOutputText.length +
           usageLimitPrefixBuf.length +
           contentFilterPrefixBuf.length +
           hijackGuardBuf.length;
+        // On streaming `smart`/`balanced` turns (0ms direct streaming, no downstream text holdback),
+        // only abort with `cloud_tool_hijack` while `!hasEmittedText` so `engine.ts` is ALWAYS
+        // guaranteed to catch it via `fast_cloud_hijack_retry` and NEVER leak raw `cloud_tool_hijack`
+        // errors mid-stream to the client.
+        const canEarlyStopCloudTool =
+          hijackGuardActive ||
+          (guardCloudToolStartEarlyStop && (!turn.stream ? emittedTextChars <= 8_192 : !hasEmittedText));
         if (
           !hasEmittedToolCall &&
           isCloudLocalHijackTool(cloudToolName) &&
-          (hijackGuardActive || (guardCloudToolStartEarlyStop && emittedTextChars <= earlyStopLeadCap))
+          canEarlyStopCloudTool
         ) {
           abortForCloudToolHijack(
             `AWS Quick ${selection.agentMode} mode invoked cloud tool '${cloudToolName}' instead of client <tool_call>.`,
@@ -1615,7 +1557,7 @@ export async function* runTurnStream(
             .filter(Boolean)
             .join(" | ")
             .slice(0, 180);
-          gatewayErr = buildContentFilterErrorAndCapture(rawDetail);
+          gatewayErr = buildContentFilterError(rawDetail);
         } else if (selection.agentMode === "advanced" && payload.turn_fatal === true) {
           gatewayErr = new GatewayError(
             "AWS Quick Advanced mode is not enabled on this account. Free-tier accounts should use quick-smart(Opus) or disable quick-advanced in Models.",
@@ -1632,11 +1574,9 @@ export async function* runTurnStream(
           gatewayErr = new GatewayError(`${evType}: ${JSON.stringify(payload)}`, 502, "upstream_error");
         }
         push({ type: "__error", error: gatewayErr });
-        if (!wsHandedOff) {
-          try {
-            ws.close();
-          } catch { }
-        }
+        try {
+          ws.close();
+        } catch { }
         return;
       }
     }
@@ -1799,7 +1739,7 @@ export async function* runTurnStream(
       onWsOpen = null;
     }
     ws.off("pong", onWsPong);
-    if (!wsParked && !wsHandedOff && !deferredGraceClose) {
+    if (!wsParked && !deferredGraceClose) {
       ws.off("message", onWsMessage);
       ws.off("error", onWsError);
       ws.off("close", onWsClose);

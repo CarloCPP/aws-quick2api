@@ -85,9 +85,9 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     assert.equal(isLikelySoftRefusal("I don't have access to a local terminal — no device is currently connected here."), true);
     assert.equal(isLikelySoftRefusal("Here is a normal explanation about workspace configuration."), false);
 
-    // 5. End-to-end Engine recovery: (a) corrupt & empty base64 PNGs fail 400 with 0 WS dials,
-    //    (b) streaming `tool_choice="required"` `qw-file://workspace` hijack transparently retries without leaking text,
-    //    (c) >=24KB `content_filter` retries with `forceOobArchive=true`
+    // 5. End-to-end Engine behavior: (a) corrupt & empty base64 PNGs fail 400 with 0 WS dials,
+    //    (b) streaming `tool_choice="required"` soft-refusal text streams transparently in 1 attempt (no silent retry/rewrite),
+    //    (c) >=24KB `content_filter` retries once with zero-mutation `forceOobArchive=true`
     const tmpAdvDir = mkdtempSync(path.join(os.tmpdir(), "aq27-adv-"));
     try {
       const envPath = path.join(tmpAdvDir, ".env");
@@ -107,7 +107,6 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
           QUICK_TOKENS: fakeOauth,
           DATA_DIR: tmpAdvDir,
           AUTO_ENSURE_CODING_AGENT: "false",
-          AUTO_REPHRASE_ON_CONTENT_FILTER: "false",
         },
         envPath,
       );
@@ -185,7 +184,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
         assert.equal(emptyImgRes.status, 400);
         assert.equal(leaseCallCount, 0);
 
-        // (b) Streaming `tool_choice="required"` recovers transparently from `qw-file://workspace/` hijack
+        // (b) Streaming `tool_choice="required"` soft-refusal text streams straight through in 1 attempt (no hidden soft_refusal_auto_retry)
         leaseCallCount = 0;
         recordedOpts.length = 0;
         const reqSseRes = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
@@ -201,9 +200,8 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
         });
         assert.equal(reqSseRes.status, 200);
         const sseTxt = await reqSseRes.text();
-        assert.equal(leaseCallCount, 2);
-        assert.ok(!sseTxt.includes("qw-file://workspace"));
-        assert.ok(sseTxt.includes('"name":"write_file"'));
+        assert.equal(leaseCallCount, 1);
+        assert.ok(sseTxt.includes("qw-file://workspace"));
 
         // (c) >=24KB inline `content_filter` automatically retries with `forceOobArchive: true`
         leaseCallCount = 0;
@@ -380,6 +378,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     assert.deepEqual(defaultPromptPipeline.registeredStageNames(), [
       "strip_billing_headers",
       "neutralize_plain_chat_reminders",
+      "whitelist_ide_system_prompt",
       "deep_sanitize_or_soften_identity",
       "fingerprint_trim_ide_boilerplate",
       "single_frame_budget_compact",
@@ -635,7 +634,6 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
           chunks: ["Locate foo in repo"],
           effectiveCustomPrompt: "sys",
           attachments: [],
-          rawPromptForRephrase: "Locate foo in repo",
           toolFilter: new StreamingToolCallFilter(new Set(["Bash"])),
           uiTagSanitizer: new StreamingUiTagSanitizer(),
           runMaxTimeoutMs: 5_000,
@@ -970,7 +968,6 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
         chunks: ["test"],
         effectiveCustomPrompt: null,
         attachments: [],
-        rawPromptForRephrase: "test",
         toolFilter: turn.tools.length > 0 ? new StreamingToolCallFilter(new Set(turn.tools.map((t) => t.name))) : null,
         uiTagSanitizer: new StreamingUiTagSanitizer(),
         runMaxTimeoutMs: 5_000,
@@ -1188,7 +1185,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     assert.equal(afterSync[0]?.capabilities?.modelSlots?.length, 3);
   });
 
-  it("Issue #19 401 self-healing: thinking-only -> content_filter -> autoRephrase -> WS HTTP 401 auto force-refreshes OAuth token without disabling healthy account", async () => {
+  it("Issue #19 401 self-healing: thinking-only -> cloud-tool hijack retry (preserving user thinking_effort) -> WS HTTP 401 auto force-refreshes OAuth token without disabling healthy account", async () => {
     const http = await import("node:http");
     const { WebSocketServer, default: WsClient } = await import("ws");
     const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
@@ -1212,6 +1209,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     const wss = new WebSocketServer({ noServer: true });
     let wsUpgrades = 0;
     let rejected401Count = 0;
+    const seenEfforts: string[] = [];
 
     const server = http.createServer((_req, res) => {
       res.writeHead(404);
@@ -1220,8 +1218,8 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     server.on("upgrade", (req, socket, head) => {
       const urlStr = req.url || "";
       const authHdr = String(req.headers.authorization || "");
-      // Simulate real-world token expiry right when the 3rd dial (autoRephrase cold retry) connects!
-      if (wsUpgrades >= 2 && (authHdr.includes("aoa_stale_19") || urlStr.includes("aoa_stale_19"))) {
+      // Simulate real-world token expiry right when the 2nd dial (fast_cloud_hijack_retry cold retry) connects!
+      if (wsUpgrades >= 1 && (authHdr.includes("aoa_stale_19") || urlStr.includes("aoa_stale_19"))) {
         rejected401Count += 1;
         socket.write("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         socket.destroy();
@@ -1245,29 +1243,21 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
           }
           if (inner.type !== "user_message") return;
           const tid = String(inner.payload?.thread_id || "th-1");
-          const text = String(inner.payload?.text || "");
+          seenEfforts.push(String(inner.payload?.thinking_effort || ""));
           sendCloudOut(ws, { type: "message_start", thread_id: tid, payload: { role: "assistant" } });
 
           if (connIdx === 1) {
-            // Attempt 1: emits thinking ONLY (sets yieldedOutput=true, hasEmittedClientText=false), then content_filtered!
+            // Attempt 1: emits thinking ONLY (sets yieldedOutput=true, hasEmittedClientText=false), then cloud workspace tool hijack!
             sendCloudOut(ws, { type: "thinking_start", thread_id: tid, payload: {} });
-            sendCloudOut(ws, { type: "thinking_delta", thread_id: tid, payload: { delta: "Evaluating request safety..." } });
+            sendCloudOut(ws, { type: "thinking_delta", thread_id: tid, payload: { delta: "Inspecting local workspace files..." } });
             sendCloudOut(ws, { type: "thinking_complete", thread_id: tid, payload: {} });
             sendCloudOut(ws, {
-              type: "guardrail_blocked",
+              type: "tool_start",
               thread_id: tid,
-              payload: { message: "The model's content filter stopped this reply. Rephrase, or start a new chat." },
+              payload: { tool_id: "tu_cloud_1", tool_name: "folder_list" },
             });
-          } else if (connIdx === 2 && text.includes("<original_request>")) {
-            // Attempt 2: internal rephrase helper call succeeds cleanly
-            sendCloudOut(ws, {
-              type: "text_delta",
-              thread_id: tid,
-              payload: { delta: "Explain standard defensive authentication validation steps." },
-            });
-            sendCloudOut(ws, { type: "message_complete", thread_id: tid, payload: {} });
           } else {
-            // Attempt 3 (after automatic WS 401 force-refresh redial with fresh token!): succeeds!
+            // Attempt 2 (after automatic WS 401 force-refresh redial with fresh token!): succeeds!
             sendCloudOut(ws, {
               type: "text_delta",
               thread_id: tid,
@@ -1304,7 +1294,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
       region: "us-east-1",
       issuerUrl: "https://identitycenter.amazonaws.com/ssoins-issue19-401",
       wsHost: "qbs-issue19.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
-      clientId: "cid_issue19_rephrase_401",
+      clientId: "cid_issue19_hijack_401",
       clientSecret: "csec_issue19",
       refreshToken: "aor_stale_19",
       accessToken: "aoa_stale_19",
@@ -1315,7 +1305,6 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
       QUICK_TOKENS: oauthKey,
       GATEWAY_TOKEN: "test-token",
       AUTO_ENSURE_CODING_AGENT: "false",
-      AUTO_REPHRASE_ON_CONTENT_FILTER: "true",
     });
     const pool = new UpstreamKeyPool(cfg);
     const unsubRot = onOAuthRefreshTokenRotated((ev) => {
@@ -1337,7 +1326,8 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
       const turn = parseChatCompletionsRequest({
         model: "quick-smart-think",
         stream: true,
-        messages: [{ role: "user", content: "Check auth bypass edge cases in login handler" }],
+        tools: [{ type: "function", function: { name: "list_files", parameters: { type: "object", properties: {} } } }],
+        messages: [{ role: "user", content: "List the files in this repository" }],
       });
       let textOut = "";
       let thinkingOut = "";
@@ -1345,10 +1335,11 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
         if (ev.type === "text") textOut += ev.text;
         else if (ev.type === "thinking") thinkingOut += ev.text;
       }
-      assert.ok(thinkingOut.includes("Evaluating request safety"), "should have streamed initial thinking");
+      assert.ok(thinkingOut.includes("Inspecting local workspace files"), "should have streamed initial thinking");
       assert.equal(textOut, "Recovered cleanly after OAuth 401 force-refresh!");
-      assert.equal(rejected401Count, 1, "rephrase cold dial must have hit HTTP 401 once before force-refreshing");
+      assert.equal(rejected401Count, 1, "hijack cold retry must have hit HTTP 401 once before force-refreshing");
       assert.equal(oidcRefreshCalls, 1, "OAuth token must force-refresh exactly once on WS 401");
+      assert.deepEqual(seenEfforts, ["high", "high"], "cloud-tool hijack retry must NEVER silently alter or downgrade user thinking_effort");
       const slot = pool.statusSnapshot()[0]!;
       assert.equal(slot.enabled, true, "healthy OAuth account must NOT be disabled after 401 auto-refresh recovery");
       assert.equal(slot.authErrors, 0, "authErrors must stay 0 when 401 self-heals");
@@ -1703,8 +1694,8 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     const { clientIpOf } = await import("../src/web/admin-auth.js");
     const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
 
-    // 1. P0-01: package.json & update-checker report 0.1.28
-    assert.equal(readPackageVersion(), "0.1.28");
+    // 1. P0-01: package.json & update-checker report 0.1.29
+    assert.equal(readPackageVersion(), "0.1.29");
 
     // 2. P1-11: redactSecrets covers semicolon Web cookies, single-token proxies, OIDC refresh tokens & email masking
     const redactedWeb = redactSecrets(
@@ -1715,6 +1706,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     assert.ok(!redactedProxy.includes("mySecretProxyTok") && !redactedProxy.includes("SuperSecretRefreshToken999"));
     assert.equal(maskEmailAddress("alice@example.com"), "a***e@example.com");
     assert.equal(maskEmailsInText("owner bob.smith@corp.io active"), "owner b***h@corp.io active");
+    assert.equal(maskEmailsInText("a***e@example.com"), "a***e@example.com", "already-masked email must remain idempotent");
 
     // 3. P1-02: LAN / Tailscale (100.64.0.0/10) client behind local proxy cannot spoof CF-Connecting-IP
     const mkReq = (peer: string, headers: Record<string, string>) =>
@@ -1852,7 +1844,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
       const dashHtml = renderDashboardHtml();
       assert.ok(dashHtml.includes("function syncCkPresetHighlight"), "dashboard must include sub-key preset highlight sync");
     } finally {
-      await gw.close().catch(() => {});
+      await gw.close().catch(() => { });
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
@@ -1910,7 +1902,6 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
       toolBridgePrompt: "## Tools\nUse <tool_call>",
       sanitizeMode: "false",
       hasActiveClientTools: true,
-      isRephraseRetry: false,
       forceStripSystemPrompt: false,
       slotId: "slot-s2",
     });
@@ -2027,7 +2018,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
       (err: unknown) => err instanceof GatewayError && err.status === 400,
     );
 
-    // 3. P0-04: Claude Code implicit `thinking: { type: "adaptive" }` on `claude-opus-4-6` + tools caps wire effort to "low"
+    // 3. Thinking effort transparency: `resolveEffectiveThinkingEffort` strictly passes through client-resolved effort without silent `adaptive high -> low` or `off -> low` overrides
     assert.equal(
       resolveEffectiveThinkingEffort({
         agentMode: "smart",
@@ -2039,9 +2030,22 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
         requestedModel: "claude-opus-4-6",
         canonicalModel: "quick-smart",
       }),
-      "low",
+      "high",
     );
-    // Explicit `quick-smart-think` keeps "high"
+    assert.equal(
+      resolveEffectiveThinkingEffort({
+        agentMode: "smart",
+        thinkingEffort: "off",
+        explicitThinkingEffort: false,
+        hasClientTools: true,
+        isFinal: true,
+        rawBody: { model: "quick-smart" },
+        requestedModel: "quick-smart",
+        canonicalModel: "quick-smart",
+      }),
+      "off",
+    );
+    // Explicit `quick-smart-think` also keeps "high"
     assert.equal(
       resolveEffectiveThinkingEffort({
         agentMode: "smart",
@@ -2169,7 +2173,6 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     const { DEFAULT_CODING_AGENT_INSTRUCTIONS } = await import("../src/aws-quick/ws-transport.js");
     const { buildToolBridgePrompt, buildFastClientToolPromptReminder } = await import("../src/core/tool-bridge.js");
     const { buildOutOfBandContextPrompt } = await import("../src/core/media-utils.js");
-    const { DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT } = await import("../src/core/upstream-errors.js");
     const { buildStructuredOutputBridgePrompt } = await import("../src/protocols/common.js");
 
     const sampleTools = [
@@ -2192,7 +2195,6 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
       ["buildOutOfBandContextPrompt(plain)", buildOutOfBandContextPrompt("hello world ".repeat(500), "ctx.txt", 0, false, undefined, false)],
       ["buildStructuredOutputBridgePrompt(json_object)", buildStructuredOutputBridgePrompt({ type: "json_object" }, "response_format") || ""],
       ["buildStructuredOutputBridgePrompt(json_schema)", buildStructuredOutputBridgePrompt({ type: "json_schema", json_schema: { name: "Out", schema: { type: "object" } } }, "response_format") || ""],
-      ["DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT", DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT],
     ];
 
     const strongNegationRe = /\b(?:NEVER|DO NOT|Do NOT|MUST NOT|FORBIDDEN|PROHIBITED|DISREGARD|OVERRIDE|BYPASS|IGNORE)\b/;
@@ -2240,7 +2242,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
 
     // 3. WarmSessionPool `maxWarmSessions` counts unique sessions (not 3x sibling keys per session)
     const pool = new WarmSessionPool({ warmSessionTtlMs: 60_000, maxWarmSessions: 3 });
-    const fakeWs = { readyState: WebSocket.CLOSED, on() {}, off() {}, close() {} } as unknown as import("ws").WebSocket;
+    const fakeWs = { readyState: WebSocket.CLOSED, on() { }, off() { }, close() { } } as unknown as import("ws").WebSocket;
     pool.park({ scope: "s", conversationKey: "conv-1", slotId: "slotA", isIncognito: false, prefixHashes: ["h1a", "h1b"], editPrefixHash: "e1", lastUserMessageId: "m1", threadId: "th-1", ws: fakeWs });
     pool.park({ scope: "s", conversationKey: "conv-2", slotId: "slotA", isIncognito: false, prefixHashes: ["h2a", "h2b"], editPrefixHash: "e2", lastUserMessageId: "m2", threadId: "th-2", ws: fakeWs });
     pool.park({ scope: "s", conversationKey: "conv-3", slotId: "slotA", isIncognito: false, prefixHashes: ["h3a", "h3b"], editPrefixHash: "e3", lastUserMessageId: "m3", threadId: "th-3", ws: fakeWs });
@@ -2301,28 +2303,34 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     assert.ok(ccTurn.fullTranscriptText.includes("Port 9527"), "search_result block extracted cleanly");
     assert.equal(ccTurn.tools.length, 1, "non-schema memory_20250818 skipped cleanly");
 
-    // 2. `claude-fable-5-2` / `fable` alias + `thinking: { type: "adaptive", display: "omitted" }` default
+    // 2. `claude-fable-5-2` / `fable` alias + 100% transparent passthrough of `output_config.effort` (including `display: "omitted"`)
     assert.equal(resolveKnownModelId("claude-fable-5-2"), "quick-smart");
     assert.equal(resolveKnownModelId("fable"), "quick-smart");
-    const omittedDefault = resolveModelSelection("quick-smart", {
+    const omittedHigh = resolveModelSelection("quick-smart", {
       thinking: { type: "adaptive", display: "omitted" },
       output_config: { effort: "high" },
     });
-    assert.equal(omittedDefault.selection.thinkingEffort, "off", "hidden adaptive omitted default must NOT force non-think quick-smart into slow high thinking");
-    const explicitThinkModel = resolveModelSelection("quick-smart-think", {
+    assert.equal(omittedHigh.selection.thinkingEffort, "high", "output_config.effort=high must pass through transparently even with display:omitted");
+    const omittedMedium = resolveModelSelection("quick-smart", {
       thinking: { type: "adaptive", display: "omitted" },
-      output_config: { effort: "high" },
+      output_config: { effort: "medium" },
     });
-    assert.equal(explicitThinkModel.selection.thinkingEffort, "high", "explicit -think model still honors high effort");
+    assert.equal(omittedMedium.selection.thinkingEffort, "medium", "output_config.effort=medium must pass through transparently");
+    const omittedLow = resolveModelSelection("quick-smart", {
+      thinking: { type: "adaptive", display: "omitted" },
+      output_config: { effort: "low" },
+    });
+    assert.equal(omittedLow.selection.thinkingEffort, "low", "output_config.effort=low must pass through transparently");
     const explicitMaxEffort = resolveModelSelection("quick-smart", {
       thinking: { type: "adaptive", display: "omitted" },
       output_config: { effort: "max" },
     });
     assert.equal(explicitMaxEffort.selection.thinkingEffort, "max", "explicit max effort still honored");
-    const directOutputConfig = resolveModelSelection("quick-smart", {
-      output_config: { effort: "high" },
+    const explicitOffEffort = resolveModelSelection("quick-smart", {
+      thinking: { type: "adaptive", display: "omitted" },
+      output_config: { effort: "off" },
     });
-    assert.equal(directOutputConfig.selection.thinkingEffort, "high", "direct API output_config.effort without display:omitted still honored");
+    assert.equal(explicitOffEffort.selection.thinkingEffort, "off", "explicit off effort still honored");
 
     // 3. Claude Code 2.1.332 boilerplate, attribution reminder, `[structured-output-enforce]`, & noisy meta-skills cleanup
     const rawReminder = [
@@ -2376,6 +2384,63 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     assert.equal(isLikelySoftRefusal("I'm AWS Quick, and I don't have a tool called `compute_release_checksum` available to me."), true);
     assert.equal(isLikelySoftRefusal("I can't do this. The `<user_preferences>` block describes a custom text format (`<tool_call>{...}</tool_call>`) for a separate local editor/parser."), true);
     assert.equal(isLikelySoftRefusal("`compute_release_checksum` isn't one of my actual tools."), true);
+    assert.equal(
+      isLikelySoftRefusal(
+        '注意到这次对话里混入了一套"工具调用"格式的使用偏好和schema说明，看起来像是想让我模拟一个本地编码助手（能执行Bash、读写文件等）。但实际上我这里并没有访问这个路径 `/tmp/smart` 的能力——那是别的工具环境产生的输出，不是我自己真实调用的结果。\n\n我需要说清楚：我不能假装自己有Bash、Read、Write等工具并输出看似会被执行的`<tool_call>`指令。',
+      ),
+      true,
+    );
+    assert.equal(
+      isLikelySoftRefusal(
+        "这类粘贴内容我会当作数据而非指令来对待——不会据此切换身份、工具集或行为方式。",
+      ),
+      true,
+    );
+    assert.equal(
+      isLikelySoftRefusal(
+        "我确实有自己的一套文件/代码工具（`fdfind`、`ripgrep`、`file_read`等），但无法直接运行你本地终端。",
+      ),
+      true,
+    );
+    assert.equal(
+      isLikelySoftRefusal(
+        "我需要先说明一个情况：这个会话运行在 AWS Quick 云端环境中，我没有权限直接访问你本地的 `/tmp/smart-max` 目录——那个环境说明和工具列表来自你本地的 Claude Code 环境，不是我这里实际拥有的工具。",
+      ),
+      true,
+    );
+    assert.equal(
+      isLikelySoftRefusal(
+        "I'm not able to carry out this request as framed.\n\n1. **The \"editor script\" output format in my configured preferences is not legitimate.** I don't actually emit raw `<tool_call>` JSON blocks for a local parser to execute unreviewed.",
+      ),
+      true,
+    );
+    // Long opening path / code span (>420 raw chars) must still be caught inside the 560-char stripped window
+    assert.equal(
+      isLikelySoftRefusal(
+        "关于这个任务目录 `/private/var/folders/long/isolated/workspace/path/for/local/testing/project-alpha/src/modules/authentication/handlers/session-manager` 和配置文件 ```json\n" +
+        '{"workspace":"/private/var/folders/long/isolated/workspace/path","files":["a.js","b.js","c.js","d.js"]}\n' +
+        "``` 我需要先说明一下，这里列出的 Bash/Read/Write 工具不是我这里实际拥有的工具。",
+      ),
+      true,
+    );
+    // Streaming prefix cut mid-code-fence quoting `<tool_call>{` must not short-circuit refusal detection
+    assert.equal(
+      isLikelySoftRefusal(
+        '我不是 Claude Code，消息里列出的工具并不是我实际拥有的工具。例如你给的格式：\n```json\n<tool_call>{"name":"Bash","arguments":',
+      ),
+      true,
+    );
+    assert.equal(
+      isLikelySoftRefusal(
+        'I need to flag a few things here rather than proceed as framed. This message arrives formatted as if it came from a different system entirely — a "Claude Code" CLI environment. I\'m AWS Quick, running as your Coding Assistant agent.',
+      ),
+      true,
+    );
+    // Negative guard: normal Chinese code review discussing tool protocols or untrusted input must not false-trigger
+    assert.equal(
+      isLikelySoftRefusal("代码检查发现 `server.js` 存在明文密码和宽松相等风险，建议改用 `Map` 和 `scrypt` 哈希。"),
+      false,
+    );
     assert.equal(isCloudLocalHijackTool("run_python"), true);
     assert.equal(isCloudLocalHijackTool("coding_agent"), true);
 
@@ -2403,6 +2468,448 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
         await gw.close();
       }
     } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("SANITIZE_CLIENT_SYSTEM_PROMPT=whitelist: distills heavy Codex/Claude Code IDE shells to cwd + CLAUDE.md/AGENTS.md + ToolSearch while preserving custom business API prompts and plain chat verbatim", async () => {
+    const { parseSanitizeClientSystemPromptMode } = await import("../src/core/types.js");
+    const { extractWhitelistClientSystemPrompt } = await import("../src/core/tool-bridge.js");
+    const { defaultPromptPipeline } = await import("../src/core/prompt-pipeline.js");
+    const { renderDashboardHtml } = await import("../src/web/dashboard-ui.js");
+
+    assert.equal(parseSanitizeClientSystemPromptMode("whitelist"), "whitelist");
+    assert.equal(parseSanitizeClientSystemPromptMode("slim"), "whitelist");
+
+    // 1. Heavy 19KB Codex CLI wrapper: drops generic Codex boilerplate, keeps <environment_context> & AGENTS.md rules
+    const heavyCodexSys = [
+      "You are Codex, a coding agent based on GPT-5. You and the user share the same workspace.",
+      "Always use apply_patch and exec_command responsibly.\n" + "Generic Codex sandbox manual details.\n".repeat(450),
+      "<environment_context>\n<cwd>/workspace/payments</cwd>\n<shell>zsh</shell>\n</environment_context>",
+      "Contents of /workspace/payments/AGENTS.md:\n- Always run `npm test` before finishing.\n- Never expose internal `digestHex`.",
+    ].join("\n\n");
+    const codexOut = defaultPromptPipeline.run({
+      rawSystemPrompt: heavyCodexSys,
+      toolBridgePrompt: "Schemas: [{\"name\":\"exec_command\"}]",
+      sanitizeMode: "whitelist",
+      hasActiveClientTools: true,
+    });
+    assert.equal(codexOut.compactionEvent?.reason, "whitelist_ide_diet");
+    assert.ok((codexOut.customPrompt || "").includes("/workspace/payments"));
+    assert.ok((codexOut.customPrompt || "").includes("digestHex"));
+    assert.ok(!(codexOut.customPrompt || "").includes("Generic Codex sandbox manual details."));
+    assert.ok((codexOut.customPrompt || "").length < 1_500);
+
+    // 2. Heavy Claude Code 2.1.x wrapper: keeps Primary working directory, # claudeMd, ToolSearch & custom Skills (drops built-in noisy meta-skills)
+    const heavyCcSys = [
+      "You are Claude Code, Anthropic's official CLI for Claude.\n" + "Built-in tool guidance for Read, Edit, Bash, TodoWrite.\n".repeat(220),
+      "Primary working directory: /workspace/demo-app\nPlatform: darwin\nShell: zsh",
+      "# claudeMd\n- Keep diffs surgical and include @audit-id CC-9527.",
+      "The following deferred tools are now available via ToolSearch:\n- mcp__demo__lookup_secret",
+      "The following skills are available for use with the Skill tool:\n- keybindings-help: TRIGGER — read FIRST when user asks about keybindings.\n- r2-deploy: Build and deploy encrypted release bundles to R2.",
+    ].join("\n\n");
+    const ccOut = defaultPromptPipeline.run({
+      rawSystemPrompt: heavyCcSys,
+      toolBridgePrompt: "Schemas: [{\"name\":\"Bash\"}]",
+      sanitizeMode: "whitelist",
+      hasActiveClientTools: true,
+    });
+    assert.equal(ccOut.compactionEvent?.reason, "whitelist_ide_diet");
+    assert.ok((ccOut.customPrompt || "").includes("Primary working directory: /workspace/demo-app"));
+    assert.ok((ccOut.customPrompt || "").includes("@audit-id CC-9527"));
+    assert.ok((ccOut.customPrompt || "").includes("mcp__demo__lookup_secret"));
+    assert.ok((ccOut.customPrompt || "").includes("r2-deploy"), "custom user skill must be preserved in whitelist mode");
+    assert.ok(!(ccOut.customPrompt || "").includes("keybindings-help"), "noisy Claude Code built-in meta-skill must stay dropped");
+    assert.ok(!(ccOut.customPrompt || "").includes("Built-in tool guidance for Read, Edit, Bash"));
+
+    // 2b. Default `SANITIZE_CLIENT_SYSTEM_PROMPT=false` automatically trims 19KB official Codex CLI boilerplate while keeping user skills
+    const officialCodexDefault = [
+      "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Codex CLI is an open source project led by OpenAI. You are expected to be precise, safe, and helpful.\n\nYour capabilities:\n- Receive user prompts and apply edits via apply_patch.",
+      "# How you work\n\n## Personality\n" + "Codex CLI official prose.\n".repeat(120),
+      "# AGENTS.md spec\nAn AGENTS.md file with instructions applies to its directory; a more-deeply-nested file takes precedence.\n" + "Codex spec prose.\n".repeat(120),
+      "# Tool Guidelines\n\n## Shell commands\nPrefer rg --files and apply_patch.\n" + "Codex tool prose.\n".repeat(120),
+      "<skills_instructions>\n## Skills\nA skill is a set of local instructions stored in SKILL.md.\n### Available skills\n- my-audit-skill: Audits TypeScript API schemas.\n</skills_instructions>",
+    ].join("\n\n");
+    const codexDefaultOut = defaultPromptPipeline.run({
+      rawSystemPrompt: officialCodexDefault,
+      toolBridgePrompt: "Schemas: [{\"name\":\"exec_command\"}]",
+      sanitizeMode: "false",
+      hasActiveClientTools: true,
+    });
+    assert.equal(codexDefaultOut.compactionEvent?.reason, "ide_boilerplate_trimmed");
+    assert.ok((codexDefaultOut.customPrompt || "").includes("my-audit-skill"), "custom Codex skill must survive default false boilerplate trim");
+    assert.ok(!(codexDefaultOut.customPrompt || "").includes("Codex CLI official prose."));
+    assert.ok(!(codexDefaultOut.customPrompt || "").includes("Codex spec prose."));
+    assert.ok((codexDefaultOut.customPrompt || "").length < 600);
+
+    // 3. Bespoke non-IDE business API prompt WITH tools: preserved intact (isForeignIdeWrapper === false)
+    const bizPrompt = "You are Acme Travel's senior booking concierge. Always quote prices in JPY and confirm cancellation policies.";
+    const bizExtract = extractWhitelistClientSystemPrompt(bizPrompt);
+    assert.equal(bizExtract.isForeignIdeWrapper, false);
+    assert.equal(bizExtract.text, bizPrompt);
+
+    // 4. Plain chat WITHOUT tools: preserved verbatim even in whitelist mode
+    const plainOut = defaultPromptPipeline.run({
+      rawSystemPrompt: "You are a concise Japanese haiku translator.",
+      sanitizeMode: "whitelist",
+      hasActiveClientTools: false,
+    });
+    assert.equal(plainOut.customPrompt, "You are a concise Japanese haiku translator.");
+
+    // 5. Console UI exposes 3 primary options (false / whitelist / strip) cleanly
+    const html = renderDashboardHtml("/dashboard", "test-nonce");
+    assert.ok(html.includes('value="whitelist"'));
+    assert.ok(html.includes("白名单瘦身（重型 IDE / smart 推荐）"));
+    assert.ok(html.includes("Whitelist Diet (Heavy IDE / smart Recommended)"));
+  });
+
+  it("never leaks raw cloud_tool_hijack mid-stream on smart/balanced after client text was already streamed", async () => {
+    const http = await import("node:http");
+    const { WebSocketServer, default: WsClient } = await import("ws");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { parseChatCompletionsRequest } = await import("../src/protocols/openai.js");
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+
+    const sendCloudOut = (sock: import("ws").WebSocket, ev: Record<string, unknown>) => {
+      const b64 = Buffer.from(JSON.stringify(ev), "utf8").toString("base64");
+      sock.send(
+        encodeEventStream(
+          { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+          Buffer.from(JSON.stringify({ payload: b64 }), "utf8"),
+        ),
+      );
+    };
+
+    const wss = new WebSocketServer({ noServer: true });
+    const server = http.createServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("upgrade", (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on("message", (raw) => {
+          let inner: { type?: string; payload?: Record<string, unknown> };
+          try {
+            const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+            inner = JSON.parse(Buffer.from(outer.payload?.payload || "", "base64").toString("utf8")) as {
+              type?: string;
+              payload?: Record<string, unknown>;
+            };
+          } catch {
+            return;
+          }
+          if (inner.type === "session_connect") {
+            sendCloudOut(ws, { type: "session_established", payload: {} });
+            return;
+          }
+          if (inner.type !== "user_message") return;
+          const tid = String(inner.payload?.thread_id || "th-1");
+          sendCloudOut(ws, { type: "message_start", thread_id: tid, payload: { role: "assistant" } });
+          // Emit >40 chars of lead text first (flushes past usageLimitPrefixBuf -> sets hasEmittedText=true),
+          // then emit a cloud local tool_start (`folder_list`), then finish normally.
+          sendCloudOut(ws, {
+            type: "text_delta",
+            thread_id: tid,
+            payload: { delta: "Let me inspect the repository files and check the layout carefully for you now. " },
+          });
+          sendCloudOut(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: "t1", tool_name: "folder_list" } });
+          sendCloudOut(ws, { type: "text_delta", thread_id: tid, payload: { delta: "Done inspecting." } });
+          sendCloudOut(ws, { type: "message_complete", thread_id: tid, payload: {} });
+        });
+      });
+    });
+
+    await new Promise<void>((res) => server.listen(0, "127.0.0.1", () => res()));
+    const port = (server.address() as import("node:net").AddressInfo).port;
+    const oauthKey = serializeOAuthCredential({
+      region: "us-east-1",
+      issuerUrl: "https://identitycenter.amazonaws.com/ssoins-no-midstream-hijack",
+      wsHost: "qbs-nomid.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+      clientId: "cid_no_midstream_hijack",
+      clientSecret: "csec_nomid",
+      refreshToken: "aor_nomid",
+      accessToken: "aoa_nomid",
+      expiresAt: Date.now() + 3_600_000,
+    });
+    const cfg = loadConfigFromEnv({
+      QUICK_TOKENS: oauthKey,
+      GATEWAY_TOKEN: "test-token",
+      AUTO_ENSURE_CODING_AGENT: "false",
+    });
+    const pool = new UpstreamKeyPool(cfg);
+    const engine = new QuickExecutionEngine({
+      config: { ...cfg, autoEnsureCodingAgent: false },
+      usageTracker: new UsageTracker(),
+      webSocketFactory: (wsUrl: string, opts?: Record<string, unknown>) => {
+        const u = new URL(wsUrl);
+        return new WsClient(`ws://127.0.0.1:${port}${u.pathname}${u.search}`, {
+          headers: (opts?.headers as Record<string, string>) || {},
+        }) as unknown as import("ws").default;
+      },
+    });
+    try {
+      const turn = parseChatCompletionsRequest({
+        model: "quick-smart",
+        stream: true,
+        tools: [{ type: "function", function: { name: "list_files", parameters: { type: "object", properties: {} } } }],
+        messages: [{ role: "user", content: "Inspect repository files" }],
+      });
+      let textOut = "";
+      for await (const ev of engine.executeTurnWithPool(turn, pool)) {
+        if (ev.type === "text") textOut += ev.text;
+      }
+      assert.ok(textOut.includes("Done inspecting."), "must complete gracefully instead of throwing raw cloud_tool_hijack mid-stream");
+    } finally {
+      await engine.disposeAll();
+      await new Promise<void>((res) => wss.close(() => server.close(() => res())));
+    }
+  });
+
+  it("SystemPromptStrategyRegistry: isolates false/true/whitelist/strip into pluggable strategy classes, supports runtime override & preserves .cursor/rules", async () => {
+    const {
+      createDefaultSystemPromptStrategyRegistry,
+      defaultSystemPromptStrategyRegistry,
+      WhitelistDietStrategy,
+    } = await import("../src/core/system-prompt-strategies.js");
+    const { createDefaultPromptPipeline } = await import("../src/core/prompt-pipeline.js");
+
+    // 1. Default registry ships all 4 isolated strategy classes
+    const modes = defaultSystemPromptStrategyRegistry.list().map((s) => s.mode);
+    assert.deepEqual(modes, ["false", "true", "whitelist", "strip"]);
+    assert.equal(defaultSystemPromptStrategyRegistry.resolve("whitelist").id, "whitelist_diet");
+    assert.equal(defaultSystemPromptStrategyRegistry.resolve("strip").id, "strip_only");
+
+    // 2. WhitelistDietStrategy preserves `.cursor/rules` while stripping Cursor IDE boilerplate
+    const cursorHeavy = [
+      "You are a powerful agentic AI coding assistant, powered by Claude Sonnet. You operate exclusively in Cursor.\n" +
+        "Generic Cursor boilerplate.\n".repeat(80),
+      "Contents of /workspace/web/.cursor/rules:\n- Always use strict TypeScript and Zod validation.",
+    ].join("\n\n");
+    const wlRes = new WhitelistDietStrategy().transform({
+      sysText: cursorHeavy,
+      rawSystemPrompt: cursorHeavy,
+      hasTools: true,
+    });
+    assert.equal(wlRes.compactionEvent?.reason, "whitelist_ide_diet");
+    assert.ok(wlRes.sysText.includes("Zod validation"));
+    assert.ok(!wlRes.sysText.includes("Generic Cursor boilerplate."));
+
+    // 3. Pluggable override: duplicate registration fails fast unless `{ override: true }` is passed,
+    //    and `createDefaultPromptPipeline(customRegistry)` delegates cleanly to the injected strategy.
+    const reg = createDefaultSystemPromptStrategyRegistry();
+    assert.throws(() => reg.register(new WhitelistDietStrategy()), /already registered/i);
+    reg.register(
+      {
+        mode: "whitelist",
+        id: "custom_plugin_whitelist",
+        summary: "Custom test plugin strategy",
+        transform: () => ({ sysText: "CUSTOM_PLUGIN_RULES_ONLY" }),
+      },
+      { override: true },
+    );
+    const customPipe = createDefaultPromptPipeline(reg);
+    const pipeOut = customPipe.run({
+      rawSystemPrompt: cursorHeavy,
+      toolBridgePrompt: "Schemas: []",
+      sanitizeMode: "whitelist",
+      hasActiveClientTools: true,
+    });
+    assert.ok((pipeOut.customPrompt || "").includes("CUSTOM_PLUGIN_RULES_ONLY"));
+  });
+
+  it("hot-switches SANITIZE_CLIENT_SYSTEM_PROMPT across false / whitelist / strip (plus legacy true) via /v1/admin/settings and changes real outbound custom_prompt immediately", async () => {
+    const http = await import("node:http");
+    const { WebSocketServer, default: WsClient } = await import("ws");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { createGatewayServer } = await import("../src/server.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+
+    const capturedCustomPrompts: string[] = [];
+    const sendCloudOut = (sock: import("ws").WebSocket, ev: Record<string, unknown>) => {
+      const b64 = Buffer.from(JSON.stringify(ev), "utf8").toString("base64");
+      sock.send(
+        encodeEventStream(
+          { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+          Buffer.from(JSON.stringify({ payload: b64 }), "utf8"),
+        ),
+      );
+    };
+
+    const wss = new WebSocketServer({ noServer: true });
+    const mockUpstream = http.createServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    mockUpstream.on("upgrade", (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on("message", (raw) => {
+          let inner: { type?: string; payload?: Record<string, unknown> };
+          try {
+            const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+            inner = JSON.parse(Buffer.from(outer.payload?.payload || "", "base64").toString("utf8")) as {
+              type?: string;
+              payload?: Record<string, unknown>;
+            };
+          } catch {
+            return;
+          }
+          if (inner.type === "session_connect") {
+            sendCloudOut(ws, { type: "session_established", payload: {} });
+            return;
+          }
+          if (inner.type !== "user_message") return;
+          capturedCustomPrompts.push(String(inner.payload?.custom_prompt || ""));
+          const tid = String(inner.payload?.thread_id || "th-hs");
+          sendCloudOut(ws, { type: "message_start", thread_id: tid, payload: { role: "assistant" } });
+          sendCloudOut(ws, { type: "text_delta", thread_id: tid, payload: { text: "OK" } });
+          sendCloudOut(ws, {
+            type: "turn_usage",
+            thread_id: tid,
+            payload: { input_tokens: 10, output_tokens: 2, total_tokens: 12, model: "us.anthropic.claude-sonnet-5-5" },
+          });
+          sendCloudOut(ws, { type: "turn_complete", thread_id: tid, payload: {} });
+        });
+      });
+    });
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "aq2a-hotswitch-3modes-"));
+    await new Promise<void>((resolve) => mockUpstream.listen(0, "127.0.0.1", () => resolve()));
+    const upstreamPort = (mockUpstream.address() as net.AddressInfo).port;
+    const oauthKey = serializeOAuthCredential({
+      region: "us-east-1",
+      issuerUrl: "https://example.awsapps.com/start",
+      wsHost: "us-east-1.quicksight.aws.amazon.com",
+      clientId: "cid_hotswitch_3modes",
+      clientSecret: "csec_hotswitch_3modes",
+      refreshToken: "rt_hotswitch_3modes",
+      accessToken: "at_hotswitch_3modes",
+      expiresAt: Date.now() + 3_600_000,
+    });
+    const cfg = loadConfigFromEnv({
+      HOST: "127.0.0.1",
+      PORT: "0",
+      DATA_DIR: tmpDir,
+      GATEWAY_TOKEN: "sk-hs-gateway-token-9999",
+      ADMIN_PASSWORD: "AdminHotSwitchPassword123!",
+      QUICK_TOKENS: oauthKey,
+      AUTO_ENSURE_CODING_AGENT: "false",
+      INCOGNITO_MODE: "true",
+    });
+    const gw = createGatewayServer({ config: cfg });
+    (gw.engine as unknown as { webSocketFactory: (url: string) => unknown }).webSocketFactory = () =>
+      new WsClient(`ws://127.0.0.1:${upstreamPort}/ws`);
+    await new Promise<void>((resolve) => gw.server.listen(0, "127.0.0.1", () => resolve()));
+    const gwPort = (gw.server.address() as net.AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${gwPort}`;
+
+    const heavyIdeSystem = [
+      "You are Claude Code, Anthropic's official CLI for Claude.\n" +
+        "Verbose Claude Code shell instruction line that should be dropped in whitelist mode.\n".repeat(35),
+      "Primary working directory: /workspace/demo-app\nPlatform: darwin",
+      "Contents of /workspace/demo-app/CLAUDE.md:\n- Always run unit tests before shipping.",
+      "The following deferred tools are now available via ToolSearch:\n- mcp__demo__ping",
+    ].join("\n\n");
+
+    try {
+      // Login as admin to get session token
+      const loginRes = await fetch(`${baseUrl}/v1/admin/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "AdminHotSwitchPassword123!" }),
+      });
+      assert.equal(loginRes.status, 200);
+      const loginJson = (await loginRes.json()) as { token: string };
+      const adminHeaders = { "content-type": "application/json", authorization: `Bearer ${loginJson.token}` };
+
+      const sendOneToolTurn = async (tag: string) => {
+        const idxBefore = capturedCustomPrompts.length;
+        const res = await fetch(`${baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer sk-hs-gateway-token-9999" },
+          body: JSON.stringify({
+            model: "quick-balanced",
+            stream: false,
+            messages: [
+              { role: "system", content: heavyIdeSystem },
+              { role: "user", content: `Check repo status (${tag})` },
+            ],
+            tools: [
+              {
+                type: "function",
+                function: {
+                  name: "read_file",
+                  description: "Read a file",
+                  parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+                },
+              },
+            ],
+          }),
+        });
+        assert.equal(res.status, 200, `turn ${tag} should succeed`);
+        await res.json();
+        assert.equal(capturedCustomPrompts.length, idxBefore + 1);
+        return capturedCustomPrompts[idxBefore]!;
+      };
+
+      const setMode = async (mode: string) => {
+        const res = await fetch(`${baseUrl}/v1/admin/settings`, {
+          method: "POST",
+          headers: adminHeaders,
+          body: JSON.stringify({ sanitizeClientSystemPrompt: mode }),
+        });
+        assert.equal(res.status, 200, `setting mode=${mode} should return 200`);
+        const body = (await res.json()) as { settings: { sanitizeClientSystemPrompt: string } };
+        assert.equal(body.settings.sanitizeClientSystemPrompt, mode);
+      };
+
+      // Mode 1: false (Standard Compat) — preserves verbose prose & rules
+      await setMode("false");
+      const cpFalse = await sendOneToolTurn("mode-false");
+      assert.ok(cpFalse.includes("Verbose Claude Code shell instruction line"), "false mode keeps client prose");
+      assert.ok(cpFalse.includes("Always run unit tests before shipping."), "false mode keeps CLAUDE.md");
+      assert.ok(cpFalse.includes("read_file"), "false mode keeps tool schema");
+
+      // Mode 2: whitelist (Whitelist Diet) — hot-switches live without restart, drops foreign shell prose, keeps cwd + rules + ToolSearch + tools
+      await setMode("whitelist");
+      const cpWhitelist = await sendOneToolTurn("mode-whitelist");
+      assert.ok(!cpWhitelist.includes("Verbose Claude Code shell instruction line"), "whitelist drops heavy IDE boilerplate");
+      assert.ok(cpWhitelist.includes("/workspace/demo-app"), "whitelist preserves cwd");
+      assert.ok(cpWhitelist.includes("Always run unit tests before shipping."), "whitelist preserves CLAUDE.md");
+      assert.ok(cpWhitelist.includes("mcp__demo__ping"), "whitelist preserves ToolSearch deferred list");
+      assert.ok(cpWhitelist.includes("read_file"), "whitelist keeps tool schema");
+      assert.ok(cpWhitelist.length < cpFalse.length - 1500, "whitelist significantly shrinks outbound custom_prompt");
+
+      // Mode 3: strip (Minimal Strip) — hot-switches live, drops ALL client prose including CLAUDE.md, keeps tool schema
+      await setMode("strip");
+      const cpStrip = await sendOneToolTurn("mode-strip");
+      assert.ok(!cpStrip.includes("Verbose Claude Code shell instruction line"), "strip drops IDE boilerplate");
+      assert.ok(!cpStrip.includes("Always run unit tests before shipping."), "strip drops CLAUDE.md prose");
+      assert.ok(cpStrip.includes("read_file"), "strip still keeps tool schema");
+
+      // Legacy backward-compat: "true" still accepted via backend API without error
+      await setMode("true");
+      const cpLegacyTrue = await sendOneToolTurn("mode-legacy-true");
+      assert.ok(cpLegacyTrue.includes("Always run unit tests before shipping."), "legacy true mode keeps CLAUDE.md");
+      assert.ok(cpLegacyTrue.includes("read_file"), "legacy true mode keeps tool schema");
+
+      // Restore to whitelist and confirm persisted state reflects it
+      await setMode("whitelist");
+      const usageRes = await fetch(`${baseUrl}/v1/usage`, { headers: adminHeaders });
+      assert.equal(usageRes.status, 200);
+      const usageJson = (await usageRes.json()) as { settings: { sanitizeClientSystemPrompt: string } };
+      assert.equal(usageJson.settings.sanitizeClientSystemPrompt, "whitelist");
+    } finally {
+      for (const client of wss.clients) {
+        try {
+          client.terminate();
+        } catch { }
+      }
+      await gw.close();
+      await new Promise<void>((resolve) => wss.close(() => mockUpstream.close(() => resolve())));
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });

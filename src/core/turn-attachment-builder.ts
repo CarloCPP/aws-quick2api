@@ -3,7 +3,6 @@ import { uploadOAuthBinaryAttachment, uploadOAuthTextAttachment, type OAuthCrede
 import { uploadWebBinaryAttachment, type WebCookieCredential } from "../aws-quick/web-client.js";
 import {
   buildOutOfBandContextPrompt,
-  clampSurrogateStart,
   compressResolvedImagesForQuickFrame,
   extForImageMime,
   jsonStringUtf8Bytes,
@@ -442,8 +441,6 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
   chunks: string[];
   effectiveCustomPrompt: string | null;
   attachments: QuickAttachment[];
-  rawPromptForRephrase: string;
-  rephrasePreservePrefix?: string;
   usedOobArchive?: boolean;
 }> {
   const {
@@ -465,10 +462,6 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
   let customPrompt = params.customPrompt;
   let attachments = params.attachments;
   let usedOobArchive = false;
-
-  const preOobPrompt = prompt;
-  let rawPromptForRephrase = preOobPrompt;
-  let rephrasePreservePrefix: string | undefined;
 
   if ((isOAuthAccount && oauthCred) || (isWeb && webCred)) {
     const currentAttBytes = attachments.length > 0 ? Buffer.byteLength(JSON.stringify(attachments), "utf8") : 0;
@@ -524,11 +517,6 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
           overridePromptText === undefined && turn.incrementalUserText
             ? normalizeSystemReminderTagsForUpstream(stripHighRiskClientHeaders(turn.incrementalUserText))
             : undefined;
-        if (preOobPrompt.length > 16_000) {
-          const tailStart = clampSurrogateStart(preOobPrompt, preOobPrompt.length - 12_000);
-          rephrasePreservePrefix = preOobPrompt.slice(0, tailStart);
-          rawPromptForRephrase = preOobPrompt.slice(tailStart);
-        }
         // Byte-accurate dynamic inline window (up to 32,000 chars) measured directly on the actual
         // `buildOutOfBandContextPrompt()` output (including OOB headers + `openingHint`) so the result
         // fits cleanly without overflowing frames OR wiping the user's request to 0 chars when a heavy
@@ -621,8 +609,6 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
     chunks,
     effectiveCustomPrompt,
     attachments,
-    rawPromptForRephrase,
-    ...(rephrasePreservePrefix ? { rephrasePreservePrefix } : {}),
     ...(usedOobArchive ? { usedOobArchive: true } : {}),
   };
 }

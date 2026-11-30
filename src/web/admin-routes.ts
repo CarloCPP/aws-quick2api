@@ -15,8 +15,6 @@ import { listWebCloudSessions } from "../aws-quick/web-client.js";
 import type { SDKModel } from "../aws-quick/types.js";
 import {
   DEFAULT_CODING_AGENT_INSTRUCTIONS,
-  DEFAULT_CONTENT_FILTER_REPHRASE_MODEL,
-  DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT,
   type QuickExecutionEngine,
 } from "../core/engine.js";
 import { normalizeAccountGroup, type PoolRoutingSettings, type UpstreamKeyPool } from "../core/key-pool.js";
@@ -43,7 +41,6 @@ import {
 } from "../services/self-updater.js";
 import { checkLatestVersion } from "../services/update-checker.js";
 import type { UsageTracker } from "../services/usage-tracker.js";
-import { maskEmailAddress } from "../utils/hash.js";
 import { validateProxyUrl } from "../utils/proxy-agent.js";
 import { AdminAuthManager, clientIpOf, isDirectLoopbackRequest } from "./admin-auth.js";
 import { resolveAdminLang } from "./admin-i18n.js";
@@ -277,8 +274,6 @@ export async function tryHandleWebAdminRoute(
       settings: {
         ...keyPool.getSettings(),
         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
-        defaultContentFilterRephrasePrompt: DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT,
-        defaultContentFilterRephraseModel: DEFAULT_CONTENT_FILTER_REPHRASE_MODEL,
       },
       runtime: engine.runtimeStats(),
       groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
@@ -311,8 +306,6 @@ export async function tryHandleWebAdminRoute(
       settings: {
         ...keyPool.getSettings(),
         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
-        defaultContentFilterRephrasePrompt: DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT,
-        defaultContentFilterRephraseModel: DEFAULT_CONTENT_FILTER_REPHRASE_MODEL,
       },
       runtime: engine.runtimeStats(),
       groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
@@ -360,11 +353,13 @@ export async function tryHandleWebAdminRoute(
           rawMode !== "off" &&
           rawMode !== "true" &&
           rawMode !== "sanitize" &&
+          rawMode !== "whitelist" &&
+          rawMode !== "slim" &&
           rawMode !== "strip" &&
           rawMode !== "drop"
         ) {
           throw new GatewayError(
-            "Invalid `sanitizeClientSystemPrompt` value (expected 'false', 'true', or 'strip').",
+            "Invalid `sanitizeClientSystemPrompt` value (expected 'false', 'true', 'whitelist', or 'strip').",
             400,
             "invalid_request_error",
           );
@@ -372,7 +367,7 @@ export async function tryHandleWebAdminRoute(
         patch.sanitizeClientSystemPrompt = parseSanitizeClientSystemPromptMode(rawMode);
       } else {
         throw new GatewayError(
-          "Invalid `sanitizeClientSystemPrompt` value (expected 'false', 'true', or 'strip').",
+          "Invalid `sanitizeClientSystemPrompt` value (expected 'false', 'true', 'whitelist', or 'strip').",
           400,
           "invalid_request_error",
         );
@@ -405,15 +400,6 @@ export async function tryHandleWebAdminRoute(
         );
       }
     }
-    if (typeof body.autoRephraseOnContentFilter === "boolean") {
-      patch.autoRephraseOnContentFilter = body.autoRephraseOnContentFilter;
-    }
-    if (typeof body.contentFilterRephrasePrompt === "string") {
-      patch.contentFilterRephrasePrompt = body.contentFilterRephrasePrompt;
-    }
-    if (body.contentFilterRephraseModel === "quick-fast" || body.contentFilterRephraseModel === "quick-balanced") {
-      patch.contentFilterRephraseModel = body.contentFilterRephraseModel;
-    }
     if (typeof body.chatAgentId === "string") {
       patch.chatAgentId = body.chatAgentId;
     }
@@ -426,9 +412,6 @@ export async function tryHandleWebAdminRoute(
     config.customAgentPrompt = nextSettings.customAgentPrompt;
     config.sanitizeClientSystemPrompt = nextSettings.sanitizeClientSystemPrompt;
     config.showRoutedModelInThinking = nextSettings.showRoutedModelInThinking;
-    config.autoRephraseOnContentFilter = nextSettings.autoRephraseOnContentFilter;
-    config.contentFilterRephrasePrompt = nextSettings.contentFilterRephrasePrompt;
-    config.contentFilterRephraseModel = nextSettings.contentFilterRephraseModel;
     if (prevSettings.incognitoMode !== nextSettings.incognitoMode) {
       engine.invalidateWarmSessionsAll();
     } else if (
@@ -442,8 +425,6 @@ export async function tryHandleWebAdminRoute(
       settings: {
         ...keyPool.getSettings(),
         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
-        defaultContentFilterRephrasePrompt: DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT,
-        defaultContentFilterRephraseModel: DEFAULT_CONTENT_FILTER_REPHRASE_MODEL,
       },
     });
     return true;
@@ -469,8 +450,30 @@ export async function tryHandleWebAdminRoute(
   }
 
   // 6. Request Trace Logs
+  const hydrateLegacyMaskedLogLabel = <T extends { slotId?: string; accountLabel?: string }>(item: T): T => {
+    if (!item.slotId || !item.accountLabel || !/^[^\s@]+\*\*\*[^\s@]*@[^\s@]+$/.test(item.accountLabel)) {
+      return item;
+    }
+    const slot = keyPool.statusSnapshot().find((s) => s.slotId === item.slotId);
+    const liveLabel = slot?.label?.trim() || slot?.identity?.userEmail?.trim();
+    if (!liveLabel || liveLabel.includes("***")) return item;
+    return { ...item, accountLabel: liveLabel };
+  };
+
   if (route === "/v1/admin/logs" && req.method === "GET") {
-    sendJson(res, 200, { logs: traceLogger.listSummaries(100) });
+    const labelBySlot = new Map<string, string>();
+    for (const s of keyPool.statusSnapshot()) {
+      const liveLabel = s.label?.trim() || s.identity?.userEmail?.trim();
+      if (liveLabel && !liveLabel.includes("***")) labelBySlot.set(s.slotId, liveLabel);
+    }
+    const logs = traceLogger.listSummaries(100).map((item) => {
+      if (item.slotId && item.accountLabel && /^[^\s@]+\*\*\*[^\s@]*@[^\s@]+$/.test(item.accountLabel)) {
+        const live = labelBySlot.get(item.slotId);
+        if (live) return { ...item, accountLabel: live };
+      }
+      return item;
+    });
+    sendJson(res, 200, { logs });
     return true;
   }
 
@@ -484,7 +487,7 @@ export async function tryHandleWebAdminRoute(
   if (logDetailMatch && req.method === "GET") {
     const detail = traceLogger.getDetail(logDetailMatch[1]!);
     if (!detail) throw new GatewayError("Log entry not found.", 404, "not_found");
-    sendJson(res, 200, detail);
+    sendJson(res, 200, hydrateLegacyMaskedLogLabel(detail));
     return true;
   }
 
@@ -1019,7 +1022,7 @@ export async function tryHandleWebAdminRoute(
         try {
           const nextNum = keyPool.allManagedKeys().length + 1;
           const autoLabel =
-            (oauthCred.email ? maskEmailAddress(oauthCred.email) : undefined) ||
+            oauthCred.email?.trim() ||
             (oauthCred.accountId ? `AWS #${oauthCred.accountId.slice(-4)}` : `Account #${nextNum}`);
           const added = keyPool.addKey(serializeOAuthCredential(oauthCred), true, autoLabel);
           void ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
@@ -1066,7 +1069,7 @@ export async function tryHandleWebAdminRoute(
         try {
           const nextNum = keyPool.allManagedKeys().length + 1;
           const autoLabel =
-            (oauthCred.email ? maskEmailAddress(oauthCred.email) : undefined) ||
+            oauthCred.email?.trim() ||
             (oauthCred.accountId ? `AWS #${oauthCred.accountId.slice(-4)}` : `Account #${nextNum}`);
           const added = keyPool.addKey(
             serializeOAuthCredential(oauthCred),
@@ -1113,7 +1116,7 @@ export async function tryHandleWebAdminRoute(
     const oauthCred = await completeOAuthPkceCallback(body.flowId, body.callbackUrl);
     const nextNum = keyPool.allManagedKeys().length + 1;
     const autoLabel =
-      (oauthCred.email ? maskEmailAddress(oauthCred.email) : undefined) ||
+      oauthCred.email?.trim() ||
       (oauthCred.accountId ? `AWS #${oauthCred.accountId.slice(-4)}` : `Account #${nextNum}`);
     const slot = keyPool.addKey(
       serializeOAuthCredential(oauthCred),

@@ -24,7 +24,7 @@ const SECRET_REDACTION_PATTERNS: Array<[RegExp, string]> = [
   ],
 ];
 
-const EMAIL_IN_TEXT_RE = /([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g;
+const EMAIL_IN_TEXT_RE = /([A-Za-z0-9._%+*'-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g;
 
 function maskSingleEmailParts(local: string, domain: string): string {
   if (!local || !domain || local.includes("***")) return `${local}@${domain}`;

@@ -211,28 +211,13 @@ export function resolveModelSelection(
   const thinkingObj = body.thinking && typeof body.thinking === "object"
     ? (body.thinking as { type?: string; budget_tokens?: number; enabled?: boolean; display?: string })
     : undefined;
-  // Claude Code 2.1.x injects `thinking: { type: "adaptive", display: "omitted" }` + a default
-  // `output_config.effort` ("high" for unrecognized model IDs like `quick-smart`, "medium" for
-  // `claude-opus-5-5`) on EVERY turn even when the user chose a non-`-think` model without `--effort`.
-  // Honoring that hidden default on non-`-think` models forces AWS Quick `smart` into 30–100s
-  // hidden thinking monologues & tool-hijack paranoia. Keep explicit `-think` models, explicit
-  // model-id efforts (`quick-smart-high`), `effort: "max"/"xhigh"`, `thinking.type: "enabled"`,
-  // and normal `output_config.effort` (without `display: "omitted"`) working at full fidelity.
-  const isClientHiddenAdaptiveDefault =
-    thinkingObj?.type === "adaptive" &&
-    typeof thinkingObj.display === "string" &&
-    thinkingObj.display.trim().toLowerCase() === "omitted" &&
-    found.thinkingEffort === "off" &&
-    !explicitModelEffort;
-  const rawExplicitBodyEffort =
+  // Honor client-supplied effort parameters transparently without silently suppressing
+  // `thinking: { type: "adaptive", display: "omitted" }` or `output_config.effort`.
+  const explicitBodyEffort =
     parseEffort(body.reasoning_effort) ||
     parseEffort(body.effort) ||
     parseEffort(reasoningObj?.effort) ||
     parseEffort(outputConfigObj?.effort);
-  const explicitBodyEffort =
-    isClientHiddenAdaptiveDefault && rawExplicitBodyEffort !== "max" && rawExplicitBodyEffort !== "off"
-      ? undefined
-      : rawExplicitBodyEffort;
   const thinkingDisabled =
     thinkingObj?.type === "disabled" ||
     thinkingObj?.enabled === false ||
@@ -251,7 +236,7 @@ export function resolveModelSelection(
           : typeof thinkingObj.budget_tokens === "number" && thinkingObj.budget_tokens >= 16384
             ? "max"
             : "high"
-      : thinkingObj?.type === "adaptive" && !isClientHiddenAdaptiveDefault
+      : thinkingObj?.type === "adaptive"
         ? found.agentMode === "balanced"
           ? "medium"
           : "high"

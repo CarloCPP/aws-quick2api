@@ -30,9 +30,8 @@
   - 默认开启 `AUTO_ENSURE_CODING_AGENT=true`：首次调用未绑定 Agent 的账号时，自动通过 AWS Quick 原生 WebSocket 协议查找已有自定义 Agent 或按模板创建并发布 `Coding Assistant`，持久化写入 `.env`（后续 0ms 额外开销）。
   - 自定义 Agent 生效后自动切换极简工具桥接（去除长篇防拒答文案，Opus / Sonnet 保持 `user_message` 零注入），稳定支持 Claude Code / Codex CLI / Witan 发起本地文件、`.env`、终端、MCP、Skill、`apply_patch` 等调用。
   - Web 管理台「路由与策略」支持热更新 `AUTO_ENSURE_CODING_AGENT` 开关与全局默认提示词模板 `CUSTOM_AGENT_PROMPT`；「凭证池」点击任意账号的 **Agent** 按钮即可实时查看该账号下所有自定义 Agent、一键切换/恢复默认、一键自动创建绑定，或**在线编辑并热发布已有 Agent 提示词到 AWS Quick**。
-- **防误拦截净化与可选防御重述自愈**：
-  - 自动无害剥离第三方 CLI 高危账单头（`x-anthropic-billing-header`）、柔化冲突身份头并将出站 `<system-reminder>` 转为中性注释（不影响前缀哈希与热续传）；内置 `warmup` 软拒答守卫拦截提示词注入误判。
-  - Web 管理台「路由与策略」提供默认关闭的 **`AUTO_REPHRASE_ON_CONTENT_FILTER`** 开关与可微调提示词模板：开启后仅在收到上游 `content_filtered` 且尚未吐出正文时，由轻量辅助模型（默认 `quick-fast`）将最后一句重述为防御性工程表述，并通过原生 `edit_message` 热分支（或冷重试）**死守用户请求的原模型重试 1 次**（绝不降级偷换模型，下一轮继续 `warm_incremental` 热续接）。
+- **防误拦截净化与云工具劫持透明恢复**：
+  - 自动无害剥离第三方 CLI 高危账单头（`x-anthropic-billing-header`）、柔化冲突身份头并将出站 `<system-reminder>` 转为中性注释（不影响前缀哈希与热续传）；遇到 AWS Quick 云端内置工具误劫持本地工具调用时自动干净冷重试（严格死守用户选择的模型与思考程度，绝不擅自改写用户提问或静默降级）。
 - **多账号分组隔离、调度与独立代理**：
   - 支持余量感知（`quota-aware`：严格隔离保护 `<15%` 残血号，其余健康号先按当前并发摊平、并发相同时优先 `>=40%` 顶档并按分组独立轮询防单号热点与跨组饿死）、最少并发（`least-busy`）、轮询（`round-robin`）与会话粘性亲和；额度耗尽自动熔断，遇到 401/429/502/503/529/`Service is busy` 自动短退避切换健康账号（仅解绑当前失败会话粘性、零连锁冷启动）。
   - 支持**账号分组与子 Key 绑定隔离**：在「凭证池」中可随时新建、重命名、删除分组并通过下拉弹窗为单号或勾选账号批量分配分组；在「网关子密钥」中可将指定 `sk-aq-...` 绑定到某一分组并执行**严格组内调度**（仅调度该分组内账号，组内无可用号或额度耗尽直接明确报错，绝不跨组或回退全局池），账号改组/删组立即驱逐旧亲和与热连接并实时生效，实时请求日志同步记录分组与命中账号。
@@ -193,11 +192,8 @@ docker compose pull && docker compose up -d
 | `AWS_QUICK_LOCALE` | `en-US` | 上行区域语言 |
 | `AWS_QUICK_APP_VERSION` | `1.2.4759` | 桌面端版本号请求头覆盖 |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` | - | 全局默认出口代理（兼容大小写与 `NO_PROXY`；单账号 `http://`/`https://`/`socks5://` 及简写代理可在管理台单独覆盖） |
-| `SANITIZE_CLIENT_SYSTEM_PROMPT` | `false` | 三态策略（管理台支持热切换，默认 `false` 最小改动）：`false`（纯聊天 100% 原样透传；带工具时仅剥离第三方 CLI/IDE 品牌身份撞车句，保留全部业务规则）、`true`（深度柔化重型 IDE 反越狱套话并折叠高敏 `<skills>`/`<mcp_servers>` 描述，完整保留 `CLAUDE.md`/`AGENTS.md` 规则，重型 IDE 推荐）、`strip`（纯净模式：丢弃客户端 `system` 文本，仅保留 `<tool_call>` 协议与 JSON 格式约束） |
+| `SANITIZE_CLIENT_SYSTEM_PROMPT` | `false` | 三档主策略（管理台支持热切换，默认 `false` 最小改动）：`false`（纯聊天 100% 原样透传；带工具时仅剥离第三方 CLI/IDE 品牌身份撞车句与 Codex 样板，保留全部业务规则）、`whitelist`（白名单瘦身：纯聊天与自建业务 API 原样保留；遇到 Codex CLI / Claude Code / Cursor / Windsurf / Cline 等重型 IDE 外壳时仅提取工作目录、`CLAUDE.md`/`AGENTS.md`/`.cursor/rules` 规则、自定义 `<skills>` 与 `ToolSearch` 列表，**重型 IDE / 公益站 / `smart` 推荐**）、`strip`（纯净模式：丢弃客户端 `system` 文本，仅保留 `<tool_call>` 协议与 JSON 格式约束）；旧版 `true` 深度柔化档后端仍静默向后兼容 |
 | `TRUST_PROXY` | `loopback` | 反向代理真实客户端 IP 信任策略：`loopback`（默认，信任本机 `127.0.0.1`/`::1` 反代）、`private`（信任 Docker 桥接/K8s/内网多层反代）、`cloudflare`、`all`（信任本机/内网多层反代与 Cloudflare 边缘网段，同时封堵公网非 CF 直连伪造 `X-Forwarded-For`/`CF-Connecting-IP`）、`off`（直连不信转发头）或自定义反代 IP/CIDR 列表 |
-| `AUTO_REPHRASE_ON_CONTENT_FILTER` | `false` | 可选开关（管理台支持热切换）：开启后仅在收到上游 `content_filtered` 且未吐正文时，用辅助模型润色最后一句提问并死守原模型重试 1 次（热会话走原生 `edit_message` 分支） |
-| `CONTENT_FILTER_REPHRASE_PROMPT` | - | 防御性重述提示词模板（留空使用内置默认模板，可在管理台直接微调并一键恢复默认） |
-| `CONTENT_FILTER_REPHRASE_MODEL` | `quick-fast` | 仅用于短文本重述的辅助模型（`quick-fast` 或 `quick-balanced`），绝不替代最终回答模型 |
 | `WARM_SESSION_TTL_MS` / `PARKED_WS_IDLE_TTL_MS` / `MAX_WARM_SESSIONS` | `3600000` / `3600000` / `256` | 单账号单 WS 16 路热会话复用缓存与空载保活时长（直连 OAuth 默认 60 分钟；走出口代理或 Web Cookie/Outpost 模式自动封顶 25 分钟以规避代理空闲断流） |
 | `UPDATE_CHECK_REPO` | `kuk-888/aws-quick2api` | 管理台新版本提示仓库（设为 `off` 关闭） |
 | `DISABLE_SELF_UPDATE` | `false` | 设为 `true` 可彻底禁用 Web 管理台一键热更新与回滚接口 |

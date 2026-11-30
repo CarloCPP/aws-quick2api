@@ -43,7 +43,7 @@ import { EXIT_CODE_SELF_UPDATE_RESTART } from "./services/self-updater.js";
 import { readPackageVersion } from "./services/update-checker.js";
 import { UsageLedger } from "./services/usage-ledger.js";
 import { UsageTracker } from "./services/usage-tracker.js";
-import { maskEmailAddress, maskEmailsInText, redactSecrets } from "./utils/hash.js";
+import { redactSecrets } from "./utils/hash.js";
 import { classifyClient, sanitizeUserAgent } from "./utils/user-agent.js";
 import { AdminAuthManager, AuthFailureThrottle, clientIpOf, isDirectLoopbackRequest } from "./web/admin-auth.js";
 import { localizeAdminError, resolveAdminLang } from "./web/admin-i18n.js";
@@ -693,8 +693,9 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
               ? allNow.find((m) => m.slotId === keyPool.resolveSlotId(targetManaged[idx]!.slotId))
               : undefined);
           const curLabel = (slot?.label || "").trim();
-          if (slot && (!curLabel || /^(Account #\d+|AWS #[A-Za-z0-9]+)$/i.test(curLabel))) {
-            keyPool.updateSlotMeta(slot.slotId, { label: maskEmailAddress(detectedEmail) });
+          const isLegacyMaskedEmailLabel = /^[^\s@]+\*\*\*[^\s@]*@[^\s@]+$/.test(curLabel);
+          if (slot && (!curLabel || /^(Account #\d+|AWS #[A-Za-z0-9]+)$/i.test(curLabel) || isLegacyMaskedEmailLabel)) {
+            keyPool.updateSlotMeta(slot.slotId, { label: detectedEmail.trim() });
           }
         }
       }
@@ -1048,11 +1049,8 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             turn,
             keyPool,
             (meta) => {
-              traceLogger.bindExecutionMeta(traceId, {
-                ...meta,
-                ...(meta.accountLabel ? { accountLabel: maskEmailsInText(meta.accountLabel) } : {}),
-              });
-              ledgerMeta.account = maskEmailsInText(meta.accountLabel || meta.maskedKey);
+              traceLogger.bindExecutionMeta(traceId, meta);
+              ledgerMeta.account = meta.accountLabel || meta.maskedKey;
               ledgerMeta.execMode = meta.execMode;
               ledgerMeta.usedProxy = Boolean(meta.usedProxy);
               if (meta.agentMode) routingHeadersState.mode = meta.agentMode;

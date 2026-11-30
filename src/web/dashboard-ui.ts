@@ -536,7 +536,63 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       white-space: nowrap; background: var(--panel);
     }
     table.logs-table { width: 100%; }
-    table.logs-table th, table.logs-table td { padding: 9px 9px; }
+    table.logs-table th, table.logs-table td { padding: 10px 10px; }
+    table th:first-child, table td:first-child { padding-left: 18px; }
+    table th:last-child, table td:last-child { padding-right: 18px; }
+    th.num-col, td.num-col { text-align: right; }
+    .cell-stack { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+    .cell-stack.align-right { align-items: flex-end; text-align: right; }
+    .acct-cell-name {
+      font-weight: 500; font-size: 12.5px; color: var(--fg); line-height: 1.35;
+      max-width: 215px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .cell-meta-line {
+      display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap;
+      font-size: 11px; color: var(--fg-faint); line-height: 1.35;
+    }
+    .meta-dot { opacity: 0.45; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 3px; white-space: nowrap;
+      padding: 1px 6px; border-radius: 99px; font-size: 10.5px; font-weight: 500; line-height: 1.45;
+      color: var(--fg-muted); background: var(--subtle);
+    }
+    .pill-blue { color: #1d4ed8; background: rgba(37,99,235,0.09); }
+    :root[data-theme="dark"] .pill-blue { color: #93c5fd; background: rgba(59,130,246,0.16); }
+    .pill-ok { color: #047857; background: rgba(5,150,105,0.09); }
+    :root[data-theme="dark"] .pill-ok { color: #34d399; background: rgba(16,185,129,0.16); }
+    .pill-warn { color: #b45309; background: rgba(217,119,6,0.10); }
+    :root[data-theme="dark"] .pill-warn { color: #fbbf24; background: rgba(245,158,11,0.16); }
+    .sig-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-height: 19px; }
+    .ctx-meter {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 1px 7px 1px 5px; border-radius: 99px;
+      background: var(--subtle);
+      font-size: 11px; font-weight: 500; color: var(--fg-muted); line-height: 1.45;
+    }
+    .ctx-meter.warn { color: var(--warn); }
+    .ctx-meter.err { color: var(--err); }
+    .ctx-ring { width: 13px; height: 13px; flex-shrink: 0; display: block; }
+    .ctx-ring-bg { fill: none; stroke: color-mix(in srgb, var(--fg) 14%, transparent); stroke-width: 2.2; }
+    .ctx-ring-fg { fill: none; stroke: #3b82f6; stroke-width: 2.2; stroke-linecap: round; }
+    :root[data-theme="dark"] .ctx-ring-fg { stroke: #60a5fa; }
+    .ctx-meter.warn .ctx-ring-fg { stroke: var(--warn); }
+    .ctx-meter.err .ctx-ring-fg { stroke: var(--err); }
+    .lat-main { font-weight: 500; font-size: 12px; color: var(--fg); line-height: 1.35; }
+    .lat-main.slow { color: var(--warn); }
+    .lat-main.very-slow { color: var(--err); }
+    .lat-sub { font-size: 11px; color: var(--fg-faint); line-height: 1.35; }
+    .tok-main {
+      display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px;
+      font-size: 12px; font-weight: 500; line-height: 1.35; white-space: nowrap;
+    }
+    .tok-in { color: var(--fg-muted); font-weight: 400; }
+    .tok-arrow { color: var(--fg-faint); font-size: 10.5px; opacity: 0.7; }
+    .tok-out { color: var(--fg); font-weight: 600; }
+    .tok-cache-sub {
+      display: inline-flex; align-items: center; gap: 3px;
+      font-size: 10.5px; font-weight: 500; color: var(--ok); line-height: 1.35; white-space: nowrap;
+    }
+    .tok-sub-muted { font-size: 10.5px; color: var(--fg-faint); line-height: 1.35; white-space: nowrap; }
     table.cred-table { width: 100%; }
     tr:last-child td { border-bottom: none; }
     tr.row-disabled td { background: color-mix(in srgb, var(--panel) 94%, var(--subtle) 6%); }
@@ -561,6 +617,30 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     tr.row-picked td.ops-cell { background: var(--subtle); }
     .ops-stack { display: flex; flex-wrap: nowrap; gap: 4px; width: max-content; }
     .ops-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; width: max-content; }
+    .ops-row { display: inline-flex; align-items: center; gap: 5px; flex-wrap: nowrap; white-space: nowrap; }
+    .row-menu-btn { gap: 3px; padding: 0 7px 0 8px; }
+    .row-menu-btn .act-dd-chev { width: 11px; height: 11px; }
+    .row-menu-btn.open { border-color: var(--fg-muted); background: var(--panel-hover); }
+    .row-menu-btn.open .act-dd-chev { transform: rotate(180deg); }
+    .acct-meta-stream {
+      display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+      font-size: 11.5px; color: var(--fg-muted); margin-top: 3px; line-height: 1.4;
+    }
+    .acct-sub-tech {
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+      font-size: 10.5px; color: var(--fg-faint); margin-top: 2px; line-height: 1.35;
+    }
+    .grp-chip {
+      display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 99px;
+      font-size: 10.5px; font-weight: 500; cursor: pointer; white-space: nowrap;
+      max-width: 140px; overflow: hidden; text-overflow: ellipsis;
+      transition: background-color 0.12s, color 0.12s, border-color 0.12s;
+    }
+    .grp-chip-set { color: #4338ca; background: rgba(79,70,229,0.09); }
+    .grp-chip-set:hover { background: rgba(79,70,229,0.16); }
+    :root[data-theme="dark"] .grp-chip-set { color: #a5b4fc; background: rgba(129,140,248,0.16); }
+    .grp-chip-empty { color: var(--fg-faint); border: 1px dashed var(--border-strong); background: transparent; padding: 0 6px; }
+    .grp-chip-empty:hover { color: var(--fg); border-color: var(--fg-muted); }
     .bill-cell, .run-cell { white-space: normal; max-width: 215px; }
     .bill-cell > div, .run-cell > div { white-space: normal; }
 
@@ -741,18 +821,20 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       background: var(--bg-subtle, rgba(127,127,127,0.06)); border: 1px solid var(--border);
     }
 
-    .switch { position: relative; display: inline-block; width: 34px; height: 19px; flex-shrink: 0; }
+    .switch { position: relative; display: inline-block; width: 30px; height: 17px; flex-shrink: 0; }
     .switch input { opacity: 0; width: 0; height: 0; }
     .slider {
       position: absolute; cursor: pointer; inset: 0; background: var(--track);
-      border: 1px solid var(--border-strong); border-radius: 99px; transition: 0.15s;
+      border: 1px solid var(--border-strong); border-radius: 99px; transition: background-color 0.15s, border-color 0.15s;
     }
     .slider:before {
-      content: ""; position: absolute; height: 13px; width: 13px; left: 2px; bottom: 2px;
-      background: var(--fg-muted); border-radius: 50%; transition: 0.15s;
+      content: ""; position: absolute; height: 11px; width: 11px; left: 2px; bottom: 2px;
+      background: var(--fg-faint); border-radius: 50%; transition: transform 0.15s, background-color 0.15s;
     }
-    input:checked + .slider { background: var(--cta-bg); border-color: var(--cta-bg); }
-    input:checked + .slider:before { transform: translateX(15px); background: var(--cta-fg); }
+    input:checked + .slider { background: #3f3f46; border-color: #3f3f46; }
+    :root[data-theme="dark"] input:checked + .slider { background: #d4d4d8; border-color: #d4d4d8; }
+    input:checked + .slider:before { transform: translateX(13px); background: #ffffff; }
+    :root[data-theme="dark"] input:checked + .slider:before { background: #09090b; }
 
     /* Modal */
     .modal-mask {
@@ -1320,11 +1402,11 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
                     <th>时间</th>
                     <th>状态</th>
                     <th>模型 / 实际路由</th>
-                    <th>执行账号 / 模式</th>
+                    <th>执行账号</th>
                     <th>子密钥</th>
                     <th>客户端 / IP</th>
-                    <th>首包 / 总耗时</th>
-                    <th>输入 / 缓存 / 输出</th>
+                    <th class="num-col">耗时</th>
+                    <th class="num-col">Token 用量</th>
                   </tr>
                 </thead>
                 <tbody id="ovRecentBody"></tbody>
@@ -1365,10 +1447,10 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
                     <th>时间</th>
                     <th>状态</th>
                     <th>模型 / 协议</th>
-                    <th>执行账号 / 模式</th>
-                    <th>输出与上下文</th>
-                    <th>首包 / 耗时</th>
-                    <th>入 / 缓 / 出</th>
+                    <th>执行账号</th>
+                    <th>上下文与特征</th>
+                    <th class="num-col">耗时</th>
+                    <th class="num-col">Token 用量</th>
                   </tr>
                 </thead>
                 <tbody id="logsTableBody"></tbody>
@@ -1697,30 +1779,14 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
             <div class="setting-row">
               <div class="setting-info">
                 <h3>客户端系统提示词兼容模式 <code class="env-chip" title="对应 .env 配置项">SANITIZE_CLIENT_SYSTEM_PROMPT</code></h3>
-                <p>默认档保持最小改动（纯聊天 100% 原样透传，带工具仅剔除第三方 CLI/IDE 品牌身份撞车句）；重型 IDE（Antigravity / Cursor / Kilo / 带多 Skill 的 Claude Code）建议切换为「深度柔化」。</p>
+                <p>默认档保持最小改动（纯聊天 100% 原样透传，带工具仅剔除第三方 CLI/IDE 品牌身份撞车句）；重型 IDE、公益站或 quick-smart 推荐切换为「白名单瘦身」（完整保留目录、项目规则、自定义 Skills 与全部工具）。</p>
                 <div id="sanitizeModeHint" class="setting-hint">当前效果：纯聊天 100% 原样透传；带工具时仅剔除第三方 CLI/IDE 品牌身份撞车句，不删任何业务规则（默认 · 最小改动）。</div>
               </div>
               <select id="cfgSanitizeClientSystemPrompt" style="width:264px;min-width:264px;flex-shrink:0;" aria-label="客户端系统提示词兼容模式">
                 <option value="false">标准兼容（默认 · 最小改动）</option>
-                <option value="true">深度柔化（重型 IDE 推荐 · 保留规则）</option>
+                <option value="whitelist">白名单瘦身（重型 IDE / smart 推荐）</option>
                 <option value="strip">纯净模式（抗误拦最强 · 仅保留工具）</option>
               </select>
-            </div>
-
-            <div class="setting-row">
-              <div class="setting-info">
-                <h3>被误拦时自动换词重试 <code class="env-chip" title="对应 .env 配置项">AUTO_REPHRASE_ON_CONTENT_FILTER</code></h3>
-                <p>正常写代码却被安全审核误拦时，自动把提问里的敏感词换成中性技术表达，再用你选的原模型重新回答 1 次。仅改写当前最后一句，保留文件路径与代码原意，绝不偷偷降级换小模型（默认关闭）。</p>
-              </div>
-              <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end;">
-                <select id="cfgContentFilterRephraseModel" style="min-width:168px;display:none;" aria-label="换词辅助模型">
-                  <option value="quick-fast">quick-fast（更快 · 推荐）</option>
-                  <option value="quick-balanced">quick-balanced（更稳）</option>
-                </select>
-                <span id="rephrasePromptStateBadge" class="tag" style="display:none;">默认模板</span>
-                <button type="button" class="btn-xs" id="editRephrasePromptBtn" style="display:none;">编辑模板</button>
-                <label class="switch"><input type="checkbox" id="cfgAutoRephraseOnContentFilter" aria-label="被误拦时自动换词重试" /><span class="slider"></span></label>
-              </div>
             </div>
           </div>
 
@@ -2305,9 +2371,9 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "全局凭证池（不限制分组）": "Global Pool (Unrestricted)",
       "严格分组隔离：仅调度组内账号，组内全不可用时直接返回 503/429，绝不跨组或回退全局池。": "Strict pool isolation: schedules only accounts in this group; returns 503/429 when unavailable and never falls back to global pool.",
       "客户端系统提示词兼容模式": "Client System Prompt Compatibility",
-      "默认档保持最小改动（纯聊天 100% 原样透传，带工具仅剔除第三方 CLI/IDE 品牌身份撞车句）；重型 IDE（Antigravity / Cursor / Kilo / 带多 Skill 的 Claude Code）建议切换为「深度柔化」。": "Default keeps minimal changes (100% verbatim on plain chat; only removes conflicting 3rd-party CLI/IDE identity lines on tool turns). Heavy IDEs (Antigravity, Cursor, Kilo, skill-heavy Claude Code) are recommended to use Deep Soften.",
+      "默认档保持最小改动（纯聊天 100% 原样透传，带工具仅剔除第三方 CLI/IDE 品牌身份撞车句）；重型 IDE、公益站或 quick-smart 推荐切换为「白名单瘦身」（完整保留目录、项目规则、自定义 Skills 与全部工具）。": "Default keeps minimal changes (100% verbatim on plain chat; only removes conflicting 3rd-party CLI/IDE identity lines on tool turns). Heavy IDEs, shared hubs, or quick-smart are recommended to use Whitelist Diet (keeps cwd, project rules, custom skills, and all tools).",
       "标准兼容（默认 · 最小改动）": "Standard Compat (Default · Minimal)",
-      "深度柔化（重型 IDE 推荐 · 保留规则）": "Deep Soften (Heavy IDE Recommended · Keep Rules)",
+      "白名单瘦身（重型 IDE / smart 推荐）": "Whitelist Diet (Heavy IDE / smart Recommended)",
       "纯净模式（抗误拦最强 · 仅保留工具）": "Minimal Strip (Strongest · Tools Only)",
       "同步 Agent": "Sync Cloud Agents",
       "同步云端智能体": "Sync Cloud Agents",
@@ -2390,8 +2456,10 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "客户端 / IP": "Client / IP",
       "首包 / 总耗时": "TTFT / Total",
       "首包 / 耗时": "TTFT / Total",
+      "耗时": "Latency",
       "输入 / 缓存 / 输出": "In / Cache / Out",
       "入 / 缓 / 出": "In / Cache / Out",
+      "Token 用量": "Tokens",
       "实时请求日志（仅元数据，点击任意行查看复用诊断）": "Live Request Logs (metadata only; click a row for trace diagnostics)",
       "网关不保存对话内容，仅记录模型、账号、耗时、Token 与单向指纹": "Metadata only: records model, account, latency, tokens, and one-way hashes (never chat content)",
       "全部执行账号": "All Accounts",
@@ -2406,7 +2474,9 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "清空": "Clear",
       "模型 / 协议": "Model / Protocol",
       "执行账号 / 模式": "Account / Mode",
+      "执行账号": "Account",
       "输出与上下文": "Output & Context",
+      "上下文与特征": "Context & Signals",
       "启用": "Enabled",
       "操作": "Actions",
       "网关对外调用密钥管理 (Client Gateway Sub-Keys)": "Client Gateway Sub-Keys",
@@ -2581,12 +2651,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "加载中...": "Loading...",
       "模型定位": "Model Role",
       "默认模板": "Default",
-      "编辑模板": "Edit Template",
-      "被误拦时自动换词重试": "Auto-Rephrase Retry on False Block",
-      "正常写代码却被安全审核误拦时，自动把提问里的敏感词换成中性技术表达，再用你选的原模型重新回答 1 次。仅改写当前最后一句，保留文件路径与代码原意，绝不偷偷降级换小模型（默认关闭）。": "Off by default. If a normal coding prompt gets blocked by content moderation, automatically rewrites only the latest user turn into neutral engineering phrasing—keeping file paths and intent—and retries once on your exact chosen model (never downgrades).",
-      "quick-fast（更快 · 推荐）": "quick-fast (Faster · Recommended)",
-      "quick-balanced（更稳）": "quick-balanced (Steadier)",
-      "换词辅助模型": "Rephrase Helper Model"
+      "编辑模板": "Edit Template"
     };
 
 
@@ -2914,6 +2979,78 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     }
     function tokSpan(n, extraStyle) {
       return '<span title="' + esc(fmt(n)) + '"' + (extraStyle ? ' style="' + extraStyle + '"' : '') + '>' + fmtTok(n) + '</span>';
+    }
+    // Clean international compact units (32.9K / 1.2M) for aligned telemetry tables
+    function fmtTokCompact(n) {
+      const v = Number(n || 0), a = Math.abs(v);
+      if (a >= 999950000) return String(Number((v / 1000000000).toFixed(2))) + "B";
+      if (a >= 999950) return String(Number((v / 1000000).toFixed(2))) + "M";
+      if (a >= 1000) return String(Number((v / 1000).toFixed(a >= 100000 ? 0 : 1))) + "K";
+      return fmt(v);
+    }
+    function renderModePillHtml(mode) {
+      if (mode === "warm_incremental" || mode === "parked_tool_resume") {
+        return '<span class="pill pill-blue">' + esc(tr("增量复用", "Incremental")) + '</span>';
+      }
+      if (mode === "incognito") {
+        return '<span class="pill pill-ok">' + esc(tr("无痕隐私", "Incognito")) + '</span>';
+      }
+      if (mode === "cloud") {
+        return '<span class="pill pill-warn">' + esc(tr("云端留存", "Cloud Saved")) + '</span>';
+      }
+      if (mode) {
+        return '<span class="pill">' + esc(execModeLabel(mode)) + '</span>';
+      }
+      return "";
+    }
+    function renderLatencyCellHtml(ttftMs, durationMs) {
+      const hasDur = durationMs != null && Number.isFinite(Number(durationMs));
+      const hasTtft = ttftMs != null && Number.isFinite(Number(ttftMs));
+      if (!hasDur && !hasTtft) {
+        return '<td class="num-col mono"><span class="tok-sub-muted">—</span></td>';
+      }
+      const durSec = hasDur ? Number(durationMs) / 1000 : null;
+      const durText = durSec != null ? durSec.toFixed(2) + "s" : "—";
+      const ttftText = hasTtft ? (Number(ttftMs) / 1000).toFixed(2) + "s" : "—";
+      const latCls = durSec != null && durSec >= 45 ? " very-slow" : durSec != null && durSec >= 15 ? " slow" : "";
+      const tip = tr("总耗时 ", "Total ") + durText + " · " + tr("首包 ", "TTFT ") + ttftText;
+      return '<td class="num-col mono" title="' + esc(tip) + '">' +
+        '<div class="cell-stack align-right">' +
+          '<div class="lat-main' + latCls + '">' + durText + '</div>' +
+          '<div class="lat-sub">' + esc(tr("首包 ", "TTFT ")) + ttftText + '</div>' +
+        '</div></td>';
+    }
+    function renderTokenCellHtml(inputTok, cacheReadTok, cacheWriteTok, outputTok) {
+      const inp = Number(inputTok || 0);
+      const cr = Number(cacheReadTok || 0);
+      const cw = Number(cacheWriteTok || 0);
+      const out = Number(outputTok || 0);
+      const promptTotal = inp + cr + cw;
+      const grandTotal = promptTotal + out;
+      if (grandTotal <= 0) {
+        return '<td class="num-col mono"><span class="tok-sub-muted">—</span></td>';
+      }
+      const tipParts = [
+        tr("新输入: ", "Input: ") + fmt(inp),
+        ...(cr > 0 ? [tr("缓存命中: ", "Cache read: ") + fmt(cr)] : []),
+        ...(cw > 0 ? [tr("缓存写入: ", "Cache write: ") + fmt(cw)] : []),
+        tr("输出: ", "Output: ") + fmt(out),
+        tr("总计: ", "Total: ") + fmt(grandTotal)
+      ];
+      let subHtml = "";
+      if (cr > 0 && promptTotal > 0) {
+        const hitPct = Math.min(99, Math.max(1, Math.round((cr / promptTotal) * 100)));
+        subHtml = '<div class="tok-cache-sub">' + esc(tr("缓存 ", "Cache ")) + hitPct + '% · ' + fmtTokCompact(cr) + '</div>';
+      } else if (cw > 0) {
+        subHtml = '<div class="tok-sub-muted">' + esc(tr("缓写 ", "Write ")) + fmtTokCompact(cw) + '</div>';
+      } else {
+        subHtml = '<div class="tok-sub-muted">' + esc(tr("总计 ", "Total ")) + fmtTokCompact(grandTotal) + '</div>';
+      }
+      return '<td class="num-col mono" title="' + esc(tipParts.join(" · ")) + '">' +
+        '<div class="cell-stack align-right">' +
+          '<div class="tok-main"><span class="tok-in">' + fmtTokCompact(promptTotal) + '</span><span class="tok-arrow">→</span><span class="tok-out">' + fmtTokCompact(out) + '</span></div>' +
+          subHtml +
+        '</div></td>';
     }
 
     function barColor(used) {
@@ -3356,23 +3493,16 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         };
         const routedHtml = routedBadgeHtml(r.routedModel);
         const protoSub = (r.protocol ? esc(r.protocol) : '') + (r.stream ? ' · SSE' : ' · JSON');
-        const modeBadge = r.execMode === "warm_incremental"
-          ? '<span class="tag tag-info" style="font-size:10.5px;">' + esc(tr("增量复用", "Incremental")) + '</span>'
-          : r.execMode === "incognito"
-            ? '<span class="tag tag-ok" style="font-size:10.5px;">' + esc(tr("无痕隐私", "Incognito")) + '</span>'
-            : r.execMode === "cloud"
-              ? '<span class="tag" style="font-size:10.5px;color:var(--warn);">' + esc(tr("云端留存", "Cloud Saved")) + '</span>'
-              : '';
-        const ttft = r.ttftMs != null ? (r.ttftMs / 1000).toFixed(2) + 's' : '—';
-        const dur = (r.durationMs / 1000).toFixed(2) + 's';
+        const modeBadge = renderModePillHtml(r.execMode);
+        const acctMeta = [modeBadge, r.usedProxy ? '<span>' + esc(tr("代理", "Proxy")) + '</span>' : ''].filter(Boolean).join('<span class="meta-dot">·</span>');
         return '<tr><td class="mono" style="white-space:nowrap;">' + when + '</td>' +
           '<td>' + st + '</td>' +
           '<td><div class="mono" style="font-weight:500;">' + esc(r.model) + routedHtml + '</div><div style="font-size:11px;color:var(--fg-muted);">' + protoSub + '</div></td>' +
-          '<td><div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;"><span>' + esc(r.account) + '</span>' + modeBadge + '</div></td>' +
+          '<td><div class="cell-stack"><div class="acct-cell-name" title="' + esc(r.account || "—") + '">' + esc(r.account || "—") + '</div>' + (acctMeta ? '<div class="cell-meta-line">' + acctMeta + '</div>' : '') + '</div></td>' +
           '<td>' + esc(r.key) + '</td>' +
           '<td title="' + esc(r.ua || "") + '"><div>' + esc(r.client || "unknown") + '</div><div class="mono" style="font-size:11px;color:var(--fg-muted);">' + esc(r.ip) + '</div></td>' +
-          '<td class="mono" style="white-space:nowrap;">' + ttft + ' / ' + dur + '</td>' +
-          '<td class="mono" style="white-space:nowrap;">' + fmtTok(r.inputTokens) + ' / <span style="color:var(--ok);">' + fmtTok(r.cacheReadTokens) + '</span> / ' + fmtTok(r.outputTokens) + '</td></tr>';
+          renderLatencyCellHtml(r.ttftMs, r.durationMs) +
+          renderTokenCellHtml(r.inputTokens, r.cacheReadTokens, r.cacheWriteTokens, r.outputTokens) + '</tr>';
       }).join("");
     }
 
@@ -3516,23 +3646,30 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       const hasQuota = Boolean(q.premiumApiPool && q.premiumApiPool.usedPercent != null);
       const realEmail = idt.userEmail && idt.userEmail.includes("@") ? idt.userEmail : "";
       const title = s.label || realEmail || idt.userEmail || ("Account #" + (s.slotId || "").slice(0, 4));
-      const subParts = [];
-      if (realEmail && realEmail !== title) subParts.push(realEmail);
-      if (idt.displayName) subParts.push(idt.displayName);
-      if (!subParts.length && !hasQuota && !realEmail) subParts.push(tr("等待同步账号信息", "Pending sync"));
-      if (includeAdded && s.addedAt) subParts.push(tr("导入于 ", "Added ") + fmtRelTime(s.addedAt));
-      const planStr = shortPlan(q.membershipType);
+      const authType = s.authType || (String(s.maskedKey || "").startsWith("oauth:") ? "oauth" : String(s.maskedKey || "").startsWith("web:") ? "cookie" : "outpost");
+      const authMetaText = authType === "oauth"
+        ? esc(tr("OAuth 90天", "OAuth 90d"))
+        : authType === "cookie"
+          ? '<span style="color:var(--warn);">Cookie</span>'
+          : esc(tr("本机桌面", "Desktop"));
+      const planRaw = shortPlan(q.membershipType);
+      const planNeat = planRaw ? planRaw.toLowerCase().replace(/\\b\\w/g, (c) => c.toUpperCase()) : "";
       const regionStr = String(s.region || idt.region || "").trim();
       const caps = s.capabilities || null;
       const slotModesHint = caps && Array.isArray(caps.modelSlots) && caps.modelSlots.length > 0
         ? caps.modelSlots.map((m) => m.mode).join(", ")
         : "";
-      const advTagHtml = caps && caps.advancedModeEnabled
-        ? '<span class="tag tag-ok" title="' + esc(tr("该账号已获 AWS Quick Advanced 高阶模式授权", "Account has AWS Quick Advanced entitlement") + (slotModesHint ? (" · slots: " + slotModesHint) : "")) + '">Advanced</span>'
+      const advPillHtml = caps && caps.advancedModeEnabled
+        ? '<span class="pill pill-ok" title="' + esc(tr("该账号已获 AWS Quick Advanced 高阶模式授权", "Account has AWS Quick Advanced entitlement") + (slotModesHint ? (" · slots: " + slotModesHint) : "")) + '">Advanced</span>'
         : "";
-      const regionTagHtml = regionStr
-        ? '<span class="tag mono" style="font-size:10px;color:var(--fg-muted);" title="' + esc(tr("账号所属 AWS 区域：", "Account AWS Region: ") + regionStr) + '">' + esc(regionStr) + '</span>'
-        : "";
+      const metaItems = [authMetaText];
+      if (regionStr) metaItems.push('<span class="mono" style="font-size:11px;" title="' + esc(tr("账号所属 AWS 区域：", "AWS Region: ") + regionStr) + '">' + esc(regionStr) + '</span>');
+      if (planNeat) metaItems.push(esc(planNeat));
+      if (realEmail && realEmail !== title) metaItems.push(esc(realEmail));
+      if (idt.displayName) metaItems.push(esc(idt.displayName));
+      if (includeAdded && s.addedAt) metaItems.push(esc(fmtRelTime(s.addedAt)));
+      if (!hasQuota && !realEmail && !idt.displayName) metaItems.push(esc(tr("待同步", "Pending sync")));
+
       const shortAgentId = s.chatAgentId
         ? (s.chatAgentId.length > 16 ? (s.chatAgentId.slice(0, 8) + "…" + s.chatAgentId.slice(-4)) : s.chatAgentId)
         : "";
@@ -3540,25 +3677,29 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       const shortGlobalAgent = globalAgentId
         ? (globalAgentId.length > 16 ? (globalAgentId.slice(0, 8) + "…" + globalAgentId.slice(-4)) : globalAgentId)
         : "";
-      const agentHintHtml = shortAgentId
-        ? '<div class="mono acct-meta" style="font-size:10.5px;color:var(--fg-muted);margin-top:2px;" title="Agent: ' + esc(s.chatAgentId) + '">Agent: ' + esc(shortAgentId) + '</div>'
-        : shortGlobalAgent
-          ? '<div class="mono acct-meta" style="font-size:10.5px;color:var(--fg-muted);margin-top:2px;" title="Global Agent: ' + esc(globalAgentId) + '">Agent: ' + esc(tr("全局 ", "Global ") + shortGlobalAgent) + '</div>'
-          : '<div style="margin-top:3px;"><span class="tag" style="font-size:10px;color:var(--warn);border-color:color-mix(in srgb,var(--warn) 42%,transparent);" title="' + esc(tr("该账号未绑定自定义 Agent，请求将使用 AWS Quick 官方默认助手，可能触发设备锁/身份限制", "No custom Agent bound; requests use AWS Quick default assistant")) + '">' + esc(tr("未绑 Agent (默认助手)", "Unbound Agent")) + '</span></div>';
+      const techParts = [];
+      if (shortAgentId) {
+        techParts.push('<span class="mono" title="Agent: ' + esc(s.chatAgentId) + '">Agent ' + esc(shortAgentId) + '</span>');
+      } else if (shortGlobalAgent) {
+        techParts.push('<span class="mono" title="Global Agent: ' + esc(globalAgentId) + '">Agent ' + esc(tr("全局 ", "Global ") + shortGlobalAgent) + '</span>');
+      } else {
+        techParts.push('<span class="pill pill-warn" title="' + esc(tr("该账号未绑定自定义 Agent，请求将使用 AWS Quick 官方默认助手，可能触发设备锁/身份限制", "No custom Agent bound; requests use AWS Quick default assistant")) + '">' + esc(tr("未绑 Agent", "Unbound Agent")) + '</span>');
+      }
+      if (s.maskedProxy) {
+        techParts.push('<span class="mono" style="color:var(--ok);" title="Proxy: ' + esc(s.maskedProxy) + '">Proxy ' + esc(s.maskedProxy) + '</span>');
+      }
       const addedFullTitle = s.addedAt ? (tr("导入时间：", "Added: ") + new Date(s.addedAt).toLocaleString()) : "";
-      return '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">' +
-          '<span class="acct-title" style="font-weight:600;">' + esc(title) + '</span>' +
-          renderAuthTag(s) +
-          (s.group
-            ? '<span class="tag tag-group" style="cursor:pointer;" data-click="editGroup" data-arg="' + esc(s.slotId) + '" data-arg2="' + esc(s.group) + '" title="' + esc(tr("所属分组：" + s.group + "（点击修改或移回未分组）", "Group: " + s.group + " (click to edit or ungroup)")) + '">' + esc(tr("组:", "Grp:") + s.group) + '</span>'
-            : '<span class="tag tag-group-empty" style="cursor:pointer;" data-click="editGroup" data-arg="' + esc(s.slotId) + '" data-arg2="" title="' + esc(tr("点击为该账号分配分组", "Click to assign account group")) + '">' + esc(tr("+ 分组", "+ Group")) + '</span>') +
-          (planStr ? '<span class="tag">' + esc(planStr) + '</span>' : '') +
-          regionTagHtml +
-          advTagHtml +
+      const groupChipHtml = s.group
+        ? '<span class="grp-chip grp-chip-set" data-click="editGroup" data-arg="' + esc(s.slotId) + '" data-arg2="' + esc(s.group) + '" title="' + esc(tr("所属分组：" + s.group + "（点击修改或移回未分组）", "Group: " + s.group + " (click to edit or ungroup)")) + '">' + esc(s.group) + '</span>'
+        : '<span class="grp-chip grp-chip-empty" data-click="editGroup" data-arg="' + esc(s.slotId) + '" data-arg2="" title="' + esc(tr("点击为该账号分配分组", "Click to assign account group")) + '">' + esc(tr("+ 分组", "+ Group")) + '</span>';
+
+      return '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+          '<span class="acct-title" style="font-weight:600;font-size:13px;">' + esc(title) + '</span>' +
+          groupChipHtml +
+          advPillHtml +
         '</div>' +
-        (subParts.length ? '<div class="acct-meta" style="color:var(--fg-muted);font-size:11.5px;margin-top:2px;" title="' + esc(addedFullTitle) + '">' + esc(subParts.join(" · ")) + '</div>' : '') +
-        (s.maskedProxy ? '<div class="mono acct-meta" style="font-size:10.5px;color:var(--ok);margin-top:2px;">Proxy: ' + esc(s.maskedProxy) + '</div>' : '') +
-        agentHintHtml;
+        '<div class="acct-meta acct-meta-stream" title="' + esc(addedFullTitle) + '">' + metaItems.join('<span class="meta-dot">·</span>') + '</div>' +
+        '<div class="acct-meta acct-sub-tech">' + techParts.join('<span class="meta-dot">·</span>') + '</div>';
     };
     const buildCompactQuotaHtml = (s, isSyncing) => {
       if (isSyncing) {
@@ -3571,8 +3712,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           return '<div style="font-size:11.5px;color:var(--err);font-weight:500;">' + esc(tr("同步失败", "Sync failed")) + '</div>' +
             '<div style="font-size:10.5px;color:var(--err);margin-top:2px;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(s.lastSyncError) + '">' + esc(s.lastSyncError) + '</div>';
         }
-        return '<div style="font-size:11.5px;color:var(--fg-muted);">' + esc(tr("未同步", "Not synced")) + '</div>' +
-          '<div style="font-size:10.5px;color:var(--fg-muted);margin-top:2px;">' + esc(tr("点击右上角同步额度", "Click Sync Quota")) + '</div>';
+        return '<div style="font-size:11.5px;color:var(--fg-faint);" title="' + esc(tr("点击右侧刷新单号，或点击右上角批量同步额度", "Click refresh icon or Sync Quota at top-right")) + '">' + esc(tr("未同步", "Not synced")) + '</div>';
       }
       const resetStr = q.daysRemainingInCycle != null ? (q.daysRemainingInCycle + tr("天重置", "d reset")) : "";
       const trialStr = q.trialDaysRemaining != null ? (tr("试用 ", "Trial ") + q.trialDaysRemaining + tr("天", "d")) : "";
@@ -3730,30 +3870,33 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       if ($("cfgAutoEnsureCodingAgent")) $("cfgAutoEnsureCodingAgent").checked = settings.autoEnsureCodingAgent !== false;
       window.__defaultCustomAgentPrompt = settings.defaultCustomAgentPrompt || "";
       window.__activeCustomAgentPrompt = settings.customAgentPrompt || "";
-      window.__defaultContentFilterRephrasePrompt = settings.defaultContentFilterRephrasePrompt || "";
-      window.__activeContentFilterRephrasePrompt = settings.contentFilterRephrasePrompt || "";
       if ($("cfgShowRoutedModel")) {
         $("cfgShowRoutedModel").value = settings.showRoutedModelInThinking || "true";
         syncSelectUi($("cfgShowRoutedModel"));
       }
       if ($("cfgSanitizeClientSystemPrompt")) {
+        const sel = $("cfgSanitizeClientSystemPrompt");
         const sVal =
           settings.sanitizeClientSystemPrompt === true
             ? "true"
             : settings.sanitizeClientSystemPrompt === false || !settings.sanitizeClientSystemPrompt
               ? "false"
               : String(settings.sanitizeClientSystemPrompt);
-        $("cfgSanitizeClientSystemPrompt").value = sVal;
-        syncSelectUi($("cfgSanitizeClientSystemPrompt"));
-      }
-      const rephraseOn = settings.autoRephraseOnContentFilter === true;
-      if ($("cfgAutoRephraseOnContentFilter")) {
-        $("cfgAutoRephraseOnContentFilter").checked = rephraseOn;
-      }
-      if ($("cfgContentFilterRephraseModel")) {
-        $("cfgContentFilterRephraseModel").value =
-          settings.contentFilterRephraseModel || settings.defaultContentFilterRephraseModel || "quick-fast";
-        syncSelectUi($("cfgContentFilterRephraseModel"));
+        const existingLegacy = sel.querySelector('option[value="true"][data-legacy="1"]');
+        if (sVal === "true") {
+          if (!existingLegacy) {
+            const legacyOpt = document.createElement("option");
+            legacyOpt.value = "true";
+            legacyOpt.setAttribute("data-legacy", "1");
+            legacyOpt.textContent = tr("深度柔化（旧版兼容档）", "Deep Soften (Legacy Compat)");
+            const wlOpt = sel.querySelector('option[value="whitelist"]');
+            sel.insertBefore(legacyOpt, wlOpt || null);
+          }
+        } else if (existingLegacy) {
+          existingLegacy.remove();
+        }
+        sel.value = sVal;
+        syncSelectUi(sel);
       }
       if (typeof window.__syncPromptUiState === "function") {
         window.__syncPromptUiState();
@@ -4074,11 +4217,11 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         const cat = classifySlotStatus(s);
         const rowCls = [!s.enabled ? 'row-disabled' : '', (isSyncing || isClearing) ? 'row-busy' : ''].filter(Boolean).join(' ');
         const quickActionBtn = cat === "account_suspended"
-          ? '<button class="btn-xs btn-danger" style="grid-column:1/-1;" data-click="deleteKey" data-arg="' + esc(s.slotId) + '" title="' + esc(tr('该 AWS 账户已被风控冻结，无法恢复，点击直接移除', 'AWS account suspended / on hold — click to remove')) + '">' + esc(tr('删除冻结号', 'Delete Suspended')) + '</button>'
+          ? '<button class="btn-xs btn-danger" data-click="deleteKey" data-arg="' + esc(s.slotId) + '" title="' + esc(tr('该 AWS 账户已被风控冻结，无法恢复，点击直接移除', 'AWS account suspended / on hold — click to remove')) + '">' + esc(tr('删除冻结号', 'Delete')) + '</button>'
           : cat === "token_revoked"
-            ? '<button class="btn-xs" style="grid-column:1/-1;color:#7e22ce;border-color:rgba(147,51,234,0.4);" data-click="reauthorizeSlot" data-arg="' + esc(s.slotId) + '" title="' + esc(tr('打开网页授权弹窗并保留原备注、分组与代理重新登录救活', 'Re-authorize via OAuth while keeping label, group & proxy')) + '">' + esc(tr('重新授权救活', 'Re-authorize')) + '</button>'
+            ? '<button class="btn-xs" style="color:#7e22ce;border-color:rgba(147,51,234,0.4);" data-click="reauthorizeSlot" data-arg="' + esc(s.slotId) + '" title="' + esc(tr('打开网页授权弹窗并保留原备注、分组与代理重新登录救活', 'Re-authorize via OAuth while keeping label, group & proxy')) + '">' + esc(tr('重登救活', 'Re-auth')) + '</button>'
             : (s.cooldownRemainingMs > 0
-              ? '<button class="btn-xs" style="grid-column:1/-1;" data-click="clearKeyCd" data-arg="' + esc(s.slotId) + '">' + esc(tr('解封冷却', 'Clear Cooldown')) + '</button>'
+              ? '<button class="btn-xs" data-click="clearKeyCd" data-arg="' + esc(s.slotId) + '">' + esc(tr('解封冷却', 'Unblock')) + '</button>'
               : '');
         const subReasonColor = cat === "account_suspended"
           ? "var(--err)"
@@ -4106,12 +4249,13 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
             '</div>' +
             (subReasonText ? '<div style="font-size:10.5px;color:' + subReasonColor + ';margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + esc(s.autoDisabledReason || s.lastSyncError || subReasonText) + '">' + esc(subReasonText) + '</div>' : '') +
           '</td>' +
-          '<td class="ops-cell"><div class="ops-grid-2">' +
-            '<button class="btn-xs" data-click="jumpToAccountLogs" data-arg="' + esc(s.slotId) + '" title="' + esc(tr('查看该账号的实时请求日志', 'View request logs for this account')) + '">' + esc(tr('请求日志', 'Logs')) + '</button>' +
-            '<button class="btn-xs" data-click="editLabel" data-arg="' + esc(s.slotId) + '" data-arg2="' + esc(s.label || '') + '" title="' + esc(tr('修改账号备注名称', 'Edit account label')) + '">' + esc(tr('修改备注', 'Label')) + '</button>' +
-            '<button class="btn-xs" data-click="editProxy" data-arg="' + esc(s.slotId) + '" data-arg2="' + esc(s.maskedProxy || '') + '" title="' + esc(tr('配置该账号的独立出口代理', 'Configure per-account proxy')) + '">' + esc(tr('出口代理', 'Proxy')) + '</button>' +
-            '<button class="btn-xs" data-click="editChatAgent" data-arg="' + esc(s.slotId) + '" data-arg2="' + esc(s.chatAgentId || '') + '" title="' + esc(tr('绑定或切换该账号的专属智能体 ID', 'Bind custom chat Agent ID')) + '">' + esc(tr('定义智能体', 'Custom Agent')) + '</button>' +
+          '<td class="ops-cell"><div class="ops-row">' +
             quickActionBtn +
+            '<button class="btn-xs" data-click="jumpToAccountLogs" data-arg="' + esc(s.slotId) + '" title="' + esc(tr('查看该账号的实时请求日志', 'View request logs for this account')) + '">' + esc(tr('日志', 'Logs')) + '</button>' +
+            '<button type="button" class="btn-xs row-menu-btn" data-click="toggleCredRowMenu" data-pass="1" data-arg="' + esc(s.slotId) + '" aria-haspopup="true" aria-expanded="false" title="' + esc(tr('修改备注、出口代理、自定义智能体等', 'Edit label, proxy, custom agent')) + '">' +
+              '<span>' + esc(tr('管理', 'Manage')) + '</span>' +
+              '<svg class="act-dd-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>' +
+            '</button>' +
           '</div></td>' +
         '</tr>';
       }).join("") : '<tr><td colspan="6" style="text-align:center;color:var(--fg-muted);padding:28px;">' + esc(poolSlotsCache.length ? tr("当前筛选条件下无匹配凭证", "No matching credentials") : tr("暂无凭证，点击右上角「+ 添加凭证」导入第一个账号", "No credentials yet — click + Add Key to import your first account")) + '</td></tr>';
@@ -4266,7 +4410,70 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           if (t) t.setAttribute("aria-expanded", "false");
         }
       });
+      if (typeof closeCredRowMenu === "function") closeCredRowMenu();
     }
+    let credRowMenuEl = null;
+    let credRowMenuTrigger = null;
+    function closeCredRowMenu() {
+      if (credRowMenuEl) {
+        credRowMenuEl.classList.remove("open");
+        credRowMenuEl.style.display = "none";
+      }
+      if (credRowMenuTrigger) {
+        credRowMenuTrigger.classList.remove("open");
+        credRowMenuTrigger.setAttribute("aria-expanded", "false");
+        credRowMenuTrigger = null;
+      }
+    }
+    window.toggleCredRowMenu = (btn) => {
+      if (!btn) return;
+      const slotId = btn.dataset.arg || "";
+      const wasSame = credRowMenuTrigger === btn && credRowMenuEl && credRowMenuEl.classList.contains("open");
+      closeAllActDds();
+      closeCSelMenu();
+      closeCredStatusMs();
+      closeCredSyncMenu();
+      if (wasSame) return;
+      const slot = poolSlotsCache.find((x) => x.slotId === slotId);
+      if (!slot) return;
+      if (!credRowMenuEl) {
+        credRowMenuEl = document.createElement("div");
+        credRowMenuEl.id = "credRowMenu";
+        credRowMenuEl.className = "act-dd-menu";
+        credRowMenuEl.setAttribute("role", "menu");
+        document.body.appendChild(credRowMenuEl);
+      }
+      credRowMenuEl.innerHTML =
+        '<button type="button" class="act-dd-item" role="menuitem" data-click="editLabel" data-arg="' + esc(slot.slotId) + '" data-arg2="' + esc(slot.label || "") + '">' + esc(tr("修改备注", "Edit Label")) + '</button>' +
+        '<button type="button" class="act-dd-item" role="menuitem" data-click="editProxy" data-arg="' + esc(slot.slotId) + '" data-arg2="' + esc(slot.maskedProxy || "") + '">' + esc(tr("出口代理", "Proxy Settings")) + '</button>' +
+        '<button type="button" class="act-dd-item" role="menuitem" data-click="editChatAgent" data-arg="' + esc(slot.slotId) + '" data-arg2="' + esc(slot.chatAgentId || "") + '">' + esc(tr("定义智能体", "Custom Agent")) + '</button>' +
+        '<div class="act-dd-sep"></div>' +
+        '<button type="button" class="act-dd-item danger" role="menuitem" data-click="deleteKey" data-arg="' + esc(slot.slotId) + '">' + esc(tr("移除凭证", "Remove Account")) + '</button>';
+      credRowMenuEl.style.display = "block";
+      credRowMenuEl.classList.add("open");
+      credRowMenuTrigger = btn;
+      btn.classList.add("open");
+      btn.setAttribute("aria-expanded", "true");
+      const rect = btn.getBoundingClientRect();
+      const mw = credRowMenuEl.offsetWidth || 156;
+      const mh = credRowMenuEl.offsetHeight || 148;
+      const left = Math.max(8, Math.min(rect.right - mw, window.innerWidth - mw - 8));
+      const top = rect.bottom + 4 + mh > window.innerHeight - 8 && rect.top - mh - 4 > 8
+        ? rect.top - mh - 4
+        : rect.bottom + 4;
+      credRowMenuEl.style.left = Math.round(left) + "px";
+      credRowMenuEl.style.top = Math.round(top) + "px";
+    };
+    document.addEventListener("click", (ev) => {
+      if (credRowMenuTrigger && (ev.target === credRowMenuTrigger || credRowMenuTrigger.contains(ev.target))) return;
+      if (credRowMenuEl && credRowMenuEl.contains(ev.target)) {
+        setTimeout(closeCredRowMenu, 0);
+        return;
+      }
+      closeCredRowMenu();
+    });
+    window.addEventListener("resize", closeCredRowMenu);
+    window.addEventListener("scroll", closeCredRowMenu, true);
     function openActDd(dd) {
       if (!dd) return;
       const trig = dd.querySelector(".act-dd-trigger");
@@ -4792,13 +4999,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
             ? '<span class="status-line" style="color:var(--err);"><span class="dot dot-err"></span>' + r.httpStatus + '</span>'
             : '<span class="status-line"><span class="dot dot-ok"></span>200</span>';
 
-        const modeBadge = r.execMode === "warm_incremental"
-          ? '<span class="tag tag-info" style="font-size:10.5px;">' + esc(tr("增量复用", "Incremental")) + '</span>'
-          : r.execMode === "incognito"
-            ? '<span class="tag tag-ok" style="font-size:10.5px;">' + esc(tr("无痕隐私", "Incognito")) + '</span>'
-            : r.execMode === "cloud"
-              ? '<span class="tag" style="font-size:10.5px;color:var(--warn);">' + esc(tr("云端留存", "Cloud Saved")) + '</span>'
-              : (r.execMode ? '<span class="tag" style="font-size:10.5px;">' + esc(execModeLabel(r.execMode)) + '</span>' : '');
+        const modeBadge = renderModePillHtml(r.execMode);
 
         const m = r.metrics || {};
         const ctxWin = Number(m.contextWindow || 0);
@@ -4815,28 +5016,41 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           return String(n);
         };
 
-        const badges = [];
+        const sigItems = [];
         if (ctxPct != null && (ctxWin > 0 || ctxTot > 0)) {
-          const ctxStyle = ctxPct >= 80
-            ? 'color:var(--err);border-color:color-mix(in srgb,var(--err) 45%,transparent);font-weight:600;'
-            : ctxPct >= 65
-              ? 'color:var(--warn);border-color:color-mix(in srgb,var(--warn) 42%,transparent);font-weight:600;'
-              : 'color:var(--fg-muted);';
-          const ctxTitle = ctxPct.toFixed(1) + '%' + (ctxWin > 0 ? (' / ' + fmtCtxWinShort(ctxWin)) : '') + (ctxTot > 0 ? (' (' + fmtTok(ctxTot) + ')') : '');
-          const ctxLabel = tr("水位 ", "Ctx ") + ctxPct.toFixed(1) + '%' + (ctxPct >= 80 ? tr(" · 换线程", " · Rotate") : '');
-          badges.push('<span class="tag mono" style="' + ctxStyle + '" title="' + esc(ctxTitle) + '">' + esc(ctxLabel) + '</span>');
+          const lvl = ctxPct >= 80 ? " err" : ctxPct >= 65 ? " warn" : "";
+          const ringCirc = 34.56;
+          const clampedPct = Math.min(100, Math.max(2, ctxPct));
+          const ringOffset = (ringCirc * (1 - clampedPct / 100)).toFixed(2);
+          const ctxTitle = tr("上下文窗口占用 ", "Context Window ") + ctxPct.toFixed(1) + '%' + (ctxWin > 0 ? (' / ' + fmtCtxWinShort(ctxWin)) : '') + (ctxTot > 0 ? (' (' + fmt(ctxTot) + ' tokens)') : '') + (ctxPct >= 80 ? tr(" · 建议新开线程", " · Consider new thread") : "");
+          sigItems.push(
+            '<span class="ctx-meter mono' + lvl + '" title="' + esc(ctxTitle) + '">' +
+              '<svg class="ctx-ring" viewBox="0 0 16 16" aria-hidden="true">' +
+                '<circle class="ctx-ring-bg" cx="8" cy="8" r="5.5"/>' +
+                '<circle class="ctx-ring-fg" cx="8" cy="8" r="5.5" stroke-dasharray="34.56" stroke-dashoffset="' + ringOffset + '" transform="rotate(-90 8 8)"/>' +
+              '</svg>' +
+              '<span>' + ctxPct.toFixed(1) + '%</span>' +
+            '</span>'
+          );
         }
-        if (r.contentFilterRecovered) badges.push('<span class="tag" style="color:var(--warn);border-color:color-mix(in srgb,var(--warn) 38%,transparent);">' + esc(tr("防误拦重述", "Rephrased")) + '</span>');
-        if (r.warmFallbackToCold) badges.push('<span class="tag" style="color:var(--warn);border-color:color-mix(in srgb,var(--warn) 38%,transparent);">' + esc(tr("热转冷重放", "Warm→Cold")) + '</span>');
-        if (r.accountFailoverCount > 0) badges.push('<span class="tag" style="color:var(--warn);border-color:color-mix(in srgb,var(--warn) 38%,transparent);">' + esc(tr("切号×", "Failover ×") + r.accountFailoverCount) + '</span>');
-        if (r.usedDefaultSystemAgent) badges.push('<span class="tag" style="color:var(--warn);border-color:color-mix(in srgb,var(--warn) 38%,transparent);">' + esc(tr("未绑Agent", "Default Agent")) + '</span>');
-        if (r.status === "error") badges.push('<span class="tag" style="color:var(--err);border-color:color-mix(in srgb,var(--err) 40%,transparent);">' + esc(tr("异常", "Error") + " " + (r.httpStatus || "")) + '</span>');
-        if (r.accountGroup) badges.push('<span class="tag tag-group">' + esc(tr("组:", "Grp:") + r.accountGroup) + '</span>');
-        if (r.usedProxy) badges.push('<span class="tag">' + esc(tr("代理", "Proxy")) + '</span>');
-        if (r.hasThinking) badges.push('<span class="tag">' + esc(tr("思考", "Thinking") + (r.thinkingEffort && r.thinkingEffort !== "off" ? ":" + r.thinkingEffort : "")) + '</span>');
-        else if (r.thinkingEffort && r.thinkingEffort !== "off") badges.push('<span class="tag">' + esc("effort:" + r.thinkingEffort) + '</span>');
-        if (r.emittedToolCallsCount > 0) badges.push('<span class="tag">' + esc(tr("调工具×", "Tools ×")) + r.emittedToolCallsCount + '</span>');
-        if (r.toolCount > 0 && r.emittedToolCallsCount === 0) badges.push('<span class="tag" style="opacity:0.7;">' + esc(tr("挂", "")) + r.toolCount + esc(tr("工具", " tools")) + '</span>');
+        if (r.emittedToolCallsCount > 0) {
+          const callTip = tr("本轮实际调用 " + r.emittedToolCallsCount + " 次工具" + (r.toolCount > 0 ? ("（共挂载 " + r.toolCount + " 个）") : ""), "Invoked " + r.emittedToolCallsCount + " tool(s) this turn" + (r.toolCount > 0 ? (" (" + r.toolCount + " attached)") : ""));
+          sigItems.push('<span class="pill" title="' + esc(callTip) + '">' + esc(tr("调用 ×", "Calls ×")) + r.emittedToolCallsCount + '</span>');
+        }
+        if (r.hasThinking) sigItems.push('<span class="pill">' + esc(tr("思考", "Think") + (r.thinkingEffort && r.thinkingEffort !== "off" ? " " + r.thinkingEffort : "")) + '</span>');
+        if (r.warmFallbackToCold) sigItems.push('<span class="pill pill-warn">' + esc(tr("热转冷", "Warm→Cold")) + '</span>');
+        if (r.usedDefaultSystemAgent) sigItems.push('<span class="pill pill-warn">' + esc(tr("未绑Agent", "Default Agent")) + '</span>');
+
+        const acctMetaParts = [];
+        if (modeBadge) acctMetaParts.push(modeBadge);
+        if (r.usedProxy) acctMetaParts.push('<span>' + esc(tr("代理", "Proxy")) + '</span>');
+        if (r.accountGroup) acctMetaParts.push('<span>' + esc(tr("组:", "Grp:") + r.accountGroup) + '</span>');
+        if (r.accountFailoverCount > 0) acctMetaParts.push('<span style="color:var(--warn);">' + esc(tr("切号×", "Failover ×") + r.accountFailoverCount) + '</span>');
+
+        const ctxSubParts = [];
+        if (r.outputChars > 0) ctxSubParts.push(esc(tr("输出 ", "Out ") + fmt(r.outputChars) + tr(" 字", " ch")));
+        if (r.toolCount > 0 && r.emittedToolCallsCount === 0) ctxSubParts.push(esc(r.toolCount + tr(" 工具", " tools")));
+        if (ctxSubParts.length === 0) ctxSubParts.push(esc(tr("上下文 ", "Ctx ") + fmt(r.transcriptTotalChars || 0) + tr(" 字", " ch")));
 
         const routedShort = m.resolvedModel ? String(m.resolvedModel).replace(/^us\\.anthropic\\./, "") : "";
         const routedCls = routedShort.toLowerCase().includes("opus")
@@ -4847,21 +5061,23 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
               ? "routed-haiku"
               : "routed-other";
         const routedPillHtml = routedShort ? '<span class="routed-pill ' + routedCls + '">→ ' + esc(routedShort) + '</span>' : '';
-        const dur = r.durationMs != null ? (r.durationMs / 1000).toFixed(2) + "s" : "—";
-        const ttft = r.ttftMs != null ? (r.ttftMs / 1000).toFixed(2) + "s" : "—";
+        const acctTitle = r.accountLabel || r.maskedKey || "—";
 
         return '<tr class="clickable-row" data-click="openTrace" data-arg="' + esc(r.id) + '">' +
-          '<td class="mono" style="white-space:nowrap;">' + new Date(r.startedAt).toLocaleTimeString() + '</td>' +
+          '<td class="mono" style="white-space:nowrap;color:var(--fg-muted);">' + new Date(r.startedAt).toLocaleTimeString() + '</td>' +
           '<td>' + stHtml + '</td>' +
-          '<td><div class="mono" style="font-weight:500;">' + esc(r.requestedModel) + routedPillHtml + '</div>' +
-            '<div style="font-size:11px;color:var(--fg-muted);">' + esc(r.protocol) + (r.stream ? ' · SSE' : ' · JSON') + (r.client ? (' · ' + esc(r.client)) : '') + (r.clientKeyName ? (' · ' + esc(r.clientKeyName)) : '') + (r.clientIp ? (' · IP ' + esc(r.clientIp)) : '') + '</div></td>' +
-          '<td><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><span>' + esc(r.accountLabel || r.maskedKey || '—') + '</span>' + modeBadge + '</div></td>' +
-          '<td style="max-width:270px;white-space:normal;">' +
-            (badges.length ? '<div style="display:flex;gap:4px;margin-bottom:3px;flex-wrap:wrap;">' + badges.join("") + '</div>' : '') +
-            '<div style="color:var(--fg-muted);font-size:11.5px;">' + esc(tr("输出 ", "Out ")) + fmt(r.outputChars || 0) + esc(tr(" · 上下文 ", " · Ctx ")) + fmt(r.transcriptTotalChars || 0) + '</div>' +
-          '</td>' +
-          '<td class="mono" style="white-space:nowrap;">' + ttft + ' / ' + dur + '</td>' +
-          '<td class="mono" style="white-space:nowrap;">' + fmtTok(m.inputTokens) + ' / <span style="color:var(--ok);">' + fmtTok(m.cacheReadTokens) + '</span> / ' + fmtTok(m.outputTokens) + '</td>' +
+          '<td><div class="cell-stack"><div class="mono" style="font-weight:500;">' + esc(r.requestedModel) + routedPillHtml + '</div>' +
+            '<div style="font-size:11px;color:var(--fg-faint);">' + esc(r.protocol) + (r.stream ? ' · SSE' : ' · JSON') + (r.client ? (' · ' + esc(r.client)) : '') + (r.clientKeyName ? (' · ' + esc(r.clientKeyName)) : '') + (r.clientIp ? (' · ' + esc(r.clientIp)) : '') + '</div></div></td>' +
+          '<td><div class="cell-stack">' +
+            '<div class="acct-cell-name" title="' + esc(acctTitle) + '">' + esc(acctTitle) + '</div>' +
+            (acctMetaParts.length ? '<div class="cell-meta-line">' + acctMetaParts.join('<span class="meta-dot">·</span>') + '</div>' : '') +
+          '</div></td>' +
+          '<td style="max-width:260px;white-space:normal;"><div class="cell-stack">' +
+            (sigItems.length ? '<div class="sig-row">' + sigItems.join("") + '</div>' : '') +
+            '<div class="cell-meta-line">' + ctxSubParts.join('<span class="meta-dot">·</span>') + '</div>' +
+          '</div></td>' +
+          renderLatencyCellHtml(r.ttftMs, r.durationMs) +
+          renderTokenCellHtml(m.inputTokens, m.cacheReadTokens, m.cacheWriteTokens, m.outputTokens) +
         '</tr>';
       }).join("") : '<tr><td colspan="7" style="text-align:center;color:var(--fg-muted);padding:32px;">' + esc(logsCache.length === 0 ? tr('当前暂无内存实时日志（服务重启会清空内存日志；历史累计与最近 10 条请求见「总览监控」）', 'No in-memory logs yet (restarts clear memory logs; historical stats & latest 10 requests remain in Overview)') : tr('当前筛选条件下无匹配日志', 'No matching request logs')) + '</td></tr>';
     }
@@ -4947,7 +5163,6 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         : '';
 
       const fallbackEvents = [];
-      if (d.contentFilterRecovered) fallbackEvents.push(tr('防误拦重述恢复（同模型）', 'Defensive rephrase recovery (same model)'));
       if (d.warmFallbackToCold) fallbackEvents.push(tr('热会话失效回退冷重放', 'Warm thread fell back to cold replay'));
       if (d.accountFailoverCount > 0) fallbackEvents.push(tr('跨号故障切换 ×' + d.accountFailoverCount, 'Account failover ×' + d.accountFailoverCount));
       if (d.usedDefaultSystemAgent) fallbackEvents.push(tr('未绑定 Custom Agent（回落默认助手）', 'No custom Agent (default SYSTEM assistant)'));
@@ -4968,7 +5183,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         }
         if (/content_filter|content moderation/i.test(em)) {
           return '<div class="diag-banner warn"><strong>' + esc(tr("诊断结论：触发上游内容审核拦截", "Diagnosis: Triggered Upstream Content Filter")) + '</strong>' +
-            esc(tr("可前往「路由与亲和策略」将系统提示词兼容模式切为「深度柔化」，或开启「被误拦时自动换词重试」。", "Consider switching System Prompt Compatibility to Deep Soften or enabling Auto-Rephrase Retry in Routing & Affinity.")) + '</div>';
+            esc(tr("上游 AWS Quick 拒绝了本次内容，建议用户自行调整提问措辞、新开会话，或在「路由与亲和策略」将系统提示词兼容模式切为「白名单瘦身」。", "AWS Quick blocked this reply. Rephrase your prompt, start a new session, or switch System Prompt Compatibility to Whitelist Diet in Routing & Affinity.")) + '</div>';
         }
         if (/429|rate limit|throttl|quota/i.test(em)) {
           return '<div class="diag-banner warn"><strong>' + esc(tr("诊断结论：触发上游限流或额度耗尽", "Diagnosis: Upstream Rate Limit or Quota Exhausted")) + '</strong>' +
@@ -6912,9 +7127,6 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     function collectRoutingSettingsPayload() {
       const promptVal = (window.__activeCustomAgentPrompt || "").trim();
       const isBuiltInDefault = promptVal === (window.__defaultCustomAgentPrompt || "").trim();
-      const rephrasePromptVal = (window.__activeContentFilterRephrasePrompt || "").trim();
-      const isBuiltInRephraseDefault =
-        rephrasePromptVal === (window.__defaultContentFilterRephrasePrompt || "").trim();
       const rawTtl = Number($("cfgAffinityTtl") ? $("cfgAffinityTtl").value : 3600);
       const ttlSeconds = Number.isFinite(rawTtl) ? Math.max(60, Math.min(86400, Math.round(rawTtl))) : 3600;
       return {
@@ -6926,10 +7138,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         autoEnsureCodingAgent: $("cfgAutoEnsureCodingAgent") ? $("cfgAutoEnsureCodingAgent").checked : true,
         customAgentPrompt: isBuiltInDefault ? "" : promptVal,
         showRoutedModelInThinking: $("cfgShowRoutedModel") ? $("cfgShowRoutedModel").value : "true",
-        sanitizeClientSystemPrompt: $("cfgSanitizeClientSystemPrompt") ? $("cfgSanitizeClientSystemPrompt").value : "false",
-        autoRephraseOnContentFilter: $("cfgAutoRephraseOnContentFilter") ? $("cfgAutoRephraseOnContentFilter").checked : false,
-        contentFilterRephrasePrompt: isBuiltInRephraseDefault ? "" : rephrasePromptVal,
-        contentFilterRephraseModel: $("cfgContentFilterRephraseModel") ? $("cfgContentFilterRephraseModel").value : "quick-fast"
+        sanitizeClientSystemPrompt: $("cfgSanitizeClientSystemPrompt") ? $("cfgSanitizeClientSystemPrompt").value : "false"
       };
     }
 
@@ -7007,8 +7216,13 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       const mode = selEl.value || "false";
       if (mode === "true") {
         hintEl.textContent = tr(
-          "当前效果：进一步精简重型 IDE 冗余系统描述并折叠高敏 Skill 说明，同时完整保留 CLAUDE.md / AGENTS.md 等业务规则，重型 IDE 提速防误拦首选。",
-          "Active effect: Simplifies verbose heavy-IDE system descriptions & folds high-risk skill blocks while keeping CLAUDE.md / AGENTS.md business rules intact. Recommended for heavy IDEs."
+          "当前效果（旧版兼容档）：以黑名单规则柔化重型 IDE 外壳并保留项目规则；建议直接切换为「白名单瘦身」获得更稳防误拦与更低 Token 消耗。",
+          "Active effect (Legacy Compat): Softens heavy IDE boilerplate via legacy blacklist rules while keeping project rules; switching to Whitelist Diet is recommended for stronger stability and lower token overhead."
+        );
+      } else if (mode === "whitelist") {
+        hintEl.textContent = tr(
+          "当前效果：纯聊天、自建业务 API 与全部工具/MCP 完整保留；遇到 Codex CLI / Claude Code / Cursor 等重型 IDE 外壳时仅白名单提取工作目录、CLAUDE.md / AGENTS.md 规则、自定义 Skills 与 ToolSearch 列表，彻底剥离 10–28KB 第三方外壳样板，显著降低 smart 拒答。",
+          "Active effect: Preserves plain chat, bespoke business prompts, and all tools/MCP; for heavy coding IDEs (Codex CLI / Claude Code / Cursor), extracts ONLY cwd/env, CLAUDE.md / AGENTS.md rules, custom Skills, and ToolSearch index while dropping 10–28KB foreign IDE boilerplate."
         );
       } else if (mode === "strip") {
         hintEl.textContent = tr(
@@ -7029,44 +7243,23 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       if ($("agentPromptStateBadge")) {
         $("agentPromptStateBadge").textContent = hasCustomAgent ? tr("已自定义", "Custom") : tr("默认模板", "Default");
       }
-      const rephraseOn = $("cfgAutoRephraseOnContentFilter") ? $("cfgAutoRephraseOnContentFilter").checked : false;
-      const hasCustomRephrase = !!(window.__activeContentFilterRephrasePrompt && window.__activeContentFilterRephrasePrompt.trim() && window.__activeContentFilterRephrasePrompt.trim() !== (window.__defaultContentFilterRephrasePrompt || "").trim());
-      if ($("rephrasePromptStateBadge")) {
-        $("rephrasePromptStateBadge").style.display = rephraseOn ? "inline-flex" : "none";
-        $("rephrasePromptStateBadge").textContent = hasCustomRephrase ? tr("已自定义", "Custom") : tr("默认模板", "Default");
-      }
-      if ($("editRephrasePromptBtn")) {
-        $("editRephrasePromptBtn").style.display = rephraseOn ? "inline-flex" : "none";
-      }
-      if ($("cfgContentFilterRephraseModel")) {
-        const repSel = $("cfgContentFilterRephraseModel");
-        if (repSel._cSelWrap) repSel._cSelWrap.style.display = rephraseOn ? "inline-flex" : "none";
-        else repSel.style.display = rephraseOn ? "inline-block" : "none";
-        syncSelectUi(repSel);
-      }
     };
 
-    let activePromptKind = "";
-    function openPromptEditor(kind) {
-      activePromptKind = kind;
-      const isAgent = kind === "agent";
-      const defVal = isAgent ? (window.__defaultCustomAgentPrompt || "") : (window.__defaultContentFilterRephrasePrompt || "");
-      const curVal = isAgent ? (window.__activeCustomAgentPrompt || "") : (window.__activeContentFilterRephrasePrompt || "");
-      $("promptEditorTitle").textContent = isAgent
-        ? tr("编辑极简编程 Agent 默认模板", "Edit Coding Agent Default Prompt")
-        : tr("编辑「被误拦时自动换词」提示词模板", "Edit Auto-Rephrase Prompt Template");
-      $("promptEditorDesc").textContent = isAgent
-        ? tr("新建或自动创建自定义 Agent 时写入的默认指令（留空或恢复默认将使用内置模板）。", "Default instruction written when creating a new Coding Agent (blank or reset uses built-in).")
-        : tr("仅在请求被安全审核误拦时，用于把最后一句提问改写得更中性；不会替你直接作答，也不会替换原本的主模型（留空或恢复默认即使用内置模板）。", "Used only to neutrally rewrite the final user turn when blocked by moderation—never answers the question itself and never downgrades your main model (blank or Reset uses built-in).");
+    function openPromptEditor() {
+      const defVal = window.__defaultCustomAgentPrompt || "";
+      const curVal = window.__activeCustomAgentPrompt || "";
+      $("promptEditorTitle").textContent = tr("编辑极简编程 Agent 默认模板", "Edit Coding Agent Default Prompt");
+      $("promptEditorDesc").textContent = tr(
+        "新建或自动创建自定义 Agent 时写入的默认指令（留空或恢复默认将使用内置模板）。",
+        "Default instruction written when creating a new Coding Agent (blank or reset uses built-in)."
+      );
       $("promptEditorTextarea").value = curVal.trim() || defVal;
       $("promptEditorModal").classList.add("open");
     }
     function closePromptEditor() {
       $("promptEditorModal").classList.remove("open");
-      activePromptKind = "";
     }
-    if ($("editAgentPromptBtn")) $("editAgentPromptBtn").onclick = () => openPromptEditor("agent");
-    if ($("editRephrasePromptBtn")) $("editRephrasePromptBtn").onclick = () => openPromptEditor("rephrase");
+    if ($("editAgentPromptBtn")) $("editAgentPromptBtn").onclick = () => openPromptEditor();
     if ($("promptEditorCloseBtn")) $("promptEditorCloseBtn").onclick = closePromptEditor;
     if ($("promptEditorCancelBtn")) $("promptEditorCancelBtn").onclick = closePromptEditor;
     if ($("promptEditorModal")) {
@@ -7074,22 +7267,17 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     }
     if ($("promptEditorResetBtn")) {
       $("promptEditorResetBtn").onclick = () => {
-        $("promptEditorTextarea").value = activePromptKind === "agent"
-          ? (window.__defaultCustomAgentPrompt || "")
-          : (window.__defaultContentFilterRephrasePrompt || "");
+        $("promptEditorTextarea").value = window.__defaultCustomAgentPrompt || "";
       };
     }
     if ($("promptEditorSaveBtn")) {
       $("promptEditorSaveBtn").onclick = async () => {
         const val = $("promptEditorTextarea").value.trim();
-        const isAgent = activePromptKind === "agent";
-        const defVal = (isAgent ? (window.__defaultCustomAgentPrompt || "") : (window.__defaultContentFilterRephrasePrompt || "")).trim();
+        const defVal = (window.__defaultCustomAgentPrompt || "").trim();
         const normalized = val === defVal ? "" : val;
         try {
-          const patch = isAgent ? { customAgentPrompt: normalized } : { contentFilterRephrasePrompt: normalized };
-          await api("/v1/admin/settings", { method: "POST", body: JSON.stringify(patch) });
-          if (isAgent) window.__activeCustomAgentPrompt = normalized;
-          else window.__activeContentFilterRephrasePrompt = normalized;
+          await api("/v1/admin/settings", { method: "POST", body: JSON.stringify({ customAgentPrompt: normalized }) });
+          window.__activeCustomAgentPrompt = normalized;
           window.__syncPromptUiState();
           closePromptEditor();
           setRoutingAutoSaveState("saved", tr("已自动保存", "Auto-saved"));
@@ -7098,19 +7286,16 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       };
     }
 
-    if ($("cfgAutoRephraseOnContentFilter")) {
-      $("cfgAutoRephraseOnContentFilter").onchange = () => {
-        window.__syncPromptUiState();
-        void saveRoutingSettingsNow(tr("防误拦自动换词策略已自动保存。", "Auto-rephrase setting saved."));
-      };
-    }
-    if ($("cfgContentFilterRephraseModel")) {
-      $("cfgContentFilterRephraseModel").onchange = () => {
-        void saveRoutingSettingsNow(tr("换词辅助模型已自动保存。", "Rephrase helper model saved."));
-      };
-    }
     if ($("cfgSanitizeClientSystemPrompt")) {
       $("cfgSanitizeClientSystemPrompt").onchange = () => {
+        const sel = $("cfgSanitizeClientSystemPrompt");
+        if (sel && sel.value !== "true") {
+          const legacyOpt = sel.querySelector('option[value="true"][data-legacy="1"]');
+          if (legacyOpt) {
+            legacyOpt.remove();
+            syncSelectUi(sel);
+          }
+        }
         window.__syncSanitizeModeHint();
         void saveRoutingSettingsNow(tr("系统提示词兼容模式已自动保存。", "System prompt compatibility mode saved."));
       };

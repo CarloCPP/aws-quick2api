@@ -49,9 +49,6 @@ export interface PersistedPoolState {
   customAgentPrompt: string;
   sanitizeClientSystemPrompt?: SanitizeClientSystemPromptMode;
   showRoutedModelInThinking?: RoutedModelThinkingMode;
-  autoRephraseOnContentFilter: boolean;
-  contentFilterRephrasePrompt: string;
-  contentFilterRephraseModel: string;
 }
 
 export function hashEnvKeyForSeedTracking(rawKey: string): string {
@@ -167,12 +164,6 @@ export function loadPoolStateFromDisk(stateFilePath: string): PersistedPoolState
       ...(parsed.showRoutedModelInThinking !== undefined
         ? { showRoutedModelInThinking: parseRoutedModelThinkingMode(parsed.showRoutedModelInThinking) }
         : {}),
-      autoRephraseOnContentFilter:
-        typeof parsed.autoRephraseOnContentFilter === "boolean" ? parsed.autoRephraseOnContentFilter : false,
-      contentFilterRephrasePrompt:
-        typeof parsed.contentFilterRephrasePrompt === "string" ? parsed.contentFilterRephrasePrompt : "",
-      contentFilterRephraseModel:
-        parsed.contentFilterRephraseModel === "quick-balanced" ? "quick-balanced" : "quick-fast",
     };
   } catch (err) {
     console.warn(

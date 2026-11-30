@@ -5,7 +5,7 @@ import path from "node:path";
 import type { ParsedProtocolTurn, TurnTokenMetrics } from "../core/types.js";
 import type { ExecutionModeTag } from "./usage-tracker.js";
 import { classifyClient } from "../utils/user-agent.js";
-import { maskEmailsInText, redactSecrets } from "../utils/hash.js";
+import { redactSecrets } from "../utils/hash.js";
 
 /**
  * Metadata-only request log (bounded ring buffer with optional debounced atomic persistence to `${DATA_DIR}/request-traces.json`).
@@ -40,8 +40,6 @@ export interface RequestTraceSummary {
   maskedKey?: string;
   execMode?: ExecutionModeTag;
   usedProxy?: boolean;
-  /** Metadata-only boolean: true when the turn hit upstream content_filtered and recovered via defensive rephrase. Never holds prompt text. */
-  contentFilterRecovered?: boolean;
   /** Metadata-only boolean: true when warm_incremental failed/was evicted and fell back to cold replay. */
   warmFallbackToCold?: boolean;
   /** Metadata-only count: >0 when execution failed over across upstream accounts on this request. */
@@ -185,7 +183,6 @@ export class RequestTraceLogger {
       accountGroup?: string;
       execMode: ExecutionModeTag;
       usedProxy?: boolean;
-      contentFilterRecovered?: boolean;
       warmFallbackToCold?: boolean;
       accountFailoverCount?: number;
       usedDefaultSystemAgent?: boolean;
@@ -200,14 +197,13 @@ export class RequestTraceLogger {
     if (meta.slotId) rec.slotId = meta.slotId;
     else delete rec.slotId;
     rec.maskedKey = meta.maskedKey;
-    if (meta.accountLabel) rec.accountLabel = maskEmailsInText(meta.accountLabel);
+    if (meta.accountLabel) rec.accountLabel = meta.accountLabel;
     else delete rec.accountLabel;
     if (meta.accountGroup) rec.accountGroup = meta.accountGroup;
     else delete rec.accountGroup;
     rec.execMode = meta.execMode;
     if (meta.usedProxy) rec.usedProxy = true;
     else delete rec.usedProxy;
-    if (meta.contentFilterRecovered) rec.contentFilterRecovered = true;
     if (meta.warmFallbackToCold) rec.warmFallbackToCold = true;
     if (meta.accountFailoverCount && meta.accountFailoverCount > 0) {
       rec.accountFailoverCount = meta.accountFailoverCount;
@@ -299,7 +295,7 @@ export class RequestTraceLogger {
     rec.status = "error";
     rec.httpStatus = httpStatus;
     rec.durationMs = Date.now() - rec.startedAtMs;
-    rec.errorMessage = maskEmailsInText(redactSecrets(errorMessage)).slice(0, 300);
+    rec.errorMessage = redactSecrets(errorMessage).slice(0, 300);
     this.schedulePersist();
   }
 
@@ -448,12 +444,11 @@ export class RequestTraceLogger {
           ...(typeof r.userAgent === "string" ? { userAgent: r.userAgent } : {}),
           ...(typeof r.client === "string" ? { client: r.client } : {}),
           ...(typeof r.slotId === "string" ? { slotId: r.slotId } : {}),
-          ...(typeof r.accountLabel === "string" ? { accountLabel: maskEmailsInText(r.accountLabel) } : {}),
+          ...(typeof r.accountLabel === "string" ? { accountLabel: r.accountLabel } : {}),
           ...(typeof r.accountGroup === "string" && r.accountGroup ? { accountGroup: r.accountGroup } : {}),
           ...(typeof r.maskedKey === "string" ? { maskedKey: r.maskedKey } : {}),
           ...(typeof r.execMode === "string" ? { execMode: r.execMode } : {}),
           ...(r.usedProxy ? { usedProxy: true } : {}),
-          ...(r.contentFilterRecovered ? { contentFilterRecovered: true } : {}),
           ...(r.warmFallbackToCold ? { warmFallbackToCold: true } : {}),
           ...(typeof r.accountFailoverCount === "number" && r.accountFailoverCount > 0
             ? { accountFailoverCount: r.accountFailoverCount }

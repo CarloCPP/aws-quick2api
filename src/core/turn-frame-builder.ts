@@ -34,14 +34,6 @@ export interface OutboundTurnFrameParams {
   editBranch?: OutboundEditBranch;
 }
 
-function isImplicitAdaptiveThinking(rawBody: Record<string, unknown> | undefined): boolean {
-  if (!rawBody || typeof rawBody !== "object") return false;
-  const thinking = rawBody.thinking;
-  if (!thinking || typeof thinking !== "object" || Array.isArray(thinking)) return false;
-  const tType = (thinking as { type?: unknown }).type;
-  return typeof tType === "string" && tType.trim().toLowerCase() === "adaptive";
-}
-
 export function resolveEffectiveThinkingEffort(params: {
   agentMode: string;
   thinkingEffort?: string;
@@ -56,32 +48,12 @@ export function resolveEffectiveThinkingEffort(params: {
   const {
     agentMode,
     thinkingEffort,
-    explicitThinkingEffort,
-    hasClientTools,
     isFinal = true,
     isInternalRephraseCall = false,
-    rawBody,
-    requestedModel,
-    canonicalModel,
   } = params;
   if (isInternalRephraseCall) return undefined;
   const effectiveAgentMode = isFinal ? agentMode : "fast";
   if (effectiveAgentMode === "fast") return "off";
-  if (effectiveAgentMode === "smart" && hasClientTools && !explicitThinkingEffort) {
-    if (!thinkingEffort || thinkingEffort === "off") {
-      return "low";
-    }
-    // When Claude Code sends default `thinking: { type: "adaptive" }` on `claude-opus-4-6` / `quick-smart`
-    // (without `-think` suffix or explicit `output_config.effort` / `reasoning_effort` / `[effort=...]`)
-    // alongside active client tools, cap wire thinking effort to `"low"` instead of `"high"` so Opus
-    // does not spend 48-58s over-scrutinizing `<tool_call>` blocks into prompt-injection refusals.
-    const modelHasThinkSuffix =
-      (typeof canonicalModel === "string" && canonicalModel.endsWith("-think")) ||
-      (typeof requestedModel === "string" && /(?:^|[-_/])think(?:ing)?(?=$|[-_/\[\(])/i.test(requestedModel.trim()));
-    if (!modelHasThinkSuffix && isImplicitAdaptiveThinking(rawBody)) {
-      return "low";
-    }
-  }
   return thinkingEffort;
 }
 

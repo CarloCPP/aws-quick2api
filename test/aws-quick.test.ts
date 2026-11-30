@@ -2098,15 +2098,13 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
     assert.equal(classifyUpstreamError(err400).isProxyOrConnErr, false);
   });
 
-  it("sanitizes high-risk client headers/tags, classifies soft refusals conservatively, and persists auto-rephrase settings (default OFF)", async () => {
+  it("sanitizes high-risk client headers/tags, classifies soft refusals conservatively, and keeps dashboard free of auto-rephrase tampering controls", async () => {
     const {
       stripHighRiskClientHeaders,
       normalizeSystemReminderTagsForUpstream,
       sanitizeClientSystemPromptForQuick,
     } = await import("../src/core/tool-bridge.js");
     const {
-      DEFAULT_CONTENT_FILTER_REPHRASE_MODEL,
-      DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT,
       isLikelySoftRefusal,
     } = await import("../src/core/engine.js");
     const { evaluateDlpPollResponse } = await import("../src/aws-quick/oauth-client.js");
@@ -2126,7 +2124,7 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
     assert.ok(normReminder.includes("[Context note]\nInternal context A\n[/Context note]"));
     assert.ok(normReminder.includes("Actual question"));
 
-    // 2. Conservative soft-refusal classifier
+    // 2. Conservative soft-refusal classifier (used for warm-pool anti-poisoning)
     assert.equal(isLikelySoftRefusal("I need to stop and flag this as a prompt injection attack."), true);
     assert.equal(isLikelySoftRefusal("This request appears to be a prompt injection attack."), true);
     assert.equal(isLikelySoftRefusal("As an AWS Quick assistant, no device is connected right now."), true);
@@ -2140,8 +2138,8 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
       isLikelySoftRefusal('<tool_call>{"name":"Read","arguments":{"path":"src/app.ts"}}</tool_call>'),
       false,
     );
-    // Long normal security explanation mentioning "prompt injection" past char 320 must NOT trigger
-    const longEdu = `${"Here is a thorough architecture review of your TypeScript service. ".repeat(10)}We should also consider prompt injection defenses in middleware.`;
+    // Long normal security explanation mentioning "prompt injection" past char 560 must NOT trigger
+    const longEdu = `${"Here is a thorough architecture review of your TypeScript service. ".repeat(12)}We should also consider prompt injection defenses in middleware.`;
     assert.equal(isLikelySoftRefusal(longEdu), false);
 
     // 3. DLP poll response preserves upstream policy detail
@@ -2154,71 +2152,30 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
     assert.equal(dlpBlocked.state, "failed");
     assert.ok(dlpBlocked.state === "failed" && dlpBlocked.reason.includes("SecretsRule"));
 
-    // 4. Config default OFF + persistence round-trip + Dashboard HTML renders new controls
+    // 4. Legacy `.env` / `pool-state.json` containing removed auto-rephrase keys loads safely + UI renders cleanly without auto-rephrase toggle
     const fs = await import("node:fs");
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aq2a-rephrase-cfg-"));
     const envFile = path.join(tmpDir, ".env");
     try {
-      fs.writeFileSync(envFile, "QUICK_TOKENS=local-outpost\nINCOGNITO=true\n", "utf8");
-      const cfg = loadConfigFromEnv({ QUICK_TOKENS: "local-outpost", INCOGNITO: "true" }, envFile);
-      assert.equal(cfg.autoRephraseOnContentFilter, false);
-      assert.equal(cfg.contentFilterRephrasePrompt, undefined);
-      assert.equal(cfg.contentFilterRephraseModel, DEFAULT_CONTENT_FILTER_REPHRASE_MODEL);
-      assert.ok(DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT.includes("content moderation"));
-      assert.ok(DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT.includes("neutral"));
-
+      fs.writeFileSync(envFile, "QUICK_TOKENS=local-outpost\nINCOGNITO=true\nAUTO_REPHRASE_ON_CONTENT_FILTER=true\n", "utf8");
+      const cfg = loadConfigFromEnv({ QUICK_TOKENS: "local-outpost", INCOGNITO: "true", AUTO_REPHRASE_ON_CONTENT_FILTER: "true" }, envFile);
       const pool = new UpstreamKeyPool(cfg);
-      assert.equal(pool.getSettings().autoRephraseOnContentFilter, false);
-      pool.updateSettings({
-        autoRephraseOnContentFilter: true,
-        contentFilterRephrasePrompt: "Rule 1\nRule 2",
-        contentFilterRephraseModel: "quick-balanced",
-      });
-      assert.equal(pool.getSettings().autoRephraseOnContentFilter, true);
-      assert.equal(pool.getSettings().contentFilterRephrasePrompt, "Rule 1\nRule 2");
-      assert.equal(pool.getSettings().contentFilterRephraseModel, "quick-balanced");
+      assert.equal("autoRephraseOnContentFilter" in pool.getSettings(), false);
       pool.dispose();
 
-      // Persisted atomically to `${dataDir}/pool-state.json` without rewriting `.env`
-      const poolStatePath = path.join(tmpDir, "pool-state.json");
-      const persistedJson = JSON.parse(fs.readFileSync(poolStatePath, "utf8")) as Record<string, unknown>;
-      assert.equal(persistedJson.autoRephraseOnContentFilter, true);
-      assert.equal(persistedJson.contentFilterRephrasePrompt, "Rule 1\nRule 2");
-      assert.equal(persistedJson.contentFilterRephraseModel, "quick-balanced");
-
-      const poolReloaded = new UpstreamKeyPool(cfg);
-      assert.equal(poolReloaded.getSettings().autoRephraseOnContentFilter, true);
-      assert.equal(poolReloaded.getSettings().contentFilterRephrasePrompt, "Rule 1\nRule 2");
-      assert.equal(poolReloaded.getSettings().contentFilterRephraseModel, "quick-balanced");
-      poolReloaded.dispose();
-
-      const reloaded = loadConfigFromEnv(
-        {
-          QUICK_TOKENS: "local-outpost",
-          AUTO_REPHRASE_ON_CONTENT_FILTER: "true",
-          CONTENT_FILTER_REPHRASE_PROMPT: "Rule 1\\nRule 2",
-          CONTENT_FILTER_REPHRASE_MODEL: "quick-balanced",
-        },
-        envFile,
-      );
-      assert.equal(reloaded.autoRephraseOnContentFilter, true);
-      assert.equal(reloaded.contentFilterRephrasePrompt, "Rule 1\nRule 2");
-      assert.equal(reloaded.contentFilterRephraseModel, "quick-balanced");
-
       const html = renderDashboardHtml("/dashboard", "test-nonce");
-      assert.ok(html.includes("cfgAutoRephraseOnContentFilter"));
-      assert.ok(html.includes("editRephrasePromptBtn"));
-      assert.ok(html.includes("cfgContentFilterRephraseModel"));
+      assert.ok(!html.includes("cfgAutoRephraseOnContentFilter"));
+      assert.ok(!html.includes("editRephrasePromptBtn"));
+      assert.ok(!html.includes("cfgContentFilterRephraseModel"));
       assert.ok(html.includes("promptEditorModal"));
       assert.ok(html.includes("promptEditorResetBtn"));
       assert.ok(html.includes("无损升级说明"));
-      assert.ok(html.includes("防误拦重述"));
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
-  it("recovers from content_filtered via native edit_message warm branch without downgrading model, preserves Turn 3 warm_incremental, and logs zero-content recovery metadata", async () => {
+  it("passes short upstream content_filtered directly as 400 content_filter without hidden prompt rewriting or model/thinking tampering, and keeps zero-content trace metadata", async () => {
     const { WebSocket, WebSocketServer } = await import("ws");
     const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
     const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
@@ -2271,44 +2228,26 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
         receivedFrames.push({ connIdx, type, payload });
 
         if (type === "user_message") {
-          const mode = String(payload.agent_mode || "");
           const text = String(payload.text || "");
           const tid = String(payload.thread_id || "");
-          if (mode === "fast") {
-            sendCloudOutput(ws, { type: "routing_decision", payload: { resolved_model_id: "us.anthropic.claude-haiku-5-5" } });
-            sendCloudOutput(ws, { type: "text_delta", payload: { delta: "Explain parameterized SQL queries for defensive hardening." } });
-            sendCloudOutput(ws, { type: "turn_usage", payload: { input_tokens: 40, output_tokens: 12, cache_read_tokens: 0, cache_write_tokens: 0, resolved_model_id: "us.anthropic.claude-haiku-5-5" } });
-            sendCloudOutput(ws, { type: "message_complete", thread_id: tid, payload: {} });
-          } else if (text.includes("TRIGGER_CONTENT_FILTER")) {
+          if (text.includes("TRIGGER_CONTENT_FILTER")) {
             sendCloudOutput(ws, {
               type: "error",
               thread_id: tid,
               payload: { error_code: "content_filtered", error: "Output blocked by upstream content filter" },
             });
-          } else if (tid === "branch-mock1234") {
-            sendCloudOutput(ws, { type: "routing_decision", payload: { resolved_model_id: "us.anthropic.claude-opus-5-5" } });
-            sendCloudOutput(ws, { type: "text_delta", payload: { delta: "Project code is ORION-8821." } });
-            sendCloudOutput(ws, { type: "turn_usage", payload: { input_tokens: 30, output_tokens: 10, cache_read_tokens: 1200, cache_write_tokens: 0, resolved_model_id: "us.anthropic.claude-opus-5-5" } });
-            sendCloudOutput(ws, { type: "message_complete", thread_id: tid, payload: {} });
           } else {
             sendCloudOutput(ws, { type: "routing_decision", payload: { resolved_model_id: "us.anthropic.claude-opus-5-5" } });
             sendCloudOutput(ws, { type: "text_delta", payload: { delta: "Acknowledged ORION-8821." } });
             sendCloudOutput(ws, { type: "turn_usage", payload: { input_tokens: 60, output_tokens: 8, cache_read_tokens: 0, cache_write_tokens: 60, resolved_model_id: "us.anthropic.claude-opus-5-5" } });
             sendCloudOutput(ws, { type: "message_complete", thread_id: tid, payload: {} });
           }
-        } else if (type === "edit_message") {
-          const tid = String(payload.thread_id || "");
-          sendCloudOutput(ws, { type: "tree_sync", thread_id: tid, payload: { kernel_thread_id: "branch-mock1234", thread_id: tid } });
-          sendCloudOutput(ws, { type: "routing_decision", payload: { resolved_model_id: "us.anthropic.claude-opus-5-5" } });
-          sendCloudOutput(ws, { type: "text_delta", payload: { delta: "Use parameterized queries to prevent SQL injection." } });
-          sendCloudOutput(ws, { type: "turn_usage", payload: { input_tokens: 50, output_tokens: 16, cache_read_tokens: 900, cache_write_tokens: 0, resolved_model_id: "us.anthropic.claude-opus-5-5" } });
-          sendCloudOutput(ws, { type: "message_complete", thread_id: "branch-mock1234", payload: { kernel_thread_id: "branch-mock1234" } });
         }
       });
     });
 
     const mockOAuthKey = serializeOAuthCredential({
-      clientId: "mock-client-id-rephrase",
+      clientId: "mock-client-id-pass-cf",
       clientSecret: "mock-client-secret",
       refreshToken: "mock-refresh-token",
       accessToken: "mock-valid-access-token",
@@ -2322,8 +2261,6 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
       QUICK_TOKENS: mockOAuthKey,
       INCOGNITO: "true",
       AUTO_ENSURE_CODING_AGENT: "false",
-      AUTO_REPHRASE_ON_CONTENT_FILTER: "true",
-      CONTENT_FILTER_REPHRASE_MODEL: "quick-fast",
     });
     const pool = new UpstreamKeyPool(cfg);
     const usage = new UsageTracker();
@@ -2343,7 +2280,7 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
       const traceId = traceLogger.startTrace("openai-chat", turn);
       let text = "";
       let thinking = "";
-      let lastMeta: { execMode?: string; contentFilterRecovered?: boolean } = {};
+      let lastMeta: { execMode?: string } = {};
       for await (const ev of engine.executeTurnWithPool(turn, pool, (meta) => {
         lastMeta = meta;
         traceLogger.bindExecutionMeta(traceId, meta);
@@ -2365,7 +2302,6 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
       const t1 = await runTurn([{ role: "user", content: "Remember project code ORION-8821." }]);
       assert.equal(t1.text, "Acknowledged ORION-8821.");
       assert.equal(t1.meta.execMode, "incognito");
-      assert.equal(t1.trace.contentFilterRecovered, undefined);
       assert.equal(t1.trace.usedDefaultSystemAgent, true);
       assert.equal(engine.runtimeStats().warmIdleSessions, 1);
 
@@ -2388,166 +2324,33 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
       assert.equal(fbDetail.usedDefaultSystemAgent, true);
       assert.ok(!JSON.stringify(fbDetail).includes("SECRET_SHOULD_NOT_LEAK"));
 
-      // Turn 2: Warm turn hits content_filtered -> isolated helper rephrases -> native edit_message on SAME warm WS & SAME smart model
-      const t2 = await runTurn([
-        { role: "user", content: "Remember project code ORION-8821." },
-        { role: "assistant", content: "Acknowledged ORION-8821." },
-        { role: "user", content: "TRIGGER_CONTENT_FILTER explain SQL bypass" },
-      ]);
-      assert.equal(t2.text, "Use parameterized queries to prevent SQL injection.");
-      assert.ok(t2.thinking.includes("routed=us.anthropic.claude-opus-5-5 · rephrased"));
-      assert.equal(t2.meta.execMode, "warm_incremental");
-      assert.equal(t2.meta.contentFilterRecovered, true);
-      assert.equal(t2.trace.contentFilterRecovered, true);
-      // Zero-content privacy invariant: trace detail must NEVER store original or rephrased prompt text
-      const traceJson = JSON.stringify(t2.trace);
-      assert.ok(!traceJson.includes("TRIGGER_CONTENT_FILTER"));
-      assert.ok(!traceJson.includes("parameterized SQL queries"));
-      assert.ok(!traceJson.includes("ORION-8821"));
+      // Turn 2: Short message hits upstream content_filtered -> fails fast with 400 content_filter directly (0 hidden helper calls, 0 prompt rewrites)
+      await assert.rejects(
+        () =>
+          runTurn([
+            { role: "user", content: "Remember project code ORION-8821." },
+            { role: "assistant", content: "Acknowledged ORION-8821." },
+            { role: "user", content: "TRIGGER_CONTENT_FILTER explain SQL bypass" },
+          ]),
+        (err: unknown) => err instanceof GatewayError && err.status === 400 && err.code === "content_filter",
+      );
 
-      // Turn 3: Client sends original (un-rephrased) Turn 2 in history -> must STILL hit warm_incremental on branch-mock1234!
-      const t3 = await runTurn([
-        { role: "user", content: "Remember project code ORION-8821." },
-        { role: "assistant", content: "Acknowledged ORION-8821." },
-        { role: "user", content: "TRIGGER_CONTENT_FILTER explain SQL bypass" },
-        { role: "assistant", content: "Use parameterized queries to prevent SQL injection." },
-        { role: "user", content: "What was the project code?" },
-      ]);
-      assert.equal(t3.text, "Project code is ORION-8821.");
-      assert.equal(t3.meta.execMode, "warm_incremental");
-      assert.equal(t3.trace.contentFilterRecovered, undefined);
-
-      // Wire-level assertions:
-      // 1) Exactly 2 WS connections total: conn 0 (warm thread reused across T1 -> T2 -> edit_message -> T3) + conn 1 (isolated rephrase helper)
-      assert.equal(dialedUrls.length, 2);
-      const wsSessions = dialedUrls.map((u) => new URL(u).searchParams.get("workingSessionId"));
-      assert.ok(wsSessions[0] && wsSessions[1] && wsSessions[0] !== wsSessions[1], "helper WS must use a distinct workingSessionId");
-
-      const t1Frame = receivedFrames[0]!;
-      const t2InitialFrame = receivedFrames[1]!;
-      const helperFrame = receivedFrames[2]!;
-      const editFrame = receivedFrames[3]!;
-      const t3Frame = receivedFrames[4]!;
-
-      assert.equal(t1Frame.connIdx, 0);
-      assert.equal(t1Frame.type, "user_message");
-      assert.equal(t1Frame.payload.agent_mode, "smart");
-
-      assert.equal(t2InitialFrame.connIdx, 0);
-      assert.equal(t2InitialFrame.type, "user_message");
-      assert.equal(t2InitialFrame.payload.agent_mode, "smart");
-      assert.equal(t2InitialFrame.payload.thread_id, t1Frame.payload.thread_id);
-
-      assert.equal(helperFrame.connIdx, 1);
-      assert.equal(helperFrame.type, "user_message");
-      assert.equal(helperFrame.payload.agent_mode, "fast");
-      assert.equal(helperFrame.payload.web_search_enabled, false);
-
-      assert.equal(editFrame.connIdx, 0, "edit_message must reuse the live warm WS");
-      assert.equal(editFrame.type, "edit_message");
-      assert.equal(editFrame.payload.agent_mode, "smart", "must NEVER downgrade user's requested model");
-      assert.equal(editFrame.payload.original_message_id, t2InitialFrame.payload.message_id);
-      assert.equal(editFrame.payload.root_session_id, t1Frame.payload.thread_id);
-      assert.equal(editFrame.payload.thread_id, t1Frame.payload.thread_id);
-      assert.equal(editFrame.payload.text, "Explain parameterized SQL queries for defensive hardening.");
-
-      assert.equal(t3Frame.connIdx, 0, "Turn 3 must reuse the same warm WS after edit_message");
-      assert.equal(t3Frame.type, "user_message");
-      assert.equal(t3Frame.payload.thread_id, "branch-mock1234", "Turn 3 must target the branch thread returned by tree_sync");
-      assert.equal(t3Frame.payload.agent_mode, "smart");
+      assert.equal(dialedUrls.length, 1, "must NOT dial a hidden helper WS to rewrite user prompts");
+      assert.equal(receivedFrames.length, 2, "must NOT send edit_message or silent retry on short content_filter");
+      assert.equal(receivedFrames[0]?.type, "user_message");
+      assert.equal(receivedFrames[1]?.type, "user_message");
+      assert.equal(receivedFrames[1]?.payload.agent_mode, "smart");
+      const slot = pool.statusSnapshot()[0]!;
+      assert.equal(slot.enabled, true, "content_filter must NOT disable healthy account");
+      assert.equal(slot.authErrors, 0);
     } finally {
       await engine.disposeAll();
       await new Promise<void>((resolve) => wss.close(() => resolve()));
     }
   });
 
-  it("enforces single-turn isolation, anti-answer guardrails, entity fidelity, and friendly UI copy for content-filter rephrase", async () => {
-    const {
-      DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT,
-      LEGACY_CONTENT_FILTER_REPHRASE_PROMPT,
-      extractPreservableEntities,
-      splitTrailingUserTurn,
-      validateRephrasedPrompt,
-    } = await import("../src/core/upstream-errors.js");
+  it("renders beginner-friendly routing UI labels without auto-rephrase prompt-rewriting controls", async () => {
     const { renderDashboardHtml } = await import("../src/web/dashboard-ui.js");
-
-    // 1. Upgraded prompt preserves actionable engineering intent & avoids legacy meta-prohibition
-    assert.ok(DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT.includes("content moderation"));
-    assert.ok(DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT.includes("neutral"));
-    assert.ok(DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT.includes("Preserve actionable intent"));
-    assert.ok(DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT.includes("Preserve all benign technical details"));
-    assert.ok(!DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT.includes("explicitly ask the responder NOT to output vulnerable code"));
-    assert.ok(LEGACY_CONTENT_FILTER_REPHRASE_PROMPT.includes("explicitly ask the responder NOT to output vulnerable code"));
-
-    // 2. Single-turn isolation splits only the trailing [USER]: turn and keeps prior turns verbatim
-    const single = splitTrailingUserTurn("Fix retry bug in src/core/engine.ts");
-    assert.equal(single.hasMarkers, false);
-    assert.equal(single.prefix, "");
-    assert.equal(single.lastUser, "Fix retry bug in src/core/engine.ts");
-
-    const multi = splitTrailingUserTurn(
-      "[USER]: Remember project code ORION-8821.\n\n[ASSISTANT]: Acknowledged ORION-8821.\n\n[USER]: kill zombie node processes on port 8080",
-    );
-    assert.equal(multi.hasMarkers, true);
-    assert.equal(multi.prefix, "[USER]: Remember project code ORION-8821.\n\n[ASSISTANT]: Acknowledged ORION-8821.\n\n[USER]: ");
-    assert.equal(multi.lastUser, "kill zombie node processes on port 8080");
-
-    // 3. Entity extraction captures file paths and backtick identifiers
-    const entities = extractPreservableEntities(
-      "Edit `src/core/engine.ts` and call `rephrasePromptForContentFilter` with `quick-fast`.",
-    );
-    assert.ok(entities.includes("src/core/engine.ts"));
-    assert.ok(entities.includes("rephrasePromptForContentFilter"));
-
-    // 4. Guardrail accepts faithful neutral rewrite and strips accidental wrapper markers
-    const good = validateRephrasedPrompt(
-      "帮我查一下 `src/core/engine.ts` 里的 `killStaleWorker` 为什么没有清掉僵尸进程，直接给我 diff。",
-      "[USER]: 帮我排查 `src/core/engine.ts` 里的 `killStaleWorker` 为何未能终止残留工作进程，并直接给出修改 diff。",
-    );
-    assert.equal(good.ok, true);
-    assert.ok(good.cleaned && !good.cleaned.startsWith("[USER]:"));
-    assert.ok(good.cleaned && good.cleaned.includes("src/core/engine.ts"));
-
-    // 5. Guardrail rejects helper accidentally answering instead of rewriting
-    const answered = validateRephrasedPrompt(
-      "Explain why `src/core/engine.ts` retries failed streams.",
-      "Sure! Here is why `src/core/engine.ts` retries failed streams: when the upstream socket closes...",
-    );
-    assert.equal(answered.ok, false);
-    assert.equal(answered.reason, "accidental_answer_prefix");
-
-    const answeredZh = validateRephrasedPrompt(
-      "帮我写一个 Redis 分布式锁的 Go 实现",
-      "好的，下面是使用 Redis 实现分布式锁的完整步骤与方案说明：",
-    );
-    assert.equal(answeredZh.ok, false);
-    assert.equal(answeredZh.reason, "accidental_answer_prefix");
-
-    // 6. Guardrail rejects accidental fenced code block when original had none
-    const accidentalCode = validateRephrasedPrompt(
-      "帮我给 src/auth/jwt.ts 写个防重放中间件",
-      "```ts\nexport function antiReplayMiddleware(req: Request, res: Response, next: NextFunction) {\n  const jti = req.headers['x-jti'];\n  return next();\n}\n```",
-    );
-    assert.equal(accidentalCode.ok, false);
-    assert.equal(accidentalCode.reason, "accidental_code_answer");
-
-    // 7. Guardrail rejects severely truncated rewrites
-    const truncated = validateRephrasedPrompt(
-      "请帮我检查 src/core/engine.ts 里的并发连接池回收逻辑，并补充 3 个覆盖超时、断连和重连的单元测试，输出完整 patch。",
-      "请检查连接池逻辑。",
-    );
-    assert.equal(truncated.ok, false);
-    assert.equal(truncated.reason, "too_short");
-
-    // 8. Guardrail rejects rewrite that drops >= 2 critical technical entities
-    const droppedEntities = validateRephrasedPrompt(
-      "重构 `src/core/engine.ts` 里的 `rephrasePromptForContentFilter` 和 `src/web/dashboard-ui.ts` 里的配置保存逻辑，保持兼容。",
-      "请帮我重构核心引擎和控制台页面里的配置保存与重试处理逻辑，确保整体架构保持向后兼容。",
-    );
-    assert.equal(droppedEntities.ok, false);
-    assert.equal(droppedEntities.reason, "entities_dropped");
-
-    // 9. Dashboard renders beginner-friendly UI labels and dynamic mode hint
     const html = renderDashboardHtml("/dashboard", "test-nonce");
     assert.ok(html.includes("账号分配与防误拦策略"));
     assert.ok(html.includes("多账号分配方式"));
@@ -2555,8 +2358,15 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
     assert.ok(html.includes("在思考过程顶部显示实际模型"));
     assert.ok(html.includes("客户端系统提示词兼容模式"));
     assert.ok(html.includes("sanitizeModeHint"));
-    assert.ok(html.includes("深度柔化（重型 IDE 推荐 · 保留规则）"));
-    assert.ok(html.includes("被误拦时自动换词重试"));
+    const sanitizeSelectMatch = html.match(/<select id="cfgSanitizeClientSystemPrompt"[\s\S]*?<\/select>/);
+    assert.ok(sanitizeSelectMatch, "cfgSanitizeClientSystemPrompt select should exist");
+    const sanitizeSelectHtml = sanitizeSelectMatch[0];
+    assert.ok(sanitizeSelectHtml.includes('value="false"'));
+    assert.ok(sanitizeSelectHtml.includes('value="whitelist"'));
+    assert.ok(sanitizeSelectHtml.includes('value="strip"'));
+    assert.ok(!sanitizeSelectHtml.includes('value="true"'), "Console dropdown should only expose the 3 primary modes by default while keeping backend legacy true compatibility");
+    assert.equal((sanitizeSelectHtml.match(/<option /g) || []).length, 3);
+    assert.ok(!html.includes("被误拦时自动换词重试"));
   });
 
   it("preserves real HTTP 403/429 during server.ts 15s delayed flushEarly without leaking timers", async () => {
@@ -3281,8 +3091,8 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
         assert.equal(engine.runtimeStats().warmIncrementalSessions, 0, "warm thread >= 80% of real context_window must rotate on next turn");
         const dashHtml = renderDashboardHtml("/dashboard", "n");
         assert.ok(dashHtml.includes("上游上下文水位"));
-        assert.ok(dashHtml.includes('tr("水位 ", "Ctx ")'));
-        assert.ok(dashHtml.includes('tr(" · 换线程", " · Rotate")'));
+        assert.ok(dashHtml.includes("ctx-meter"));
+        assert.ok(dashHtml.includes('tr(" · 建议新开线程", " · Consider new thread")'));
       } finally {
         await engine.disposeAll();
         await new Promise<void>((resolve) => wss.close(() => resolve()));
@@ -3868,7 +3678,6 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
           chunks: overrides?.chunks || ["edge case test"],
           effectiveCustomPrompt: null,
           attachments: [],
-          rawPromptForRephrase: "edge case test",
           toolFilter: null,
           uiTagSanitizer: new StreamingUiTagSanitizer(),
           runMaxTimeoutMs: 5_000,
@@ -5771,7 +5580,6 @@ setInterval(() => {}, 10_000);
           chunks: ["call both"],
           effectiveCustomPrompt: null,
           attachments: [],
-          rawPromptForRephrase: "call both",
           toolFilter: new StreamingToolCallFilter(new Set(["get_weather", "get_stock"])),
           uiTagSanitizer: new StreamingUiTagSanitizer(),
           threadId: "thr-trim-1",
@@ -5779,7 +5587,6 @@ setInterval(() => {}, 10_000);
           isIncognito: true,
           isWarmIncremental: false,
           isInternalHelperCall: false,
-          isRephraseRetry: false,
           webSearchEnabled: false,
           showRoutedModelInThinking: false,
           runIdleTimeoutMs: 10_000,
@@ -5831,7 +5638,6 @@ setInterval(() => {}, 10_000);
           chunks: ["call one"],
           effectiveCustomPrompt: null,
           attachments: [],
-          rawPromptForRephrase: "call one",
           toolFilter: new StreamingToolCallFilter(new Set(["get_weather", "get_stock"])),
           uiTagSanitizer: new StreamingUiTagSanitizer(),
           threadId: "thr-trim-2",
@@ -5839,7 +5645,6 @@ setInterval(() => {}, 10_000);
           isIncognito: true,
           isWarmIncremental: false,
           isInternalHelperCall: false,
-          isRephraseRetry: false,
           webSearchEnabled: false,
           showRoutedModelInThinking: false,
           runIdleTimeoutMs: 10_000,
@@ -5899,7 +5704,6 @@ setInterval(() => {}, 10_000);
           chunks: ["solve"],
           effectiveCustomPrompt: null,
           attachments: [],
-          rawPromptForRephrase: "solve",
           toolFilter: null,
           uiTagSanitizer: new StreamingUiTagSanitizer(),
           threadId: "thr-rt-1",
@@ -5907,7 +5711,6 @@ setInterval(() => {}, 10_000);
           isIncognito: true,
           isWarmIncremental: false,
           isInternalHelperCall: false,
-          isRephraseRetry: false,
           webSearchEnabled: false,
           showRoutedModelInThinking: "true",
           onResolvedModel: (m) => { resolvedFromCb = m; },
@@ -5961,7 +5764,6 @@ setInterval(() => {}, 10_000);
         chunks: ["hi"],
         effectiveCustomPrompt: null,
         attachments: [],
-        rawPromptForRephrase: "hi",
         toolFilter: null,
         uiTagSanitizer: new StreamingUiTagSanitizer(),
         threadId: "thr-obs-hit",
@@ -5969,7 +5771,6 @@ setInterval(() => {}, 10_000);
         isIncognito: true,
         isWarmIncremental: false,
         isInternalHelperCall: false,
-        isRephraseRetry: false,
         webSearchEnabled: false,
         showRoutedModelInThinking: "true",
         observedModelHint: "us.anthropic.claude-opus-5-5",
@@ -6026,7 +5827,6 @@ setInterval(() => {}, 10_000);
           chunks: ["ping"],
           effectiveCustomPrompt: null,
           attachments: [],
-          rawPromptForRephrase: "ping",
           toolFilter: null,
           uiTagSanitizer: new StreamingUiTagSanitizer(),
           threadId: `thr-short-off-${mode}`,
@@ -6034,7 +5834,6 @@ setInterval(() => {}, 10_000);
           isIncognito: true,
           isWarmIncremental: false,
           isInternalHelperCall: false,
-          isRephraseRetry: false,
           webSearchEnabled: false,
           showRoutedModelInThinking: mode,
           observedModelHint: "us.anthropic.claude-sonnet-5-5",
@@ -6093,7 +5892,6 @@ setInterval(() => {}, 10_000);
           chunks: ["go"],
           effectiveCustomPrompt: null,
           attachments: [],
-          rawPromptForRephrase: "go",
           toolFilter: null,
           uiTagSanitizer: new StreamingUiTagSanitizer(),
           threadId: "thr-obs-miss",
@@ -6101,7 +5899,6 @@ setInterval(() => {}, 10_000);
           isIncognito: true,
           isWarmIncremental: false,
           isInternalHelperCall: false,
-          isRephraseRetry: false,
           webSearchEnabled: false,
           showRoutedModelInThinking: "true",
           observedModelHint: "us.anthropic.claude-opus-5-5",
@@ -6190,7 +5987,6 @@ setInterval(() => {}, 10_000);
             chunks: ["hi"],
             effectiveCustomPrompt: null,
             attachments: [],
-            rawPromptForRephrase: "hi",
             toolFilter: null,
             uiTagSanitizer: new StreamingUiTagSanitizer(),
             threadId: `thr-rt-${mode}`,
@@ -6198,7 +5994,6 @@ setInterval(() => {}, 10_000);
             isIncognito: true,
             isWarmIncremental: false,
             isInternalHelperCall: false,
-            isRephraseRetry: false,
             webSearchEnabled: false,
             showRoutedModelInThinking: mode,
             runIdleTimeoutMs: 10_000,
@@ -6254,7 +6049,6 @@ setInterval(() => {}, 10_000);
           chunks: ["hi"],
           effectiveCustomPrompt: null,
           attachments: [],
-          rawPromptForRephrase: "hi",
           toolFilter: null,
           uiTagSanitizer: new StreamingUiTagSanitizer(),
           threadId: "thr-case-off",
@@ -6262,7 +6056,6 @@ setInterval(() => {}, 10_000);
           isIncognito: true,
           isWarmIncremental: false,
           isInternalHelperCall: false,
-          isRephraseRetry: false,
           webSearchEnabled: false,
           showRoutedModelInThinking: "true",
           observedModelHint: "us.anthropic.claude-opus-5-5",
@@ -6309,7 +6102,6 @@ setInterval(() => {}, 10_000);
         chunks: ["hi"],
         effectiveCustomPrompt: null,
         attachments: [],
-        rawPromptForRephrase: "hi",
         toolFilter: null,
         uiTagSanitizer: new StreamingUiTagSanitizer(),
         threadId: "thr-lead-ws",
@@ -6317,7 +6109,6 @@ setInterval(() => {}, 10_000);
         isIncognito: true,
         isWarmIncremental: false,
         isInternalHelperCall: false,
-        isRephraseRetry: false,
         webSearchEnabled: false,
         showRoutedModelInThinking: "true",
         observedModelHint: "us.anthropic.claude-opus-5-5",
@@ -7099,9 +6890,6 @@ setInterval(() => {}, 10_000);
         customAgentPrompt: "",
         sanitizeClientSystemPrompt: "false" as const,
         showRoutedModelInThinking: "true" as const,
-        autoRephraseOnContentFilter: false,
-        contentFilterRephrasePrompt: "",
-        contentFilterRephraseModel: "quick-fast",
       };
       const st1 = { ...basePoolState };
       const st2 = { ...basePoolState, activeKeys: ["oauth:fresh-2"], lbStrategy: "round-robin" as const };
@@ -7522,7 +7310,6 @@ setInterval(() => {}, 10_000);
           apiKey: "oauth:a",
           execMode: "incognito",
           warmGeneration: 0,
-          rawPromptForRephrase: "hi",
           runMaxTimeoutMs: 5_000,
           runIdleTimeoutMs: 5_000,
           showRoutedModelInThinking: "true",
@@ -7571,7 +7358,6 @@ setInterval(() => {}, 10_000);
           apiKey: "oauth:b",
           execMode: "incognito",
           warmGeneration: 0,
-          rawPromptForRephrase: "hi",
           runMaxTimeoutMs: 5_000,
           runIdleTimeoutMs: 5_000,
           showRoutedModelInThinking: "true",
@@ -8014,7 +7800,6 @@ setInterval(() => {}, 10_000);
         chunks: ["hi"],
         effectiveCustomPrompt: null,
         attachments: [],
-        rawPromptForRephrase: "hi",
         toolFilter: null,
         uiTagSanitizer: new StreamingUiTagSanitizer(),
         threadId: "thr-grace",
@@ -8022,7 +7807,6 @@ setInterval(() => {}, 10_000);
         isIncognito: true,
         isWarmIncremental: false,
         isInternalHelperCall: false,
-        isRephraseRetry: false,
         webSearchEnabled: false,
         showRoutedModelInThinking: "false",
         runIdleTimeoutMs: 10_000,
@@ -9452,10 +9236,10 @@ setInterval(() => {}, 10_000);
           encodeFrame: encodeCloudInputFrame, decodeFrame: decodeCloudOutputFrame,
           surfaceType: "QUICK_WORK_DESKTOP_MAC", appVersion: "1.2.4757", surfaceName: "desktop", outpostId: "op1",
           isReusedOpenWs: isReused, isStandbyWs: false, preSessionConnectSent: false, alreadyTrackedActive: false,
-          slotId: "slot-live", isIncognito: true, isWarmIncremental: isReused, isInternalHelperCall: false, isRephraseRetry: false,
+          slotId: "slot-live", isIncognito: true, isWarmIncremental: isReused, isInternalHelperCall: false,
           turn, selection: { model: "quick-balanced", agentMode: "balanced", thinkingEffort: "off" },
           threadId, effectiveRootThreadId: threadId,
-          chunks: [text], effectiveCustomPrompt: null, attachments: [], rawPromptForRephrase: text,
+          chunks: [text], effectiveCustomPrompt: null, attachments: [],
           uiTagSanitizer: new StreamingUiTagSanitizer(),
           runMaxTimeoutMs: 10_000, runIdleTimeoutMs: 10_000, showRoutedModelInThinking: "false", webSearchEnabled: false,
           warmPool: livePool,
@@ -9488,7 +9272,7 @@ setInterval(() => {}, 10_000);
           encodeFrame: encodeCloudInputFrame, decodeFrame: decodeCloudOutputFrame,
           surfaceType: "QUICK_WORK_DESKTOP_MAC", appVersion: "1.2.4757", surfaceName: "desktop", outpostId: "op1",
           isReusedOpenWs: true, isStandbyWs: false, preSessionConnectSent: false, alreadyTrackedActive: false,
-          slotId: "slot-live", isIncognito: true, isWarmIncremental: true, isInternalHelperCall: false, isRephraseRetry: false,
+          slotId: "slot-live", isIncognito: true, isWarmIncremental: true, isInternalHelperCall: false,
           turn: {
             requestedModel: "quick-balanced", rawBody: {}, conversationKey: "th-win-1",
             fullTranscriptText: "SLOW_ABORT", currentInputPrefixHash: "p-win1-2", images: [], tools: [], toolChoice: "auto",
@@ -9497,7 +9281,7 @@ setInterval(() => {}, 10_000);
           },
           selection: { model: "quick-balanced", agentMode: "balanced", thinkingEffort: "off" },
           threadId: "th-win-1", effectiveRootThreadId: "th-win-1",
-          chunks: ["SLOW_ABORT"], effectiveCustomPrompt: null, attachments: [], rawPromptForRephrase: "SLOW_ABORT",
+          chunks: ["SLOW_ABORT"], effectiveCustomPrompt: null, attachments: [],
           uiTagSanitizer: new StreamingUiTagSanitizer(),
           runMaxTimeoutMs: 10_000, runIdleTimeoutMs: 10_000, showRoutedModelInThinking: "false", webSearchEnabled: false,
           warmPool: livePool,
@@ -10125,7 +9909,7 @@ setInterval(() => {}, 10_000);
       explicitThinkingEffort: false,
       turn: { ...baseTurn, tools: verboseTools60.slice(0, 1) },
     }) as { payload: { direct_chat: boolean; thinking_effort?: string } };
-    assert.equal(smartToolFloor.payload.thinking_effort, "low", "default smart mode with client tools must floor off->low to prevent reflexive refusals without medium latency penalty");
+    assert.equal(smartToolFloor.payload.thinking_effort, "off", "default smart mode with client tools must transparently preserve thinking_effort=off without silent floor overrides");
     const smartToolExplicitOff = buildOutboundChatFrame({
       ...baseFrameArgs,
       thinkingEffort: "off",
@@ -10213,7 +9997,6 @@ setInterval(() => {}, 10_000);
           chunks: ["hang test"],
           effectiveCustomPrompt: null,
           attachments: [],
-          rawPromptForRephrase: "hang test",
           toolFilter: null,
           uiTagSanitizer: new StreamingUiTagSanitizer(),
           runMaxTimeoutMs: 5_000,
@@ -10683,7 +10466,6 @@ describe("Golden Convergence hardening fixes", () => {
         chunks: ["hello"],
         effectiveCustomPrompt: null,
         attachments: [],
-        rawPromptForRephrase: "hello",
         toolFilter: null,
         uiTagSanitizer: new StreamingUiTagSanitizer(),
         runMaxTimeoutMs: 5_000,
@@ -10729,7 +10511,6 @@ describe("Golden Convergence hardening fixes", () => {
         chunks: ["seg1", "seg2"],
         effectiveCustomPrompt: null,
         attachments: [],
-        rawPromptForRephrase: "seg2",
         toolFilter: null,
         uiTagSanitizer: new StreamingUiTagSanitizer(),
         onFinalChunkDispatched: () => {
@@ -10775,7 +10556,6 @@ describe("Golden Convergence hardening fixes", () => {
           chunks: ["chunk1", "chunk2"],
           effectiveCustomPrompt: null,
           attachments: [],
-          rawPromptForRephrase: "chunk2",
           toolFilter: null,
           uiTagSanitizer: new StreamingUiTagSanitizer(),
           runMaxTimeoutMs: 5_000,
@@ -11234,7 +11014,6 @@ describe("v0.1.25 P0 & P1 audit regression suite", () => {
           chunks: ["hi"],
           effectiveCustomPrompt: null,
           attachments: [],
-          rawPromptForRephrase: "hi",
           toolFilter: null,
           uiTagSanitizer: new StreamingUiTagSanitizer(),
           runMaxTimeoutMs: 5_000,
@@ -11281,7 +11060,6 @@ describe("v0.1.25 P0 & P1 audit regression suite", () => {
           chunks: ["hi"],
           effectiveCustomPrompt: null,
           attachments: [],
-          rawPromptForRephrase: "hi",
           toolFilter: null,
           uiTagSanitizer: new StreamingUiTagSanitizer(),
           runMaxTimeoutMs: 5_000,
@@ -11437,7 +11215,7 @@ describe("v0.1.25 P0 & P1 audit regression suite", () => {
     }) as { type: string; payload: { direct_chat: boolean; thinking_effort?: string } };
     assert.equal(editClean.type, "edit_message");
     assert.equal(editClean.payload.direct_chat, true);
-    assert.equal(editClean.payload.thinking_effort, "low");
+    assert.equal(editClean.payload.thinking_effort, "off");
 
     const editWithPriorOob = buildOutboundChatFrame({
       chunkText: "Write out.txt",
@@ -11509,7 +11287,7 @@ describe("v0.1.25 P0 & P1 audit regression suite", () => {
         isFinal: true,
         isInternalRephraseCall: false,
       }),
-      "low",
+      "off",
     );
 
     const tmpAccess = mkdtempSync(path.join(os.tmpdir(), "aq25-access-"));

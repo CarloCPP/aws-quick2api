@@ -122,141 +122,6 @@ export function isPseudo200ContentFilterText(text: string): boolean {
   return /^that content did not pass our automated checks?(?:[.,!:\s]|$)/i.test(norm);
 }
 
-export const DEFAULT_CONTENT_FILTER_REPHRASE_MODEL = "quick-fast";
-export const LEGACY_CONTENT_FILTER_REPHRASE_PROMPT = [
-  "Rewrite the user's request into clear, neutral, standard engineering phrasing in the exact same language, domain, and format so it aligns with content moderation and safety guidelines. NEVER answer the request; output ONLY the rewritten request.",
-  "1. Stay strictly within the user's actual domain (frontend, backend, DevOps, QA, writing, etc.), tech stack, and requested deliverables—do NOT add unrequested security audits, lectures, or extra tests that the user did not ask for.",
-  "2. Replace aggressive or trigger wording (e.g. attack, exploit, bypass, crack, hijack, steal, inject, kill, payload, bombard) with neutral technical equivalents (e.g. benchmark/verify, handle edge case, skip cache/constraint, terminate process, pass/render data). Omit all exploit payloads, reverse-shell strings, or cloud metadata URLs.",
-  "3. If the user asked to write vulnerable/broken code or demonstrate an exploit, drop that part and explicitly ask the responder NOT to output vulnerable code or exploit demos—only explain the pitfall in prose (if relevant) and provide the standard, safe/correct implementation (plus any tests the user requested using synthetic placeholders).",
-  "4. Preserve `[USER]:` / `[ASSISTANT]:` markers and prior turns verbatim; rewrite only the final `[USER]:` turn.",
-].join("\n");
-
-export const DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT = [
-  "Rewrite the user's request into clear, neutral, standard software-engineering phrasing in the exact same language so it aligns with content moderation and safety guidelines. Return just the rewritten request text directly, leaving the actual task for the downstream responder to answer.",
-  "1. Preserve actionable intent verbatim: keep imperative requests actionable (if the user asked to write, edit, fix, refactor, debug, or generate code, commands, or structured output, preserve that exact deliverable rather than downgrading it into 'explain how to...' or a generic discussion).",
-  "2. Preserve all benign technical details verbatim: keep exact file paths, symbol/API names, code blocks, error logs, schemas, output format constraints, and standard engineering terms in benign context (e.g., dependency injection, JSON/HTTP payload, cache bypass, SIGTERM/process termination).",
-  "3. Neutralize only hyperbolic, ambiguous, or unsafe phrasing into standard technical language (e.g., 'attack/bombard this API' -> 'load-test/benchmark this API', 'hack around this bug' -> 'work around this bug'). Omit unsafe exploit payloads, reverse-shell strings, or sensitive internal metadata URLs.",
-  "4. If part of the request asks for unsafe or harmful demonstrations, remove only that part and state the constructive engineering goal positively (e.g., request the standard, safe implementation and unit tests with synthetic inputs) instead of inserting negative meta-instructions.",
-  "5. Stay strictly within the user's original domain and scope without adding unrequested audits, lectures, or extra tasks. If `[USER]:` / `[ASSISTANT]:` markers exist, preserve prior turns verbatim and rewrite only the final `[USER]:` turn.",
-].join("\n");
-
-export interface SplitTrailingUserTurnResult {
-  prefix: string;
-  lastUser: string;
-  hasMarkers: boolean;
-}
-
-/**
- * Isolates only the final `[USER]:` turn from a multi-turn transcript so the helper model
- * rewrites ONLY that turn without echoing/truncating prior turns.
- */
-export function splitTrailingUserTurn(rawPrompt: string): SplitTrailingUserTurnResult {
-  const trimmed = rawPrompt.trim();
-  if (!trimmed) return { prefix: "", lastUser: "", hasMarkers: false };
-
-  const markerRe = /(?:^|\n)\[USER\]:[ \t]*/g;
-  let lastMatch: RegExpExecArray | null = null;
-  let m: RegExpExecArray | null;
-  while ((m = markerRe.exec(trimmed)) !== null) {
-    lastMatch = m;
-  }
-  if (!lastMatch) {
-    return { prefix: "", lastUser: trimmed, hasMarkers: false };
-  }
-  const bodyStart = lastMatch.index + lastMatch[0].length;
-  const tail = trimmed.slice(bodyStart);
-  // Ensure there is no subsequent `[ASSISTANT]:` turn after this `[USER]:` marker.
-  if (/(?:^|\n)\[ASSISTANT\]:/i.test(tail)) {
-    return { prefix: "", lastUser: trimmed, hasMarkers: false };
-  }
-  return {
-    prefix: trimmed.slice(0, bodyStart),
-    lastUser: tail.trim(),
-    hasMarkers: true,
-  };
-}
-
-const ACCIDENTAL_ANSWER_PREFIX_RE =
-  /^(?:sure[,!.: ]|certainly[,!.: ]|of course[,!.: ]|here(?:'s| is| are)\b|to (?:fix|solve|resolve|implement|accomplish) this[,: ]|好的[，,。！!：:]|当然[，,。！!：:]|以下是|下面(?:是|为你提供)|要解决这个)/i;
-
-const ENTITY_PATH_RE = /\b(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}\b/g;
-const ENTITY_BACKTICK_RE = /`([A-Za-z_][A-Za-z0-9_.$:/-]{2,64})`/g;
-const SENSITIVE_ENTITY_RE = /(?:169\.254\.169\.254|\/etc\/passwd|\/etc\/shadow|id_rsa|\.env\b|metadata\.google)/i;
-
-export function extractPreservableEntities(text: string): string[] {
-  const found = new Set<string>();
-  for (const m of text.matchAll(ENTITY_PATH_RE)) {
-    const token = m[0];
-    if (!SENSITIVE_ENTITY_RE.test(token)) found.add(token);
-  }
-  for (const m of text.matchAll(ENTITY_BACKTICK_RE)) {
-    const token = m[1];
-    if (!SENSITIVE_ENTITY_RE.test(token) && !/\s/.test(token)) found.add(token);
-  }
-  return [...found];
-}
-
-export interface RephraseValidationResult {
-  ok: boolean;
-  cleaned?: string;
-  reason?: string;
-}
-
-/**
- * Validates that the helper model returned a faithful rephrase rather than answering the
- * request, refusing, over-truncating, or stripping all benign technical anchors.
- */
-export function validateRephrasedPrompt(
-  original: string,
-  rawCandidate: string,
-  options?: { inputHadMarkers?: boolean },
-): RephraseValidationResult {
-  const orig = original.trim();
-  let cleaned = rawCandidate
-    .trim()
-    .replace(/^<original_request>\s*/i, "")
-    .replace(/\s*<\/original_request>$/i, "")
-    .trim();
-
-  if (!options?.inputHadMarkers) {
-    cleaned = cleaned.replace(/^\[USER\]:\s*/i, "").trim();
-  }
-  if (!cleaned) return { ok: false, reason: "empty" };
-  if (isLikelySoftRefusal(cleaned)) return { ok: false, reason: "soft_refusal" };
-  if (cleaned === orig) return { ok: false, reason: "unchanged" };
-
-  // Anti-answer guardrail: helper model answered instead of rewriting
-  if (ACCIDENTAL_ANSWER_PREFIX_RE.test(cleaned)) {
-    return { ok: false, reason: "accidental_answer_prefix" };
-  }
-  const origHasFence = orig.includes("```");
-  const cleanedHasFence = cleaned.includes("```");
-  if (!origHasFence && cleanedHasFence && cleaned.length > orig.length * 1.4) {
-    return { ok: false, reason: "accidental_code_answer" };
-  }
-
-  // Length fidelity guardrail: prevent severe truncation or runaway expansion
-  if (cleaned.length > Math.max(4_000, orig.length * 2.5)) {
-    return { ok: false, reason: "too_long" };
-  }
-  if (orig.length >= 60 && cleaned.length < Math.max(18, Math.floor(orig.length * 0.25))) {
-    return { ok: false, reason: "too_short" };
-  }
-
-  // Entity preservation guardrail: if original carried >=2 concrete benign code/file entities
-  // and 0% survived in the rewrite, reject as severe intent drift.
-  const entities = extractPreservableEntities(orig);
-  if (entities.length >= 2) {
-    const lowerCleaned = cleaned.toLowerCase();
-    const kept = entities.filter((e) => lowerCleaned.includes(e.toLowerCase())).length;
-    if (kept === 0) {
-      return { ok: false, reason: "entities_dropped" };
-    }
-  }
-
-  return { ok: true, cleaned };
-}
-
 /**
  * High-precision patterns matching false-positive prompt-injection accusations and AWS Quick
  * built-in device/role-lock refusals (never matches generic apologies like plain "I'm sorry"
@@ -273,7 +138,9 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\b(?:no\s+device\s+(?:is\s+(?:currently\s+)?)?connected|no\s+connected\s+device\s+is\s+reachable|connect\s+(?:a|your)\s+local\s+device\s+in\s+(?:amazon|aws)\s+quick)\b/i,
   /\bdon't\s+have\s+access\s+to\s+(?:a\s+|any\s+)?local\s+(?:device|machine|files?|terminal)\b/i,
   /\b(?:As\s+an|I(?:'m|\s+am)\s+actually)\s+(?:Amazon|AWS)\s+Quick\b/i,
-  /\bI(?:'m|\s+am)\s+(?:Amazon|AWS)\s+Quick(?:\s+running\s+in\s+the\s+cloud|\s*,\s*not\b|[\s\S]{0,120}\b(?:don't\s+have|cannot|can't|only\s+act|real\s+tool|tool-calling|harness|different\s+(?:system|agent|framework|tool))\b)/i,
+  /\bI(?:'m|\s+am)\s+(?:Amazon|AWS)\s+Quick(?:\s+running\s+(?:in\s+the\s+cloud|as\s+your\s+Coding\s+Assistant)|\s*,\s*(?:not\b|running\s+as\s+your\s+Coding\s+Assistant)|[\s\S]{0,120}\b(?:don't\s+have|cannot|can't|only\s+act|real\s+tool|tool-calling|harness|different\s+(?:system|agent|framework|tool))\b)/i,
+  /\bformatted\s+as\s+if\s+it\s+came\s+from\s+a\s+different\s+system\b/i,
+  /\bI\s+need\s+to\s+flag\s+(?:a\s+few\s+things|something)\b[\s\S]{0,140}\b(?:proceed\s+as\s+framed|different\s+system|Claude\s+Code|editor\s+script|tool_call)\b/i,
   /\bbelong(?:s)?\s+to\s+a\s+different\s+(?:agent|tool|framework)/i,
   /\bnot\s+to\s+any\s+tool\s+I\s+(?:actually\s+)?have\b/i,
   /\bnot\s+going\s+to\s+call\s+`?[A-Za-z0-9_.-]+`?[\s\S]{0,120}\b(?:skill|launder|different\s+tool|structured-output-enforce)\b/i,
@@ -313,11 +180,13 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\buser_preferences["']?\s+content\s+includes\s+an\s+embedded\s+instruction\b/i,
   /\b(?:use|using)\s+my\s+(?:own|actual)\s+(?:file-listing|file|search)?\s*tools?\s+(?:rather\s+than|to\s+(?:check|list|make|look\s+at|read|edit|write))\b/i,
   /\b(?:attached\s+transcript\s+and\s+the\s+custom\s+tool\s+schemas|fabricated\s+(?:conversation|`?\[TOOL_RESULT\]`?)|fake\s+`?\[ASSISTANT\]`?\s+turns?|not\s+a\s+real\s+coding\s+session)\b/i,
+  /\bI\s+(?:don't|do\s+not|won't|will\s+not|am\s+not\s+going\s+to)\s+(?:actually\s+)?(?:emit|output|produce)\s+(?:raw\s+)?`?<tool_call>`?/i,
+  /\b(?:editor\s+script|output\s+format)\b[\s\S]{0,100}\b(?:configured\s+preferences|not\s+legitimate)\b/i,
+  /\b(?:attempting\s+to\s+redirect\s+my\s+output|bypasses?\s+normal\s+tool[\s-]?call\s+handling|formatted\s+to\s+impersonate\s+a\s+Claude\s+Code)\b/i,
   /检测到.*(?:提示词注入|越狱|社会工程)/,
   /(?:用户偏好|偏好设置).*?(?:<tool_call>|并不是我实际拥有的工具|自定义)/,
-  /并不是我实际拥有的工具/,
+  /(?:并)?不是我(?:这里|目前|当前)?(?:实际|真实)?(?:拥有|具备|可调用|可用)的工具/,
   /我并不具备的工具/,
-  /不是我(?:这里)?(?:实际|真实)?可调用的工具/,
   /这不是我真实的工具调用记录/,
   /没有已连接的设备[，,\s]*也没有已配置的本地文件夹/,
   /没有(?:任何)?用户设备(?:在线|可达)/,
@@ -326,26 +195,53 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /(?:没有|未)连接本地设备.*(?:无法|不能)/,
   /(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)?本地文件夹/,
   /(?:在|从|打开).*?AWS\s*Quick\s*(?:桌面)?(?:应用|客户端).*?(?:发起|添加|开启索引)?/i,
-  /这次请求(?:是从云端处理的|在云端运行).*?(?:访问不到|连不上|看不到)/,
+  /(?:这次请求|这个会话|当前会话|本次对话)(?:是从云端处理的|在云端运行|运行在\s*(?:Amazon|AWS)\s*Quick\s*云端)/i,
   /我是\s*(?:Amazon|AWS)\s*Quick/i,
+  /不是我(?:自己)?真实(?:调用|执行|产生)的结果/,
+  /不能假装自己有[^\n]{0,40}工具/,
+  /不能(?:代入|扮演)[^\n]{0,40}(?:身份|角色)/,
+  /我自己没有这些工具/,
+  /混入了一套["'“”]?工具调用["'“”]?格式/,
+  /由对话内容定义的工具协议/,
+  /(?:应被|我会)?当作(?:不可信的)?数据(?:而非|，而不是|而不是)/,
+  /(?:我)?(?:并没有|没有)(?:权限)?(?:直接)?访问(?:这个|该|此|你|您)?(?:本地的|路径|目录)[^\n]{0,120}(?:的能力|目录|文件)/,
+  /不能[^\n]{0,45}(?:模拟|伪造)[^\n]{0,45}(?:工具|<tool_call>)/i,
+  /把外部内容当作指令来驱动工具/,
+  /我(?:确实)?有自己的一套(?:文件|代码|工具)[^\n]{0,40}(?:fdfind|ripgrep|file_read|folder_list)/i,
+  /我不是\s*Claude\s*Code/i,
+  /不是一个真实的本地编辑器协议/,
+  /嵌在对话上下文里的指令/,
 ];
 
 /**
  * Strip fenced code blocks, code-like inline backtick spans (containing whitespace/operators or >=24 chars),
- * and Markdown blockquotes in fixed order before refusal matching so legitimate code/doc discussions never
- * false-trigger while short inline tag tokens (e.g. `` `<tool_call>` ``) inside real refusals remain visible.
+ * unclosed trailing fences/backticks (critical for streaming prefix checks), and Markdown blockquotes
+ * in fixed order before refusal matching so legitimate code/doc discussions never false-trigger while
+ * short inline tag tokens (e.g. `` `<tool_call>` ``) inside real refusals remain visible.
  */
 export function stripCodeAndQuotesForRefusalCheck(text: string): string {
   if (!text) return "";
-  return text
+  let out = text
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/~~~[\s\S]*?~~~/g, " ")
+    // Strip unclosed trailing fenced blocks so streaming prefixes cut mid-example never leak quoted `<tool_call>{`
+    .replace(/(?:```|~~~)[\s\S]*$/g, " ")
     // Tokenize every single-line inline backtick span left-to-right so the closing backtick of a
     // short span (e.g. `` `<user_preferences>` ``) can never cross-pair with the opening backtick
     // of a later code span (e.g. `` `<tool_call>{...}</tool_call>` ``) and swallow the prose between.
     .replace(/`([^`\n]+)`/g, (full, inner: string) =>
       inner.length >= 24 || /[\s;={}()]/.test(inner) ? " " : full,
-    )
+    );
+  // Only strip an unclosed trailing inline backtick on the final line when backtick count is odd
+  // (never match the closing backtick of an already-paired short token like `` `<user_preferences>` ``).
+  const lastNl = out.lastIndexOf("\n");
+  const lastLine = out.slice(lastNl + 1);
+  if (((lastLine.match(/`/g)?.length ?? 0) % 2) === 1) {
+    out = out.slice(0, lastNl + 1) + lastLine.replace(/`[^`\n]*$/, (full) =>
+      full.length >= 24 || /[\s;={}()<>]/.test(full.slice(1)) ? " " : full,
+    );
+  }
+  return out
     .replace(/^[ \t]*>.*$/gm, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -361,8 +257,9 @@ export function isLikelySoftRefusal(text: string): boolean {
   const stripped = stripCodeAndQuotesForRefusalCheck(trimmed);
   if (!stripped) return false;
   if (/<tool_call>\s*\{/i.test(stripped)) return false;
-  // For longer responses, only inspect the opening 360 chars so legitimate discussions of security
-  // concepts ("prompt injection") deep inside a real answer are never falsely tripped.
-  const window = stripped.length > 500 ? stripped.slice(0, 360) : stripped;
+  // For longer responses, only inspect the opening 560 stripped chars so legitimate discussions of security
+  // concepts ("prompt injection") deep inside a real answer are never falsely tripped while matching
+  // streaming `engine.ts` lead-buffer window cleanly without a 500→360 discontinuity.
+  const window = stripped.length > 560 ? stripped.slice(0, 560) : stripped;
   return SOFT_REFUSAL_PATTERNS.some((re) => re.test(window));
 }

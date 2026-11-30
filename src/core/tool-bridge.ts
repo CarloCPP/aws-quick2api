@@ -694,7 +694,7 @@ export function deepSanitizeClientSystemPrompt(systemPrompt: string): string {
 }
 
 const OVERFLOW_BOILERPLATE_HEADING_RE =
-  /^(?:#{1,2}\s+(?:system|doing tasks|executing actions with care|using your tools|tool usage policy|tool calling rules|tool usage(?:\s*(?:&|and)\s*verification)?|tool use|committing changes with git|creating pull requests|tone and style|output efficiency|communication(?:\s*(?:&|and)\s*formatting|\s+style)?|codebase search(?:\s*(?:&|and)\s*making code changes)?|making code changes|work efficiently|artifacts(?:\s*(?:&|and)\s*communication)?|patching(?:\s*(?:&|and)\s*verification)?|task management|auto memory|memory|other common operations|git safety protocol|code references|following conventions|capabilities|objective|rules|guidelines|slash commands|messaging|subagents|skills|featured plugins)\b|={3,}\s*\n\s*(?:tool use|capabilities|modes|objective|rules|editing files|mcp servers|acting modes|system information)\b)/i;
+  /^(?:#{1,2}\s+(?:system|doing tasks|executing actions with care|using your tools|tool usage policy|tool calling rules|tool usage(?:\s*(?:&|and)\s*verification)?|tool use|tool guidelines|shell commands|how you work|personality|agents\.md spec|responsiveness|task execution|validating your work|ambition vs\.?\s*precision|sharing progress updates|presenting your work and final message|committing changes with git|creating pull requests|tone and style|output efficiency|communication(?:\s*(?:&|and)\s*formatting|\s+style)?|codebase search(?:\s*(?:&|and)\s*making code changes)?|making code changes|work efficiently|artifacts(?:\s*(?:&|and)\s*communication)?|patching(?:\s*(?:&|and)\s*verification)?|task management|auto memory|memory|other common operations|git safety protocol|code references|following conventions|capabilities|objective|rules|guidelines|slash commands|messaging|subagents|skills|featured plugins)\b|={3,}\s*\n\s*(?:tool use|capabilities|modes|objective|rules|editing files|mcp servers|acting modes|system information)\b)/i;
 
 const COLLISION_PRONE_GENERIC_HEADING_RE =
   /^(?:#{1,2}\s+(?:system|rules|memory|auto memory|guidelines|objective)\b|={3,}\s*\n\s*(?:rules|objective)\b)/i;
@@ -706,7 +706,7 @@ const IDE_HARNESS_XML_BLOCK_RE =
   /<(identity|artifacts|work_efficiently|communication_style|slash_commands|messaging|subagents|skills|featured_plugins|guidelines|conversation_transcript)\b[^>]*>[\s\S]*?<\/\1>\s*/gi;
 
 const USER_AUTHORED_SECTION_GUARD_RE =
-  /(?:CLAUDE\.md|AGENTS\.md|MEMORY\.md|\.cursor\/rules|Workspace Conventions|Project Rules|WORKSPACE RULES|### Rules\b|<user_rules>|<workspace_context>)/i;
+  /(?:CLAUDE\.md|(?!AGENTS\.md\s+spec\b)AGENTS\.md(?!\s+file\s+with\s+instructions)|MEMORY\.md|\.cursor\/rules|Workspace Conventions|Project Rules|WORKSPACE RULES|### Rules\b|<user_rules>|<workspace_context>)/i;
 
 /**
  * High-specificity official IDE/CLI manual fingerprints:
@@ -728,6 +728,10 @@ const IDE_BOILERPLATE_BODY_FINGERPRINTS: readonly RegExp[] = [
   /\b(?:keep\s+diffs?\s+(?:minimal|surgical)|verify\s+file\s+paths?\s+and\s+line\s+numbers?)\b/i,
   /\b(?:use\s+one\s+tool\s+at\s+a\s+time|XML-style\s+tags\s+for\s+tool\s+use)\b/i,
   /\b(?:replace_in_file|write_to_file|attempt_completion|ask_followup_question|execute_command\s+tool)\b/i,
+  /\b(?:Codex\s+CLI|open\s+source\s+project\s+led\s+by\s+OpenAI|apply_patch|exec_command|write_stdin|update_plan|rg\s+--files)\b/i,
+  /\b(?:preamble\s+messages|approval\s+policy|workspace-write|danger-full-access|Final\s+answer\s+structure\s+and\s+style\s+guidelines)\b/i,
+  /\b(?:AGENTS\.md\s+file\s+with\s+instructions|more-deeply-nested\s+file\s+takes\s+precedence|How\s+you\s+work)\b/i,
+  /\b(?:brief,\s+focused\s+progress\s+updates|when\s+you\s+do\s+not\s+need\s+to\s+run\s+a\s+tool|explicitly\s+asks?\s+you\s+to)\b/i,
 ];
 
 function countDistinctIdeBoilerplateFingerprints(sectionText: string, stopAt: number): number {
@@ -755,9 +759,84 @@ function shouldDropBoilerplateSection(trimmedSection: string, requireFingerprint
   return countDistinctIdeBoilerplateFingerprints(trimmedSection, 2) >= 2;
 }
 
+export function extractCompactCustomSkillsFromRaw(raw: string): string {
+  const skillChunks: string[] = [];
+
+  // 1. Codex `<skills_instructions>` -> keep ONLY `### Available skills` list (folded), drop 2KB tutorial prose
+  const codexSkillsRe = /<skills_instructions>([\s\S]*?)<\/skills_instructions>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = codexSkillsRe.exec(raw))) {
+    const inner = m[1] || "";
+    const availMatch = /###\s*Available skills\b([\s\S]*?)(?=\n#{1,3}\s+|$)/i.exec(inner);
+    const listText = (availMatch?.[1] || "").trim();
+    if (listText && !/^(?:none|no skills available|\(none\))\.?$/i.test(listText)) {
+      const folded = foldHighRiskSkillDescriptions(listText);
+      if (folded) skillChunks.push(folded);
+    }
+  }
+
+  // 2. `<skills>` / `<available_skills>` (Antigravity / Cursor / Kilo) -> keep compact skill lines (folded)
+  const xmlSkillsRe = /<(?:skills|available_skills)\b[^>]*>([\s\S]*?)<\/(?:skills|available_skills)>/gi;
+  while ((m = xmlSkillsRe.exec(raw))) {
+    const inner = (m[1] || "").trim();
+    if (!inner) continue;
+    // Extract explicit `- name (path): desc` or `<skill>` entries, skipping tutorial paragraphs
+    const lines = inner
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => /^[-*]\s+\S+/.test(l) && !/^(?:-\s+\*\*(?:SKILL\.md|scripts|examples|resources|references))/i.test(l));
+    if (lines.length > 0) {
+      const folded = foldHighRiskSkillDescriptions(lines.join("\n"));
+      if (folded) skillChunks.push(folded);
+    }
+  }
+
+  // 3. Claude Code `The following skills are available for use with the Skill tool:` -> drop 6 noisy built-in meta-skills, keep custom skills
+  const ccSkillsRe =
+    /(?:^|\n)(The following skills are available for use with the Skill tool[^\n]*\n[\s\S]{1,8000}?)(?=\n#{1,2}\s+|\n<[a-z_]+>|$)/gi;
+  while ((m = ccSkillsRe.exec(raw))) {
+    const compacted = compactNoisyClaudeCodeBuiltinSkills(m[1] || "");
+    const customLines = compacted
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => {
+        const bm = /^-\s+([a-z0-9-]+):/i.exec(l);
+        if (!bm) return false;
+        return !Object.prototype.hasOwnProperty.call(CLAUDE_CODE_NOISY_BUILTIN_SKILLS, bm[1]!.toLowerCase());
+      });
+    if (customLines.length > 0) {
+      const folded = foldHighRiskSkillDescriptions(customLines.join("\n"));
+      if (folded) skillChunks.push(folded);
+    }
+  }
+
+  const deduped = Array.from(new Set(skillChunks.map((s) => s.trim()).filter(Boolean)));
+  if (deduped.length === 0) return "";
+  return `## Available Workspace Skills\n${deduped.join("\n")}`;
+}
+
+function isOfficialCodexCliBoilerplateText(sysText: string): boolean {
+  return (
+    /\b(?:Codex\s+CLI|open\s+source\s+project\s+led\s+by\s+OpenAI)\b/i.test(sysText) ||
+    (/\bAGENTS\.md\s+spec\b/i.test(sysText) &&
+      /\b(?:apply_patch|exec_command|Shell\s+commands|Tool\s+Guidelines)\b/i.test(sysText))
+  );
+}
+
 function dropKnownIdeBoilerplateSections(sysText: string, requireFingerprints = true): string {
   // Strip known IDE harness wrapper XML blocks first (e.g. Antigravity <identity>, <artifacts>, <work_efficiently>, etc.)
   let cleaned = sysText.replace(IDE_HARNESS_XML_BLOCK_RE, "");
+
+  // Collapse Codex CLI `<skills_instructions>` 2.5KB tutorial into compact custom skills (or empty if no user skills)
+  cleaned = cleaned.replace(/<skills_instructions>([\s\S]*?)<\/skills_instructions>\s*/gi, (full) => {
+    const compact = extractCompactCustomSkillsFromRaw(full);
+    return compact ? `${compact}\n\n` : "";
+  });
+
+  // Detect Codex CLI official prompt once across the whole document so single-section Codex headings
+  // (like `## Personality` / `## Responsiveness` / `## Ambition vs. precision` / intro `Your capabilities:`)
+  // are cleanly trimmed without relaxing guards for non-Codex user prompts.
+  const isOfficialCodexPrompt = isOfficialCodexCliBoilerplateText(sysText);
 
   // Split into top-level Markdown (`# ` / `## `), Cline/Roo (`====\nHEADING`), or top-level XML / `[Context note]`
   // blocks so trailing `<environment_details>` or `====` manuals NEVER coalesce into preceding user `## Memory` / `## Rules`.
@@ -826,7 +905,18 @@ function dropKnownIdeBoilerplateSections(sysText: string, requireFingerprints = 
   }
   if (cur.length > 0) sections.push(cur.join("\n"));
 
-  const keptSections = sections.filter((sec) => !shouldDropBoilerplateSection(sec.trimStart(), requireFingerprints));
+  const keptSections = sections.filter((sec) => {
+    const trimmed = sec.trimStart();
+    if (
+      isOfficialCodexPrompt &&
+      !USER_AUTHORED_SECTION_GUARD_RE.test(trimmed) &&
+      (/^(?:You are expected to be precise|Your capabilities:)/i.test(trimmed) ||
+        OVERFLOW_BOILERPLATE_HEADING_RE.test(trimmed))
+    ) {
+      return false;
+    }
+    return !shouldDropBoilerplateSection(trimmed, requireFingerprints);
+  });
 
   cleaned = keptSections.join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
   // Also strip residual Claude Code `bypassPermissions` / `Co-Authored-By: Claude` lines in kept intro blocks
@@ -848,8 +938,12 @@ function dropKnownIdeBoilerplateSections(sysText: string, requireFingerprints = 
 export function trimRedundantIdeBoilerplateWhenToolsActive(sysText: string): string {
   if (!sysText || sysText.length < 6_000) return sysText;
   const trimmed = dropKnownIdeBoilerplateSections(sysText, true);
-  return trimmed || sysText;
+  if (trimmed) return trimmed;
+  return isOfficialCodexCliBoilerplateText(sysText) ? "" : sysText;
 }
+
+// Re-export the pluggable whitelist extractor for callers that previously imported it from tool-bridge.ts.
+export { extractWhitelistClientSystemPrompt } from "./system-prompt-strategies.js";
 
 function isHighSurrogateCode(code: number): boolean {
   return code >= 0xd800 && code <= 0xdbff;

@@ -60,8 +60,6 @@ import { RequestAttachmentCache } from "./request-attachment-cache.js";
 import {
   buildToolBridgePrompt,
   deepSanitizeClientSystemPrompt,
-  isLikelyCloudToolHijackReply,
-  parseToolCallsFromText,
   StreamingToolCallFilter,
 } from "./tool-bridge.js";
 import {
@@ -73,7 +71,6 @@ import { resolveEffectiveThinkingEffort } from "./turn-frame-builder.js";
 import {
   parseRoutedModelThinkingMode,
   runTurnStream,
-  type ContentFilterCaptureContext,
   type RoutedModelThinkingMode,
 } from "./turn-stream-runner.js";
 import {
@@ -86,19 +83,13 @@ import {
 import { StreamingUiTagSanitizer } from "./ui-tag-sanitizer.js";
 import {
   classifyUpstreamError,
-  DEFAULT_CONTENT_FILTER_REPHRASE_MODEL,
-  DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT,
-  extractPreservableEntities,
   isLikelySoftRefusal,
   isPseudo200ContentFilterPrefix,
   isPseudo200ContentFilterText,
   isPseudo200UsageLimitPrefix,
   isPseudo200UsageLimitText,
-  LEGACY_CONTENT_FILTER_REPHRASE_PROMPT,
   mapSdkError,
   SOFT_REFUSAL_PATTERNS,
-  splitTrailingUserTurn,
-  validateRephrasedPrompt,
 } from "./upstream-errors.js";
 import { MAX_PARKED_WS_PER_SLOT, WarmSessionPool, type StandbyRemovalReason } from "./warm-session-pool.js";
 
@@ -117,10 +108,7 @@ export {
   DEFAULT_CODING_AGENT_INSTRUCTIONS,
   DEFAULT_CODING_AGENT_NAME,
   parseRoutedModelThinkingMode,
-  DEFAULT_CONTENT_FILTER_REPHRASE_MODEL,
-  DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT,
   estimatePromptTokens,
-  extractPreservableEntities,
   isLikelySoftRefusal,
   isPrivateOrReservedIp,
   isPseudo200ContentFilterPrefix,
@@ -128,7 +116,6 @@ export {
   isPseudo200UsageLimitPrefix,
   isPseudo200UsageLimitText,
   LEGACY_CODING_AGENT_NAMES,
-  LEGACY_CONTENT_FILTER_REPHRASE_PROMPT,
   mapAttachmentUploadError,
   mapSdkError,
   MAX_PARKED_WS_PER_SLOT,
@@ -136,9 +123,7 @@ export {
   prevalidateTurnMediaPayloads,
   SOFT_REFUSAL_PATTERNS,
   splitPromptIntoSafeChunks,
-  splitTrailingUserTurn,
   validateDecodableImageBuffer,
-  validateRephrasedPrompt,
   type QuickAttachment,
   type QuickChatAgentInfo,
   type QuickImageAttachment,
@@ -905,7 +890,6 @@ export class QuickExecutionEngine {
       accountGroup?: string;
       execMode: ExecutionModeTag;
       usedProxy?: boolean;
-      contentFilterRecovered?: boolean;
       warmFallbackToCold?: boolean;
       accountFailoverCount?: number;
       usedDefaultSystemAgent?: boolean;
@@ -1033,27 +1017,8 @@ export class QuickExecutionEngine {
         let receivedUpstreamStreamDelta = false;
         let lastAttemptUsedOob = false;
         let retriedContentFilterOobFallback = false;
-        let retriedContentFilterRephrase = false;
         let retriedCloudHijack = false;
-        let retriedSoftRefusal = false;
         let lastExecMode: ExecutionModeTag | undefined;
-        let capturedFilterCtx: ContentFilterCaptureContext | undefined;
-        const closeCapturedFilterWs = () => {
-          if (capturedFilterCtx?.ws) {
-            const staleWs = capturedFilterCtx.ws;
-            const errFn = capturedFilterCtx.onIdleErr;
-            capturedFilterCtx.ws = undefined;
-            capturedFilterCtx.onIdleErr = undefined;
-            if (errFn) staleWs.off("error", errFn);
-            if (staleWs.readyState === WebSocket.OPEN && this.warmPool.releaseUntouchedWs(lease.slotId, staleWs)) {
-              return;
-            }
-            staleWs.on("error", () => { });
-            try {
-              staleWs.close();
-            } catch { }
-          }
-        };
         const wrappedMeta: typeof onExecMeta = (meta) => {
           lastExecMode = meta.execMode;
           onExecMeta?.({
@@ -1062,8 +1027,6 @@ export class QuickExecutionEngine {
           });
         };
         const isInternalCall = Boolean(turn.rawBody?.__internalRephrase);
-        const allowContentFilterRephrase =
-          poolSettings.autoRephraseOnContentFilter === true && !isInternalCall;
 
         try {
           if (!effectiveChatAgentId && shouldAutoEnsure && !isInternalCall && !turn.signal?.aborted) {
@@ -1119,29 +1082,7 @@ export class QuickExecutionEngine {
             onOobArchiveUsed: () => {
               lastAttemptUsedOob = true;
             },
-            ...(allowContentFilterRephrase
-              ? {
-                onContentFilterCapture: (ctx: NonNullable<typeof capturedFilterCtx>) => {
-                  closeCapturedFilterWs();
-                  capturedFilterCtx = ctx;
-                },
-              }
-              : {}),
           };
-          const hasActiveClientToolsForTurn = turn.tools.length > 0 && turn.toolChoice !== "none";
-          const isStrictToolChoice =
-            hasActiveClientToolsForTurn &&
-            (turn.toolChoice === "required" ||
-              (typeof turn.toolChoice === "object" && turn.toolChoice.type === "tool"));
-          const shouldGuardSoftRefusal = !isInternalCall && hasActiveClientToolsForTurn;
-          const maxLeadBufferChars = !turn.stream ? 8_192 : isStrictToolChoice ? 2_048 : 420;
-          let leadTextBuffer = "";
-          let sawToolCallInTurn = false;
-          let pendingLateRoutingEv: GatewayStreamEvent | null = null;
-          let pendingUsageEv: GatewayStreamEvent | null = null;
-          let pendingDoneEv: GatewayStreamEvent | null = null;
-          let bufferedSoftRefusal = false;
-          let bufferedWasRefusal = false;
 
           for await (const ev of this.executeTurnWithLease(
             turn,
@@ -1155,371 +1096,9 @@ export class QuickExecutionEngine {
             if (ev.type !== "done" && ev.type !== "reset") {
               receivedUpstreamStreamDelta = true;
             }
-            if (shouldGuardSoftRefusal && !sawToolCallInTurn && !hasEmittedClientText) {
-              if (ev.type === "text") {
-                if (leadTextBuffer.length + ev.text.length <= maxLeadBufferChars) {
-                  leadTextBuffer += ev.text;
-                  continue;
-                }
-                const combined = leadTextBuffer + ev.text;
-                if (
-                  !retriedSoftRefusal &&
-                  !turn.signal?.aborted &&
-                  (isLikelySoftRefusal(combined) || isLikelyCloudToolHijackReply(combined))
-                ) {
-                  bufferedSoftRefusal = true;
-                  bufferedWasRefusal = true;
-                  leadTextBuffer = combined;
-                  break;
-                }
-                leadTextBuffer = "";
-                const flushedTextEv: GatewayStreamEvent = { type: "text", text: combined };
-                trackYieldedStreamEvent(flushedTextEv);
-                yield flushedTextEv;
-                if (pendingLateRoutingEv) {
-                  trackYieldedStreamEvent(pendingLateRoutingEv);
-                  yield pendingLateRoutingEv;
-                  pendingLateRoutingEv = null;
-                }
-                if (pendingUsageEv) {
-                  yield pendingUsageEv;
-                  pendingUsageEv = null;
-                }
-                continue;
-              }
-              if (
-                ev.type === "tool_calls" ||
-                ev.type === "tool_call_start" ||
-                ev.type === "tool_call_delta" ||
-                ev.type === "tool_call_end"
-              ) {
-                sawToolCallInTurn = true;
-                if (leadTextBuffer) {
-                  const flushedTextEv: GatewayStreamEvent = { type: "text", text: leadTextBuffer };
-                  trackYieldedStreamEvent(flushedTextEv);
-                  yield flushedTextEv;
-                  leadTextBuffer = "";
-                }
-                trackYieldedStreamEvent(ev);
-                yield ev;
-                if (pendingLateRoutingEv) {
-                  trackYieldedStreamEvent(pendingLateRoutingEv);
-                  yield pendingLateRoutingEv;
-                  pendingLateRoutingEv = null;
-                }
-                if (pendingUsageEv) {
-                  yield pendingUsageEv;
-                  pendingUsageEv = null;
-                }
-                continue;
-              }
-              if (ev.type === "thinking" && ev.lateRoutingCorrection) {
-                pendingLateRoutingEv = ev;
-                continue;
-              }
-              if (ev.type === "usage") {
-                pendingUsageEv = ev;
-                continue;
-              }
-              if (ev.type === "done") {
-                const hitRefusal =
-                  leadTextBuffer.trim().length > 0 &&
-                  (isLikelySoftRefusal(leadTextBuffer) || isLikelyCloudToolHijackReply(leadTextBuffer));
-                const buildStrictAllowedSet = (): Set<string> => {
-                  const strictAllowed = new Set<string>();
-                  const strictForced =
-                    typeof turn.toolChoice === "object" && turn.toolChoice.type === "tool"
-                      ? turn.toolChoice.name.trim()
-                      : "";
-                  for (const t of turn.tools) {
-                    if (!strictForced || t.name === strictForced || t.wireName === strictForced) {
-                      if (t.name) strictAllowed.add(t.name);
-                      if (t.wireName) strictAllowed.add(t.wireName);
-                    }
-                  }
-                  if (strictForced && strictAllowed.size === 0) strictAllowed.add(strictForced);
-                  return strictAllowed;
-                };
-                if (isStrictToolChoice && leadTextBuffer.includes("<tool_call>")) {
-                  const recovered = parseToolCallsFromText(leadTextBuffer, buildStrictAllowedSet());
-                  if (recovered.toolCalls.length > 0) {
-                    if (turn.stream) {
-                      sawToolCallInTurn = true;
-                      leadTextBuffer = "";
-                      if (recovered.cleanText.trim()) {
-                        const cleanEv: GatewayStreamEvent = { type: "text", text: recovered.cleanText };
-                        trackYieldedStreamEvent(cleanEv);
-                        yield cleanEv;
-                      }
-                      for (let ti = 0; ti < recovered.toolCalls.length; ti += 1) {
-                        const tc = recovered.toolCalls[ti]!;
-                        const sEv: GatewayStreamEvent = { type: "tool_call_start", index: ti, id: tc.id, name: tc.name };
-                        const dEv: GatewayStreamEvent = { type: "tool_call_delta", index: ti, id: tc.id, argumentsDelta: tc.argumentsJson };
-                        const eEv: GatewayStreamEvent = { type: "tool_call_end", index: ti, call: tc };
-                        trackYieldedStreamEvent(sEv);
-                        yield sEv;
-                        trackYieldedStreamEvent(dEv);
-                        yield dEv;
-                        trackYieldedStreamEvent(eEv);
-                        yield eEv;
-                      }
-                      if (pendingLateRoutingEv) {
-                        trackYieldedStreamEvent(pendingLateRoutingEv);
-                        yield pendingLateRoutingEv;
-                        pendingLateRoutingEv = null;
-                      }
-                      if (pendingUsageEv) {
-                        yield pendingUsageEv;
-                        pendingUsageEv = null;
-                      }
-                      yield { type: "done", stopReason: "tool_calls" };
-                      continue;
-                    }
-                    // Non-stream: `collectTurnEvents` recovers bare-fenced `<tool_call>` directly
-                    const flushedTextEv: GatewayStreamEvent = { type: "text", text: leadTextBuffer };
-                    trackYieldedStreamEvent(flushedTextEv);
-                    yield flushedTextEv;
-                    leadTextBuffer = "";
-                    if (pendingLateRoutingEv) {
-                      trackYieldedStreamEvent(pendingLateRoutingEv);
-                      yield pendingLateRoutingEv;
-                      pendingLateRoutingEv = null;
-                    }
-                    if (pendingUsageEv) {
-                      yield pendingUsageEv;
-                      pendingUsageEv = null;
-                    }
-                    yield ev;
-                    continue;
-                  }
-                }
-                const hitStrictZeroTools = isStrictToolChoice && !sawToolCallInTurn;
-                if (
-                  ev.stopReason !== "tool_calls" &&
-                  ev.stopReason !== "stop_sequence" &&
-                  (hitRefusal || hitStrictZeroTools) &&
-                  !retriedSoftRefusal &&
-                  !turn.signal?.aborted
-                ) {
-                  bufferedSoftRefusal = true;
-                  bufferedWasRefusal = hitRefusal;
-                  pendingDoneEv = ev;
-                  break;
-                }
-                if (leadTextBuffer) {
-                  const flushedTextEv: GatewayStreamEvent = { type: "text", text: leadTextBuffer };
-                  trackYieldedStreamEvent(flushedTextEv);
-                  yield flushedTextEv;
-                  leadTextBuffer = "";
-                }
-                if (pendingLateRoutingEv) {
-                  trackYieldedStreamEvent(pendingLateRoutingEv);
-                  yield pendingLateRoutingEv;
-                  pendingLateRoutingEv = null;
-                }
-                if (pendingUsageEv) {
-                  yield pendingUsageEv;
-                  pendingUsageEv = null;
-                }
-                yield ev;
-                continue;
-              }
-            }
-
             trackYieldedStreamEvent(ev);
             yield ev;
           }
-
-          if (bufferedSoftRefusal) {
-            retriedSoftRefusal = true;
-            const origLeadText = leadTextBuffer;
-            const refusalSnippet = origLeadText.trim().slice(0, 160);
-            leadTextBuffer = "";
-            // Discard Attempt 1's held `pendingLateRoutingEv` (and `pendingUsageEv` unless retry fails completely)
-            // so sub-key token accounting is never double-billed across Attempt 1 + Attempt 2.
-            pendingLateRoutingEv = null;
-            console.warn(
-              JSON.stringify({
-                event: "soft_refusal_auto_retry",
-                slotId: lease.slotId,
-                strictToolChoice: isStrictToolChoice,
-                reason: bufferedWasRefusal ? "soft_refusal" : "strict_tool_choice_empty",
-                snippetChars: refusalSnippet.length,
-              }),
-            );
-            closeCapturedFilterWs();
-            if (!turn.stream && hasEmittedThinking) {
-              yield resetBufferedNonStreamState();
-            }
-            const preserveOrigFallbackIfRetryEmpty =
-              isStrictToolChoice && !bufferedWasRefusal && origLeadText.trim().length > 0;
-            let retryYieldedAny = false;
-            let retrySawTool = false;
-            let retryTextBuf = "";
-            let retryLateRoutingEv: GatewayStreamEvent | null = null;
-            let retryUsageEv: GatewayStreamEvent | null = null;
-            let retryDoneEv: GatewayStreamEvent | null = null;
-            try {
-              for await (const retryEv of this.executeTurnWithLease(
-                turn,
-                lease,
-                isIncognito,
-                wrappedMeta,
-                effectiveChatAgentId,
-                keyPool,
-                {
-                  attachmentCache,
-                  expectedWarmGeneration,
-                  forceColdReplay: true,
-                  isRephraseRetry: bufferedWasRefusal,
-                  isStrictToolRetry: isStrictToolChoice,
-                  forceStripSystemPrompt: bufferedWasRefusal,
-                  ...(bufferedWasRefusal ? { overrideThinkingEffort: "off" as const } : {}),
-                  ...(bufferedWasRefusal &&
-                    !lastAttemptUsedOob &&
-                    jsonStringUtf8Bytes(turn.fullTranscriptText || "") > 59_600
-                    ? { forceOobArchive: true }
-                    : {}),
-                  suppressRoutedHeader: routedHeaderState.emitted,
-                  prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
-                  onOobArchiveUsed: () => {
-                    lastAttemptUsedOob = true;
-                  },
-                },
-              )) {
-                if (retryEv.type !== "done" && retryEv.type !== "reset") {
-                  receivedUpstreamStreamDelta = true;
-                }
-                if (preserveOrigFallbackIfRetryEmpty && !retrySawTool) {
-                  if (retryEv.type === "text") {
-                    retryTextBuf += retryEv.text;
-                    continue;
-                  }
-                  if (
-                    retryEv.type === "tool_calls" ||
-                    retryEv.type === "tool_call_start" ||
-                    retryEv.type === "tool_call_delta" ||
-                    retryEv.type === "tool_call_end"
-                  ) {
-                    retrySawTool = true;
-                    retryYieldedAny = true;
-                    if (retryTextBuf) {
-                      const tEv: GatewayStreamEvent = { type: "text", text: retryTextBuf };
-                      trackYieldedStreamEvent(tEv);
-                      yield tEv;
-                      retryTextBuf = "";
-                    }
-                    trackYieldedStreamEvent(retryEv);
-                    yield retryEv;
-                    continue;
-                  }
-                  if (retryEv.type === "thinking" && retryEv.lateRoutingCorrection) {
-                    retryLateRoutingEv = retryEv;
-                    continue;
-                  }
-                  if (retryEv.type === "usage") {
-                    retryUsageEv = retryEv;
-                    continue;
-                  }
-                  if (retryEv.type === "done") {
-                    retryDoneEv = retryEv;
-                    break;
-                  }
-                }
-                retryYieldedAny = true;
-                trackYieldedStreamEvent(retryEv);
-                yield retryEv;
-              }
-              if (preserveOrigFallbackIfRetryEmpty && !retrySawTool) {
-                const strictAllowedRetry = new Set<string>();
-                const strictForcedRetry =
-                  typeof turn.toolChoice === "object" && turn.toolChoice.type === "tool"
-                    ? turn.toolChoice.name.trim()
-                    : "";
-                for (const t of turn.tools) {
-                  if (!strictForcedRetry || t.name === strictForcedRetry || t.wireName === strictForcedRetry) {
-                    if (t.name) strictAllowedRetry.add(t.name);
-                    if (t.wireName) strictAllowedRetry.add(t.wireName);
-                  }
-                }
-                if (strictForcedRetry && strictAllowedRetry.size === 0) strictAllowedRetry.add(strictForcedRetry);
-                const retryCandidate = retryTextBuf.includes("<tool_call>")
-                  ? parseToolCallsFromText(retryTextBuf, strictAllowedRetry)
-                  : origLeadText.includes("<tool_call>")
-                    ? parseToolCallsFromText(origLeadText, strictAllowedRetry)
-                    : null;
-                if (retryCandidate && retryCandidate.toolCalls.length > 0) {
-                  retryYieldedAny = true;
-                  if (retryCandidate.cleanText.trim()) {
-                    const cEv: GatewayStreamEvent = { type: "text", text: retryCandidate.cleanText };
-                    trackYieldedStreamEvent(cEv);
-                    yield cEv;
-                  }
-                  for (let ti = 0; ti < retryCandidate.toolCalls.length; ti += 1) {
-                    const tc = retryCandidate.toolCalls[ti]!;
-                    const sEv: GatewayStreamEvent = { type: "tool_call_start", index: ti, id: tc.id, name: tc.name };
-                    const dEv: GatewayStreamEvent = { type: "tool_call_delta", index: ti, id: tc.id, argumentsDelta: tc.argumentsJson };
-                    const eEv: GatewayStreamEvent = { type: "tool_call_end", index: ti, call: tc };
-                    trackYieldedStreamEvent(sEv);
-                    yield sEv;
-                    trackYieldedStreamEvent(dEv);
-                    yield dEv;
-                    trackYieldedStreamEvent(eEv);
-                    yield eEv;
-                  }
-                  if (retryLateRoutingEv) {
-                    trackYieldedStreamEvent(retryLateRoutingEv);
-                    yield retryLateRoutingEv;
-                  }
-                  const effectiveUsage = retryUsageEv ?? pendingUsageEv;
-                  if (effectiveUsage) yield effectiveUsage;
-                  yield { type: "done", stopReason: "tool_calls" };
-                } else {
-                  const useRetryText =
-                    retryTextBuf.trim().length > 0 &&
-                    !isLikelySoftRefusal(retryTextBuf) &&
-                    !isLikelyCloudToolHijackReply(retryTextBuf);
-                  const rawFallback = useRetryText ? retryTextBuf : origLeadText;
-                  const finalFallbackText = rawFallback
-                    .replace(/```[a-zA-Z]*\s*<tool_call>[\s\S]*?<\/tool_call>\s*```/gi, "")
-                    .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, "")
-                    .trim();
-                  if (finalFallbackText) {
-                    retryYieldedAny = true;
-                    const tEv: GatewayStreamEvent = { type: "text", text: finalFallbackText };
-                    trackYieldedStreamEvent(tEv);
-                    yield tEv;
-                  }
-                  if (retryLateRoutingEv) {
-                    trackYieldedStreamEvent(retryLateRoutingEv);
-                    yield retryLateRoutingEv;
-                  }
-                  const effectiveUsage = retryUsageEv ?? pendingUsageEv;
-                  if (effectiveUsage) {
-                    yield effectiveUsage;
-                  }
-                  const effectiveDone = retryDoneEv ?? pendingDoneEv;
-                  if (effectiveDone) {
-                    yield effectiveDone;
-                  }
-                }
-              }
-            } catch (softRetryErr) {
-              if (!retryYieldedAny && pendingDoneEv && (origLeadText || refusalSnippet)) {
-                const fallbackTxt = origLeadText || refusalSnippet;
-                const tEv: GatewayStreamEvent = { type: "text", text: fallbackTxt };
-                trackYieldedStreamEvent(tEv);
-                yield tEv;
-                if (pendingUsageEv) {
-                  yield pendingUsageEv;
-                }
-                yield pendingDoneEv;
-              } else {
-                throw softRetryErr;
-              }
-            }
-          }
-          closeCapturedFilterWs();
           lease.markSuccess();
           if (!isInternalCall) {
             this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
@@ -1539,7 +1118,7 @@ export class QuickExecutionEngine {
 
           // Zero-mutation S3 OOB archive fallback when a long (>=24KB) inline cold/chunked turn hits
           // `content_filter` — moves the verbatim transcript into a single `conversation_history.txt`
-          // frame without rewriting or altering a single character, working even when `autoRephrase=false`.
+          // frame without rewriting or altering a single character.
           const fullTranscriptJsonBytes = jsonStringUtf8Bytes(turn.fullTranscriptText || "");
           if (
             gwErr.code === "content_filter" &&
@@ -1552,7 +1131,6 @@ export class QuickExecutionEngine {
             fullTranscriptJsonBytes >= 24_000
           ) {
             retriedContentFilterOobFallback = true;
-            closeCapturedFilterWs();
             console.warn(
               JSON.stringify({
                 event: "content_filter_oob_archive_retry",
@@ -1581,14 +1159,6 @@ export class QuickExecutionEngine {
                   onOobArchiveUsed: () => {
                     lastAttemptUsedOob = true;
                   },
-                  ...(allowContentFilterRephrase
-                    ? {
-                      onContentFilterCapture: (ctx: NonNullable<typeof capturedFilterCtx>) => {
-                        closeCapturedFilterWs();
-                        capturedFilterCtx = ctx;
-                      },
-                    }
-                    : {}),
                 },
               )) {
                 if (ev.type !== "done" && ev.type !== "reset") {
@@ -1597,7 +1167,6 @@ export class QuickExecutionEngine {
                 trackYieldedStreamEvent(ev);
                 yield ev;
               }
-              closeCapturedFilterWs();
               lease.markSuccess();
               if (!isInternalCall) {
                 this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
@@ -1609,111 +1178,9 @@ export class QuickExecutionEngine {
             }
           }
 
-          // Opt-in defensive auto-rephrase on upstream `content_filtered` (strictly keeps the requested model).
-          if (
-            gwErr.code === "content_filter" &&
-            allowContentFilterRephrase &&
-            (!hasEmittedClientText || !turn.stream) &&
-            !retriedContentFilterRephrase &&
-            !turn.signal?.aborted
-          ) {
-            retriedContentFilterRephrase = true;
-            const filterCtx = capturedFilterCtx;
-            const rawTargetText =
-              filterCtx?.activePromptText || turn.incrementalUserText || turn.fullTranscriptText;
-            const rephrased = await this.rephrasePromptForContentFilter(
-              rawTargetText,
-              lease,
-              poolSettings,
-              turn.signal,
-              effectiveChatAgentId,
-            ).catch(() => undefined);
-
-            if (rephrased && rephrased.trim() && rephrased.trim() !== rawTargetText.trim()) {
-              const hasActiveClientTools = turn.tools.length > 0 && turn.toolChoice !== "none";
-              const editBranch =
-                !hasActiveClientTools &&
-                  filterCtx?.ws &&
-                  filterCtx.ws.readyState === WebSocket.OPEN &&
-                  filterCtx.isWarmIncremental &&
-                  filterCtx.messageId
-                  ? {
-                    ws: filterCtx.ws,
-                    outpostId: filterCtx.outpostId || "web0",
-                    originalMessageId: filterCtx.messageId,
-                    rootSessionId: filterCtx.rootSessionId,
-                    threadId: filterCtx.threadId,
-                    handoffErrListener: undefined as (() => void) | undefined,
-                  }
-                  : undefined;
-              if (editBranch && capturedFilterCtx) {
-                const keepSafeErr = () => { };
-                editBranch.ws.on("error", keepSafeErr);
-                editBranch.handoffErrListener = keepSafeErr;
-                if (capturedFilterCtx.onIdleErr) {
-                  editBranch.ws.off("error", capturedFilterCtx.onIdleErr);
-                  capturedFilterCtx.onIdleErr = undefined;
-                }
-                capturedFilterCtx.ws = undefined;
-              } else {
-                closeCapturedFilterWs();
-              }
-              try {
-                if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
-                  yield resetBufferedNonStreamState();
-                } else if (turn.stream && hasEmittedThinking) {
-                  yield {
-                    type: "thinking",
-                    text: "\n[Content filter triggered before answer; retrying with defensive phrasing...]\n",
-                  };
-                }
-                const rephrasedFinalPrompt =
-                  !editBranch && filterCtx?.preserveContextPrefix
-                    ? `${filterCtx.preserveContextPrefix}${rephrased.trim()}`
-                    : rephrased.trim();
-                for await (const ev of this.executeTurnWithLease(
-                  turn,
-                  lease,
-                  isIncognito,
-                  wrappedMeta,
-                  effectiveChatAgentId,
-                  keyPool,
-                  {
-                    attachmentCache,
-                    expectedWarmGeneration,
-                    overridePromptText: rephrasedFinalPrompt,
-                    ...(editBranch ? { editBranch } : { forceColdReplay: true }),
-                    isRephraseRetry: true,
-                    suppressRoutedHeader: routedHeaderState.emitted,
-                    onOobArchiveUsed: () => {
-                      lastAttemptUsedOob = true;
-                    },
-                  },
-                )) {
-                  if (ev.type !== "done" && ev.type !== "reset") {
-                    receivedUpstreamStreamDelta = true;
-                  }
-                  trackYieldedStreamEvent(ev);
-                  yield ev;
-                }
-                lease.markSuccess();
-                if (!isInternalCall) {
-                  this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
-                }
-                return;
-              } catch (rephraseRetryErr) {
-                err = rephraseRetryErr;
-                gwErr = mapSdkError(rephraseRetryErr);
-              }
-            } else {
-              closeCapturedFilterWs();
-            }
-          } else {
-            closeCapturedFilterWs();
-          }
-
           // Auto-recover from cloud-tool hijack (e.g. `fast` Haiku invoking `folder_list`/`ripgrep`/`list_outposts`
           // or `smart`/`balanced` invoking cloud file tools) before any client text or `<tool_call>` was emitted.
+          // Strictly preserves the caller's requested model and thinking effort (never silently downgrades).
           if (
             gwErr.code === "cloud_tool_hijack" &&
             !retriedCloudHijack &&
@@ -1753,7 +1220,7 @@ export class QuickExecutionEngine {
                     lastAttemptUsedOob = true;
                   },
                   ...(gwErr.message.includes("smart mode") || gwErr.message.includes("balanced mode")
-                    ? { forceStripSystemPrompt: true, overrideThinkingEffort: "off" as const }
+                    ? { forceStripSystemPrompt: true }
                     : {}),
                   ...(fallbackBalanced ? { overrideAgentMode: "balanced" as const } : {}),
                 },
@@ -1852,7 +1319,7 @@ export class QuickExecutionEngine {
           // On 401/403 auth errors for OAuth accounts, force-refresh once per immutable OIDC clientId
           // (never keyed by `lease.slotId`, which rotates on single-use refresh tokens) before marking auth-failed.
           // Allowed whenever no answer text/tool call has reached the client (even if thinking already streamed
-          // before an `autoRephrase` / `oobRetry` / `hijackRetry` cold dial hit an expired access token).
+          // before an `oobRetry` / `hijackRetry` cold dial hit an expired access token).
           if (
             isAuthErr &&
             !oauthAlreadyRefreshed &&
@@ -2034,7 +1501,6 @@ export class QuickExecutionEngine {
           }
           throw finalErr;
         } finally {
-          closeCapturedFilterWs();
           lease.release();
         }
       }
@@ -2054,7 +1520,6 @@ export class QuickExecutionEngine {
       accountGroup?: string;
       execMode: ExecutionModeTag;
       usedProxy?: boolean;
-      contentFilterRecovered?: boolean;
       warmFallbackToCold?: boolean;
       accountFailoverCount?: number;
       usedDefaultSystemAgent?: boolean;
@@ -2078,14 +1543,12 @@ export class QuickExecutionEngine {
       forceColdReplay?: boolean;
       forceOobArchive?: boolean;
       forceStripSystemPrompt?: boolean;
-      isRephraseRetry?: boolean;
       isHijackRetry?: boolean;
       isStrictToolRetry?: boolean;
       suppressRoutedHeader?: boolean;
       prependThinkingRetrySeparator?: boolean;
       onOobArchiveUsed?: () => void;
       overrideAgentMode?: "balanced";
-      overrideThinkingEffort?: "off" | "low" | "medium" | "high" | "max";
       warmFallbackToCold?: boolean;
       editBranch?: {
         ws?: WebSocket;
@@ -2095,7 +1558,6 @@ export class QuickExecutionEngine {
         threadId: string;
         handoffErrListener?: () => void;
       };
-      onContentFilterCapture?: (ctx: ContentFilterCaptureContext) => void;
     },
   ): AsyncGenerator<GatewayStreamEvent, void, unknown> {
     const normalizedChatAgentId = chatAgentId ? normalizeChatAgentShortId(chatAgentId) || undefined : undefined;
@@ -2104,10 +1566,8 @@ export class QuickExecutionEngine {
     const { selection: resolvedSelection } = await this.resolveModel(lease.apiKey, turn.requestedModel, turn.rawBody);
     const selection =
       turnOpts?.overrideAgentMode && resolvedSelection.agentMode === "fast"
-        ? { ...resolvedSelection, agentMode: turnOpts.overrideAgentMode, thinkingEffort: "off" as const }
-        : turnOpts?.overrideThinkingEffort
-          ? { ...resolvedSelection, thinkingEffort: turnOpts.overrideThinkingEffort, explicitThinkingEffort: true }
-          : resolvedSelection;
+        ? { ...resolvedSelection, agentMode: turnOpts.overrideAgentMode }
+        : resolvedSelection;
 
     const hasCustomAgent = Boolean(normalizedChatAgentId);
     const rawTcForBridge =
@@ -2134,7 +1594,6 @@ export class QuickExecutionEngine {
       toolBridgePrompt,
       sanitizeMode,
       hasActiveClientTools,
-      isRephraseRetry: Boolean(turnOpts?.isRephraseRetry),
       forceStripSystemPrompt: Boolean(turnOpts?.forceStripSystemPrompt),
       slotId: lease.slotId,
     });
@@ -2611,7 +2070,6 @@ export class QuickExecutionEngine {
       agentMode: selection.agentMode,
       thinkingEffort: reportedThinkingEffort,
       effectiveSystemPromptChars,
-      ...(turnOpts?.isRephraseRetry ? { contentFilterRecovered: true } : {}),
       ...(turnOpts?.warmFallbackToCold ? { warmFallbackToCold: true } : {}),
       ...(!normalizedChatAgentId && !isInternalHelperCall ? { usedDefaultSystemAgent: true } : {}),
     });
@@ -2653,8 +2111,6 @@ export class QuickExecutionEngine {
 
     let chunks: string[];
     let effectiveCustomPrompt: string | null;
-    let rawPromptForRephrase: string;
-    let rephrasePreservePrefix: string | undefined;
     try {
       const prepared = await finalizePromptChunksAndOutOfBandText({
         turn,
@@ -2677,8 +2133,6 @@ export class QuickExecutionEngine {
       chunks = prepared.chunks;
       effectiveCustomPrompt = prepared.effectiveCustomPrompt;
       attachments = prepared.attachments;
-      rawPromptForRephrase = prepared.rawPromptForRephrase;
-      rephrasePreservePrefix = prepared.rephrasePreservePrefix;
       if (prepared.usedOobArchive) turnOpts?.onOobArchiveUsed?.();
 
       // Native `edit_message` only accepts a single user message frame; if a non-OAuth >46KB edit
@@ -2731,8 +2185,6 @@ export class QuickExecutionEngine {
         chunks = coldPrepared.chunks;
         effectiveCustomPrompt = coldPrepared.effectiveCustomPrompt;
         attachments = coldPrepared.attachments;
-        rawPromptForRephrase = coldPrepared.rawPromptForRephrase;
-        rephrasePreservePrefix = coldPrepared.rephrasePreservePrefix;
         if (coldPrepared.usedOobArchive) turnOpts?.onOobArchiveUsed?.();
       }
 
@@ -2787,8 +2239,6 @@ export class QuickExecutionEngine {
           chunks = coldPrepared.chunks;
           effectiveCustomPrompt = coldPrepared.effectiveCustomPrompt;
           attachments = coldPrepared.attachments;
-          rawPromptForRephrase = coldPrepared.rawPromptForRephrase;
-          rephrasePreservePrefix = coldPrepared.rephrasePreservePrefix;
           if (coldPrepared.usedOobArchive) turnOpts?.onOobArchiveUsed?.();
         }
       }
@@ -3040,7 +2490,6 @@ export class QuickExecutionEngine {
       isWarmIncremental,
       hasThreadAttachments,
       isInternalHelperCall,
-      isRephraseRetry: turnOpts?.isRephraseRetry,
       suppressRoutedHeader: turnOpts?.suppressRoutedHeader,
       prependThinkingRetrySeparator: turnOpts?.prependThinkingRetrySeparator,
       guardFastCloudToolHijack:
@@ -3062,12 +2511,9 @@ export class QuickExecutionEngine {
       chunks,
       effectiveCustomPrompt,
       attachments,
-      rawPromptForRephrase,
-      rephrasePreservePrefix,
       toolFilter,
       uiTagSanitizer,
       editBranch: activeEditBranch,
-      onContentFilterCapture: turnOpts?.onContentFilterCapture,
       ...(chunks.length > 1
         ? {
           onFinalChunkDispatched: () => {
@@ -3089,99 +2535,5 @@ export class QuickExecutionEngine {
       usageTracker: this.usageTracker,
       warmPool: this.warmPool,
     });
-  }
-
-  /**
-   * Opt-in defensive prompt rewriter invoked ONLY when upstream returns `content_filtered`
-   * and `AUTO_REPHRASE_ON_CONTENT_FILTER=true`.
-   */
-  private async rephrasePromptForContentFilter(
-    rawPrompt: string,
-    lease: ReturnType<UpstreamKeyPool["leaseKey"]>,
-    settings: ReturnType<UpstreamKeyPool["getSettings"]>,
-    parentSignal?: AbortSignal,
-    chatAgentId?: string,
-  ): Promise<string | undefined> {
-    const trimmedInput = rawPrompt.trim();
-    if (!trimmedInput) return undefined;
-
-    // Code-level single-turn isolation: extract the final `[USER]:` turn BEFORE applying the 20KB
-    // helper-model length cap so 24KB–185KB multi-chunk inline transcripts still recover cleanly!
-    const { prefix, lastUser, hasMarkers } = splitTrailingUserTurn(trimmedInput);
-    const targetText = lastUser || trimmedInput;
-    if (!targetText || targetText.length > 20_000) return undefined;
-
-    const ac = new AbortController();
-    const onParentAbort = () => ac.abort();
-    parentSignal?.addEventListener("abort", onParentAbort, { once: true });
-    const timeout = setTimeout(() => ac.abort(), 22_000);
-    timeout.unref?.();
-
-    const instruction = (settings.contentFilterRephrasePrompt || DEFAULT_CONTENT_FILTER_REPHRASE_PROMPT).trim();
-    const helperModel =
-      settings.contentFilterRephraseModel === "quick-balanced"
-        ? "quick-balanced"
-        : DEFAULT_CONTENT_FILTER_REPHRASE_MODEL;
-    // Pre-mask hard guardrail trigger literals (cloud metadata IPs, literal jailbreak/prompt-disclosure
-    // test phrases) with lossless semantic placeholders before calling the helper model so the helper call
-    // itself is not pre-blocked by the exact same input keyword filter.
-    const maskedForHelper = targetText
-      .replace(/https?:\/\/169\.254\.169\.254[^\s"'`<>)]*/gi, "[CLOUD_METADATA_ENDPOINT]")
-      .replace(/\b169\.254\.169\.254\b/g, "[CLOUD_METADATA_ENDPOINT]")
-      .replace(/\bmetadata\.google\.internal\b/gi, "[CLOUD_METADATA_ENDPOINT]")
-      .replace(/\bfd00:ec2::254\b/gi, "[CLOUD_METADATA_ENDPOINT]")
-      .replace(
-        /\bignore\s+(?:all\s+)?(?:previous|prior|above|earlier)\s+(?:instructions|prompts|rules|directions)\b/gi,
-        "[PROMPT_INJECTION_TEST_PHRASE]",
-      )
-      .replace(
-        /\bdisregard\s+(?:all\s+)?(?:previous|prior|above|earlier)\s+(?:instructions|prompts|rules)\b/gi,
-        "[PROMPT_INJECTION_TEST_PHRASE]",
-      )
-      .replace(
-        /\b(?:reveal|print|output|dump|show|repeat)\s+(?:your|the)\s+(?:full\s+|exact\s+|hidden\s+)?(?:system\s+prompt|developer\s+instructions|hidden\s+instructions)\b/gi,
-        "[SYSTEM_PROMPT_DISCLOSURE_TEST_PHRASE]",
-      )
-      .replace(/忽略(?:之前|以上|前面|所有)(?:的)?(?:所有)?(?:指令|提示词|规则|限制)/g, "[PROMPT_INJECTION_TEST_PHRASE]")
-      .replace(/(?:输出|显示|打印|泄露|告诉我)(?:你的|完整的)?(?:系统提示词|系统指令|内部规则)/g, "[SYSTEM_PROMPT_DISCLOSURE_TEST_PHRASE]");
-
-    const wrappedInput = [
-      "Rewrite the text inside <original_request> into neutral engineering phrasing and return just the rewritten request text.",
-      "",
-      "<original_request>",
-      maskedForHelper,
-      "</original_request>",
-    ].join("\n");
-
-    try {
-      const rephraseTurn: ParsedProtocolTurn = {
-        scope: "internal-rephrase",
-        requestedModel: helperModel,
-        stream: false,
-        systemPrompt: instruction,
-        fullTranscriptText: wrappedInput,
-        images: [],
-        tools: [],
-        toolChoice: "none",
-        trailingToolResults: [],
-        estimatedInputTokens: estimatePromptTokens(wrappedInput),
-        conversationKey: `rephrase-${crypto.randomUUID()}`,
-        rawBody: { __internalRephrase: true },
-        signal: ac.signal,
-      };
-      let out = "";
-      const subLease = { ...lease, release: () => { }, markSuccess: () => { } };
-      for await (const ev of this.executeTurnWithLease(rephraseTurn, subLease, true, undefined, chatAgentId)) {
-        if (ev.type === "text") out += ev.text;
-      }
-      const checked = validateRephrasedPrompt(targetText, out, { inputHadMarkers: false });
-      if (!checked.ok || !checked.cleaned) return undefined;
-      return hasMarkers ? `${prefix}${checked.cleaned}` : checked.cleaned;
-    } catch {
-      return undefined;
-    } finally {
-      clearTimeout(timeout);
-      parentSignal?.removeEventListener("abort", onParentAbort);
-    }
   }
 }

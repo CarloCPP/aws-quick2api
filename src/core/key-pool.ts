@@ -15,7 +15,7 @@ import { parseWebCurlOrCredential, serializeWebCredential } from "../aws-quick/w
 import { resolveKnownModelId } from "../services/model-catalog.js";
 import type { BotQuotaView, QuickPlanQuotaView } from "../services/quota-service.js";
 import { evictQuotaCachesForKey, FORCE_REFRESH_MIN_INTERVAL_MS } from "../services/quota-service.js";
-import { maskEmailAddress, normalizeBaseModelId, redactSecrets } from "../utils/hash.js";
+import { normalizeBaseModelId, redactSecrets } from "../utils/hash.js";
 import { maskProxyUrl, validateProxyUrl } from "../utils/proxy-agent.js";
 import { persistPoolConfigToEnvFile } from "./config.js";
 import {
@@ -186,9 +186,6 @@ export interface PoolRoutingSettings {
   customAgentPrompt?: string;
   sanitizeClientSystemPrompt: SanitizeClientSystemPromptMode;
   showRoutedModelInThinking: RoutedModelThinkingMode;
-  autoRephraseOnContentFilter: boolean;
-  contentFilterRephrasePrompt?: string;
-  contentFilterRephraseModel: string;
   chatAgentId?: string;
 }
 
@@ -299,9 +296,6 @@ export class UpstreamKeyPool {
   private customAgentPrompt?: string;
   private sanitizeClientSystemPrompt: SanitizeClientSystemPromptMode;
   private showRoutedModelInThinking: RoutedModelThinkingMode;
-  private autoRephraseOnContentFilter: boolean;
-  private contentFilterRephrasePrompt?: string;
-  private contentFilterRephraseModel: string;
   private chatAgentId?: string;
   private readonly rrIndexByGroup = new Map<string, number>();
   private readonly unsubscribeOAuthRotation: () => void;
@@ -333,9 +327,6 @@ export class UpstreamKeyPool {
     | "customAgentPrompt"
     | "sanitizeClientSystemPrompt"
     | "showRoutedModelInThinking"
-    | "autoRephraseOnContentFilter"
-    | "contentFilterRephrasePrompt"
-    | "contentFilterRephraseModel"
   >> & {
     maxInflightPerSlot?: number;
   }) {
@@ -350,10 +341,6 @@ export class UpstreamKeyPool {
     this.customAgentPrompt = config.customAgentPrompt?.trim() || undefined;
     this.sanitizeClientSystemPrompt = parseSanitizeClientSystemPromptMode(config.sanitizeClientSystemPrompt);
     this.showRoutedModelInThinking = parseRoutedModelThinkingMode(config.showRoutedModelInThinking);
-    this.autoRephraseOnContentFilter = config.autoRephraseOnContentFilter === true;
-    this.contentFilterRephrasePrompt = config.contentFilterRephrasePrompt?.trim() || undefined;
-    this.contentFilterRephraseModel =
-      config.contentFilterRephraseModel?.trim() === "quick-balanced" ? "quick-balanced" : "quick-fast";
     this.chatAgentId = (() => {
       try {
         return validateChatAgentId(config.chatAgentId);
@@ -385,10 +372,6 @@ export class UpstreamKeyPool {
       if (persistedState.showRoutedModelInThinking !== undefined) {
         this.showRoutedModelInThinking = parseRoutedModelThinkingMode(persistedState.showRoutedModelInThinking);
       }
-      this.autoRephraseOnContentFilter = persistedState.autoRephraseOnContentFilter;
-      this.contentFilterRephrasePrompt = persistedState.contentFilterRephrasePrompt.trim() || undefined;
-      this.contentFilterRephraseModel =
-        persistedState.contentFilterRephraseModel === "quick-balanced" ? "quick-balanced" : "quick-fast";
       this.chatAgentId = (() => {
         try {
           return validateChatAgentId(persistedState.chatAgentId);
@@ -545,6 +528,27 @@ export class UpstreamKeyPool {
         this.migratedFromEnvAt = new Date().toISOString();
         this.poolStateWriter.flushSync(this.buildPersistedState());
       }
+    }
+
+    // Automatically restore legacy v0.1.28 auto-masked email labels (e.g. `a***e@example.com`) back to full emails
+    // while leaving custom operator aliases (e.g. `quick-wb-8`) untouched.
+    let healedMaskedLabels = false;
+    for (const s of this.slots) {
+      const cur = (s.label || "").trim();
+      const realEmail = s.identity?.userEmail?.trim();
+      if (
+        cur &&
+        /^[^\s@]+\*\*\*[^\s@]*@[^\s@]+$/.test(cur) &&
+        realEmail &&
+        realEmail.includes("@") &&
+        !realEmail.includes("***")
+      ) {
+        s.label = realEmail;
+        healedMaskedLabels = true;
+      }
+    }
+    if (healedMaskedLabels) {
+      this.persist();
     }
 
     this.unsubscribeOAuthRotation = onOAuthRefreshTokenRotated((ev) => {
@@ -765,9 +769,16 @@ export class UpstreamKeyPool {
         createdAt: new Date().toISOString(),
       };
     }
+    const rawTrimmedLabel = label?.trim() || "";
+    const isLegacyMaskedEmailLabel = /^[^\s@]+\*\*\*[^\s@]*@[^\s@]+$/.test(rawTrimmedLabel);
+    const healedEmail = initialIdentity?.userEmail?.trim();
+    const effectiveLabel =
+      isLegacyMaskedEmailLabel && healedEmail && healedEmail.includes("@") && !healedEmail.includes("***")
+        ? healedEmail
+        : rawTrimmedLabel;
     const slot: InternalKeySlot = {
       slotId,
-      ...(label?.trim() ? { label: label.trim() } : {}),
+      ...(effectiveLabel ? { label: effectiveLabel } : {}),
       authType,
       addedAt: Date.now(),
       rawKey: trimmed,
@@ -879,9 +890,6 @@ export class UpstreamKeyPool {
       customAgentPrompt: this.customAgentPrompt ?? "",
       sanitizeClientSystemPrompt: this.sanitizeClientSystemPrompt,
       showRoutedModelInThinking: this.showRoutedModelInThinking,
-      autoRephraseOnContentFilter: this.autoRephraseOnContentFilter,
-      contentFilterRephrasePrompt: this.contentFilterRephrasePrompt ?? "",
-      contentFilterRephraseModel: this.contentFilterRephraseModel,
     };
   }
 
@@ -905,9 +913,6 @@ export class UpstreamKeyPool {
       ...(this.customAgentPrompt ? { customAgentPrompt: this.customAgentPrompt } : {}),
       sanitizeClientSystemPrompt: this.sanitizeClientSystemPrompt,
       showRoutedModelInThinking: this.showRoutedModelInThinking,
-      autoRephraseOnContentFilter: this.autoRephraseOnContentFilter,
-      ...(this.contentFilterRephrasePrompt ? { contentFilterRephrasePrompt: this.contentFilterRephrasePrompt } : {}),
-      contentFilterRephraseModel: this.contentFilterRephraseModel,
       ...(this.chatAgentId ? { chatAgentId: this.chatAgentId } : {})
     };
   }
@@ -938,15 +943,6 @@ export class UpstreamKeyPool {
     }
     if (patch.showRoutedModelInThinking !== undefined) {
       this.showRoutedModelInThinking = parseRoutedModelThinkingMode(patch.showRoutedModelInThinking);
-    }
-    if (typeof patch.autoRephraseOnContentFilter === "boolean") {
-      this.autoRephraseOnContentFilter = patch.autoRephraseOnContentFilter;
-    }
-    if (typeof patch.contentFilterRephrasePrompt === "string") {
-      this.contentFilterRephrasePrompt = patch.contentFilterRephrasePrompt.trim().slice(0, 4000) || undefined;
-    }
-    if (patch.contentFilterRephraseModel === "quick-fast" || patch.contentFilterRephraseModel === "quick-balanced") {
-      this.contentFilterRephraseModel = patch.contentFilterRephraseModel;
     }
     if (typeof patch.chatAgentId === "string") {
       this.chatAgentId = validateChatAgentId(patch.chatAgentId);
@@ -2203,7 +2199,7 @@ export class UpstreamKeyPool {
     const prevAgent = existingDirect?.chatAgentId || "";
     const prevGroup = existingDirect?.group || "";
     const autoWebLabel = webCred
-      ? ((webCred.email ? maskEmailAddress(webCred.email) : undefined) || `AWS #${webCred.accountId.slice(-4)}`)
+      ? (webCred.email?.trim() || `AWS #${webCred.accountId.slice(-4)}`)
       : undefined;
     const slot = this.upsertInternal(normalized, enabled, label || autoWebLabel);
     if (proxyUrl !== undefined) slot.proxyUrl = validProxy;

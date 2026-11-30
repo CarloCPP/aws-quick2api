@@ -649,7 +649,6 @@ async function main() {
         ...(proxy ? { QUICK_PROXY: proxy } : {}),
         AUTO_ENSURE_CODING_AGENT: "true",
         SANITIZE_CLIENT_SYSTEM_PROMPT: "false",
-        AUTO_REPHRASE_ON_CONTENT_FILTER: "false",
       }),
     });
     await new Promise((resolve) => gw.server.listen(0, "127.0.0.1", resolve));

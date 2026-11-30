@@ -29,13 +29,14 @@ export function parseRoutedModelThinkingMode(raw: unknown): RoutedModelThinkingM
   return "true";
 }
 
-export type SanitizeClientSystemPromptMode = "false" | "true" | "strip";
+export type SanitizeClientSystemPromptMode = "false" | "true" | "whitelist" | "strip";
 
 export function parseSanitizeClientSystemPromptMode(raw: unknown): SanitizeClientSystemPromptMode {
   if (raw === true) return "true";
   if (raw === false) return "false";
   const val = typeof raw === "string" ? raw.trim().toLowerCase() : "";
   if (val === "strip" || val === "drop") return "strip";
+  if (val === "whitelist" || val === "slim") return "whitelist";
   if (val === "true" || val === "1" || val === "yes" || val === "sanitize") return "true";
   return "false";
 }
@@ -198,16 +199,10 @@ export interface GatewayConfig {
   autoEnsureCodingAgent?: boolean;
   /** Optional default instructions template used when auto-creating custom agents (`CUSTOM_AGENT_PROMPT`). */
   customAgentPrompt?: string;
-  /** Optional client `systemPrompt` handling (`SANITIZE_CLIENT_SYSTEM_PROMPT`, default `"false"`): `"false"` = verbatim passthrough on plain chat + minimal conflicting CLI/IDE identity removal on tool turns, `"true"` = soften IDE anti-bypass wrappers & fold high-risk skill descriptions while preserving rules, `"strip"` = drop client system prompt keeping only tool schemas & JSON constraints. */
+  /** Optional client `systemPrompt` handling (`SANITIZE_CLIENT_SYSTEM_PROMPT`, default `"false"`): `"false"` = verbatim passthrough on plain chat + minimal conflicting CLI/IDE identity removal on tool turns, `"true"` = soften IDE anti-bypass wrappers & fold high-risk skill descriptions while preserving rules, `"whitelist"` = extract ONLY workspace env (`cwd`/platform) + user project rules (`CLAUDE.md`/`AGENTS.md`/`.cursor/rules`) + `ToolSearch` index from heavy coding IDE/CLI wrappers while keeping custom business API prompts intact, `"strip"` = drop client system prompt keeping only tool schemas & JSON constraints. */
   sanitizeClientSystemPrompt?: SanitizeClientSystemPromptMode;
   /** Emit routed model & thinking effort header in thinking/reasoning block (`SHOW_ROUTED_MODEL_IN_THINKING`, default `"true"`: `"true"` | `"always"` | `"false"`). */
   showRoutedModelInThinking?: RoutedModelThinkingMode;
-  /** Optional: automatically rephrase the latest user prompt into defensive engineering wording on upstream `content_filtered` and retry on the SAME requested model (`AUTO_REPHRASE_ON_CONTENT_FILTER`, default false). */
-  autoRephraseOnContentFilter?: boolean;
-  /** Optional custom instruction template used when auto-rephrasing after `content_filtered` (`CONTENT_FILTER_REPHRASE_PROMPT`). */
-  contentFilterRephrasePrompt?: string;
-  /** Optional helper model used strictly for short prompt rephrasing (`CONTENT_FILTER_REPHRASE_MODEL`, default `quick-fast`). Never replaces the user's answering model. */
-  contentFilterRephraseModel?: string;
   /** Optional per-credential AWS Quick custom agent IDs keyed by slotId (`KEY_CHAT_AGENT_IDS`). */
   keyChatAgentIds?: Record<string, string>;
   /** Optional per-credential import timestamps (epoch ms) keyed by slotId (`KEY_ADDED_AT`). */
