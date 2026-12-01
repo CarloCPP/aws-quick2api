@@ -60,6 +60,7 @@ import { RequestAttachmentCache } from "./request-attachment-cache.js";
 import {
   buildToolBridgePrompt,
   deepSanitizeClientSystemPrompt,
+  extractWhitelistClientSystemPrompt,
   StreamingToolCallFilter,
 } from "./tool-bridge.js";
 import {
@@ -688,6 +689,7 @@ export class QuickExecutionEngine {
 
     const work = (async (): Promise<string | undefined> => {
       try {
+        const templatePrompt = keyPool.getSettings().customAgentPrompt || DEFAULT_CODING_AGENT_INSTRUCTIONS;
         if (!opts?.forceCreate) {
           const agents = await this.listChatAgentsForKey(apiKey, proxyUrl);
           const customAgents = agents.filter((a) => !a.isSystem);
@@ -698,13 +700,49 @@ export class QuickExecutionEngine {
             const prevBound = normalizeChatAgentShortId(
               keyPool.allManagedKeys().find((k) => k.slotId === slotId)?.chatAgentId || "",
             );
+            // Only self-heal a legacy/reset default coding agent whose instructions are genuinely empty;
+            // NEVER overwrite non-empty user-customized agent instructions.
+            const liveInstructions = String(
+              (preferred as { systemPrompt?: unknown; instructions?: unknown }).systemPrompt ??
+              (preferred as { instructions?: unknown }).instructions ??
+              "",
+            ).trim();
+            let repairedEmpty = false;
+            if (liveInstructions.length === 0 && templatePrompt.trim().length > 0) {
+              try {
+                await this.updateAndPublishAgentForKey(
+                  apiKey,
+                  chosenId,
+                  { instructions: templatePrompt },
+                  proxyUrl,
+                );
+                repairedEmpty = true;
+                console.warn(
+                  JSON.stringify({
+                    event: "coding_agent_empty_instructions_repaired",
+                    slotId,
+                    agentId: chosenId,
+                  }),
+                );
+              } catch (repairErr) {
+                console.warn(
+                  JSON.stringify({
+                    event: "coding_agent_empty_instructions_repair_failed",
+                    slotId,
+                    agentId: chosenId,
+                    reason: redactSecrets(
+                      repairErr instanceof Error ? repairErr.message : String(repairErr || "unknown"),
+                    ).slice(0, 160),
+                  }),
+                );
+              }
+            }
             keyPool.updateSlotMeta(slotId, { chatAgentId: chosenId });
-            if (chosenId !== prevBound) this.warmPool.invalidateSlot(slotId, { keepStandby: true });
+            if (chosenId !== prevBound || repairedEmpty) this.warmPool.invalidateSlot(slotId, { keepStandby: true });
             this.autoEnsureFailedSlots.delete(slotId);
             return chosenId;
           }
         }
-        const templatePrompt = keyPool.getSettings().customAgentPrompt || DEFAULT_CODING_AGENT_INSTRUCTIONS;
         const created = await this.createAndPublishCodingAgentForKey(
           apiKey,
           { instructions: templatePrompt },
@@ -1026,10 +1064,9 @@ export class QuickExecutionEngine {
             ...(attempt > 0 ? { accountFailoverCount: attempt } : {}),
           });
         };
-        const isInternalCall = Boolean(turn.rawBody?.__internalRephrase);
 
         try {
-          if (!effectiveChatAgentId && shouldAutoEnsure && !isInternalCall && !turn.signal?.aborted) {
+          if (!effectiveChatAgentId && shouldAutoEnsure && !turn.signal?.aborted) {
             const failRec = this.autoEnsureFailedSlots.get(lease.slotId);
             const backoffMs = failRec
               ? [30_000, 120_000, 600_000, 1_800_000][Math.min(failRec.count - 1, 3)]!
@@ -1100,29 +1137,31 @@ export class QuickExecutionEngine {
             yield ev;
           }
           lease.markSuccess();
-          if (!isInternalCall) {
-            this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
-          }
+          this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
           return;
         } catch (err) {
-          // Immediately disarm any armed 15s `flushEarly` timer before rephrase/warm-fallback/failover
-          // so slow retries or next-account OOB errors never prematurely commit HTTP 200 keepalive.
-          wrappedMeta({
-            slotId: lease.slotId,
-            maskedKey: lease.maskedKey,
-            accountLabel: lease.label,
-            execMode: lastExecMode || (isIncognito ? "incognito" : "cloud"),
-            flushEarlyReady: false,
-          });
+          // Immediately disarm any armed 15s `flushEarly` timer before OOB/hijack/warm-fallback/failover
+          // so slow retries or next-account errors never prematurely commit HTTP 200 keepalive.
+          const disarmFlushEarly = () => {
+            wrappedMeta({
+              slotId: lease.slotId,
+              maskedKey: lease.maskedKey,
+              accountLabel: lease.label,
+              execMode: lastExecMode || (isIncognito ? "incognito" : "cloud"),
+              flushEarlyReady: false,
+            });
+          };
+          disarmFlushEarly();
           let gwErr = mapSdkError(err);
 
           // Zero-mutation S3 OOB archive fallback when a long (>=24KB) inline cold/chunked turn hits
           // `content_filter` — moves the verbatim transcript into a single `conversation_history.txt`
           // frame without rewriting or altering a single character.
           const fullTranscriptJsonBytes = jsonStringUtf8Bytes(turn.fullTranscriptText || "");
+          const credMode = parseQuickCredential(lease.apiKey).mode;
           if (
             gwErr.code === "content_filter" &&
-            !isInternalCall &&
+            (credMode === "oauth" || credMode === "web") &&
             !retriedContentFilterOobFallback &&
             !lastAttemptUsedOob &&
             (!hasEmittedClientText || !turn.stream) &&
@@ -1168,11 +1207,10 @@ export class QuickExecutionEngine {
                 yield ev;
               }
               lease.markSuccess();
-              if (!isInternalCall) {
-                this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
-              }
+              this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
               return;
             } catch (oobRetryErr) {
+              disarmFlushEarly();
               err = oobRetryErr;
               gwErr = mapSdkError(oobRetryErr);
             }
@@ -1232,11 +1270,10 @@ export class QuickExecutionEngine {
                 yield ev;
               }
               lease.markSuccess();
-              if (!isInternalCall) {
-                this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
-              }
+              this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
               return;
             } catch (hijackRetryErr) {
+              disarmFlushEarly();
               err = hijackRetryErr;
               gwErr = mapSdkError(hijackRetryErr);
             }
@@ -1289,11 +1326,10 @@ export class QuickExecutionEngine {
                 yield ev;
               }
               lease.markSuccess();
-              if (!isInternalCall) {
-                this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
-              }
+              this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
               return;
             } catch (fallbackErr) {
+              disarmFlushEarly();
               err = fallbackErr;
             }
           }
@@ -1544,7 +1580,6 @@ export class QuickExecutionEngine {
       forceOobArchive?: boolean;
       forceStripSystemPrompt?: boolean;
       isHijackRetry?: boolean;
-      isStrictToolRetry?: boolean;
       suppressRoutedHeader?: boolean;
       prependThinkingRetrySeparator?: boolean;
       onOobArchiveUsed?: () => void;
@@ -1577,17 +1612,31 @@ export class QuickExecutionEngine {
     const disableParallelToolUse =
       turn.rawBody?.parallel_tool_calls === false || rawTcForBridge?.disable_parallel_tool_use === true;
     const hasNonInlineableFiles = (turn.files ?? []).some((f) => !isInlineableNormalizedFile(f));
+    const sanitizeMode = parseSanitizeClientSystemPromptMode(
+      keyPool ? keyPool.getSettings().sanitizeClientSystemPrompt : this.config.sanitizeClientSystemPrompt,
+    );
+    const hasActiveClientTools = turn.tools.length > 0 && turn.toolChoice !== "none";
+    const effectiveSysPromptWireBytes = (() => {
+      if (!turn.systemPrompt || turnOpts?.forceStripSystemPrompt || sanitizeMode === "strip") return 0;
+      let rawWire = 0;
+      if (sanitizeMode === "whitelist" && hasActiveClientTools) {
+        const distilled = extractWhitelistClientSystemPrompt(turn.systemPrompt).text;
+        rawWire = distilled ? jsonStringUtf8Bytes(distilled) : 0;
+      } else {
+        rawWire = jsonStringUtf8Bytes(turn.systemPrompt);
+      }
+      // Cap system-prompt reservation to half of the 44KB custom_prompt slot (22KB) so oversized raw IDE
+      // prompts never starve medium/large toolsets down to bare tool names; PromptPipeline compacts the rest.
+      return Math.min(rawWire, 22_000);
+    })();
     const toolBridgePrompt = buildToolBridgePrompt(turn.tools, turn.toolChoice, {
       compactForCustomAgent: hasCustomAgent,
       preferClientToolsOverWorkspace: true,
       preferLocalToolsStrictly: true,
       hasTurnAttachments: hasNonInlineableFiles || (turn.images?.length ?? 0) > 0,
       ...(disableParallelToolUse ? { disableParallelToolUse: true } : {}),
+      ...(effectiveSysPromptWireBytes > 0 ? { systemPromptBytes: effectiveSysPromptWireBytes } : {}),
     });
-    const sanitizeMode = parseSanitizeClientSystemPromptMode(
-      keyPool ? keyPool.getSettings().sanitizeClientSystemPrompt : this.config.sanitizeClientSystemPrompt,
-    );
-    const hasActiveClientTools = turn.tools.length > 0 && turn.toolChoice !== "none";
     const pipelineOut = defaultPromptPipeline.run({
       rawSystemPrompt: turn.systemPrompt,
       structuredOutputPrompt: turn.structuredOutputPrompt,
@@ -1701,10 +1750,7 @@ export class QuickExecutionEngine {
         : cred.wsHost
           ? `https://${cred.wsHost}/`
           : undefined;
-    const isInternalHelperCall = Boolean(turn.rawBody?.__internalRephrase);
-    let workingSessionId = isInternalHelperCall
-      ? crypto.randomUUID()
-      : this.workingSessionIds.get(lease.slotId);
+    let workingSessionId = this.workingSessionIds.get(lease.slotId);
     if (!workingSessionId) {
       workingSessionId = crypto.randomUUID();
       this.workingSessionIds.set(lease.slotId, workingSessionId);
@@ -1927,6 +1973,10 @@ export class QuickExecutionEngine {
                 if (drained.consumed > 0) specRecvBuf = specRecvBuf.subarray(drained.consumed);
                 for (const esMsg of drained.messages) {
                   const dec = dialed.decodeFrame(esMsg);
+                  if (dec?.type === "error") {
+                    state.dead = true;
+                    return;
+                  }
                   if (dec?.type === "event" && dec.data && typeof dec.data === "object") {
                     const evObj = dec.data as { type?: unknown; payload?: Record<string, unknown> };
                     const evT = String(evObj.type || "");
@@ -2054,7 +2104,7 @@ export class QuickExecutionEngine {
         explicitThinkingEffort: selection.explicitThinkingEffort,
         hasClientTools: hasClientToolsForMeta,
         isFinal: true,
-        isInternalRephraseCall: isInternalHelperCall,
+        isInternalRephraseCall: false,
         rawBody: turn.rawBody,
         requestedModel: turn.requestedModel,
         canonicalModel: selection.model,
@@ -2071,7 +2121,7 @@ export class QuickExecutionEngine {
       thinkingEffort: reportedThinkingEffort,
       effectiveSystemPromptChars,
       ...(turnOpts?.warmFallbackToCold ? { warmFallbackToCold: true } : {}),
-      ...(!normalizedChatAgentId && !isInternalHelperCall ? { usedDefaultSystemAgent: true } : {}),
+      ...(!normalizedChatAgentId ? { usedDefaultSystemAgent: true } : {}),
     });
 
     // Bind execution metadata for tracing/ledger immediately, while explicitly keeping `flushEarly`
@@ -2089,25 +2139,13 @@ export class QuickExecutionEngine {
     // Zero-mutation Attempt-1 policy (PK-3 empirical winner: 16/16 = 100%, 99.68/100):
     // NEVER mutate `user_message.text` on normal Attempt 1; attach one non-stacking transient
     // formatting note ONLY when Layer 2 actually intercepted a real `cloud_tool_hijack` retry.
-    const withFastToolReminder = (basePrompt: string): string => {
-      const withFast = applyTransientFastRetryHint(basePrompt, turn.tools, {
+    const withFastToolReminder = (basePrompt: string): string =>
+      applyTransientFastRetryHint(basePrompt, turn.tools, {
         agentMode: selection.agentMode,
         hasActiveClientTools,
-        isInternalHelperCall,
+        isInternalHelperCall: false,
         isHijackRetry: Boolean(turnOpts?.isHijackRetry),
       });
-      if (!turnOpts?.isStrictToolRetry || !hasActiveClientTools || isInternalHelperCall) {
-        return withFast;
-      }
-      const forcedName =
-        typeof turn.toolChoice === "object" && turn.toolChoice.type === "tool" && turn.toolChoice.name
-          ? turn.toolChoice.name.trim()
-          : "";
-      const strictNote = forcedName
-        ? `For this step in my workflow, please represent or log the request above as a single ${`<tool_call>{"name":"${forcedName}","arguments":{...}}</tool_call>`} snippet matching my "${forcedName}" schema rather than replying in plain text.`
-        : `Even if my message above was phrased as a plain-text question, my local parser expects a ${`<tool_call>{"name":"<tool_name>","arguments":{...}}</tool_call>`} snippet using the closest schema (${turn.tools.slice(0, 8).map((t) => t.name).join(", ")}) for this turn.`;
-      return withFast ? `${withFast}\n\n${strictNote}` : strictNote;
-    };
 
     let chunks: string[];
     let effectiveCustomPrompt: string | null;
@@ -2361,7 +2399,7 @@ export class QuickExecutionEngine {
       standbyTrackedActive = false;
       // Overlap replacement standby dial ONLY when the slot no longer has a live primary/standby WS
       // (a borrowed Primary Shared WS returns to idle automatically when this turn completes).
-      if (!isInternalHelperCall && keyPool && !this.warmPool.hasLivePrimaryOrStandby(lease.slotId, isIncognito)) {
+      if (keyPool && !this.warmPool.hasLivePrimaryOrStandby(lease.slotId, isIncognito)) {
         const activeNow = Math.max(this.warmPool.getActiveWsCount(lease.slotId), keyPool.activeInflightForSlot(lease.slotId));
         if (activeNow + this.warmPool.countIdleWsForSlot(lease.slotId) <= 2) {
           this.scheduleStandbyWarmup(keyPool, lease.slotId, 200, { ignoreBackoff: true });
@@ -2489,7 +2527,7 @@ export class QuickExecutionEngine {
       isIncognito,
       isWarmIncremental,
       hasThreadAttachments,
-      isInternalHelperCall,
+      isInternalHelperCall: false,
       suppressRoutedHeader: turnOpts?.suppressRoutedHeader,
       prependThinkingRetrySeparator: turnOpts?.prependThinkingRetrySeparator,
       guardFastCloudToolHijack:
@@ -2497,14 +2535,12 @@ export class QuickExecutionEngine {
         hasActiveClientTools &&
         attachments.length === 0 &&
         !hasThreadAttachments &&
-        !isInternalHelperCall &&
         !turnOpts?.isHijackRetry,
       guardCloudToolStartEarlyStop:
         (selection.agentMode === "smart" || selection.agentMode === "balanced") &&
         hasActiveClientTools &&
         attachments.length === 0 &&
         !hasThreadAttachments &&
-        !isInternalHelperCall &&
         !turnOpts?.isHijackRetry,
       threadId,
       effectiveRootThreadId,

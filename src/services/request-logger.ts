@@ -228,6 +228,16 @@ export class RequestTraceLogger {
     }
   }
 
+  resetTraceProgress(traceId: string | null): void {
+    if (!traceId) return;
+    const rec = this.records.get(traceId);
+    if (!rec) return;
+    rec.outputChars = 0;
+    rec.hasThinking = false;
+    rec.emittedToolCallsCount = 0;
+    rec.ttftMs = null;
+  }
+
   /** Counts only; the text itself is discarded immediately. */
   recordThinkingDelta(traceId: string | null, text: string): void {
     if (!traceId || !text) return;

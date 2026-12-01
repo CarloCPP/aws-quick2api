@@ -33,9 +33,20 @@ export function classifyUpstreamError(finalErr: GatewayError): {
     finalErr.status === 529 ||
     finalErr.code === "overloaded" ||
     /service\s+is\s+busy|temporarily\s+unavailable|model\s+(?:is\s+)?overloaded|overloaded_error|server\s+is\s+overloaded|too\s+busy|capacity\s+(?:exceeded|unavailable)/i.test(lower);
+  const isExplicitThrottleOrAuthText =
+    /throttl|rate.?limit|too many requests|quota.?exceeded|usage.?limit|expired.?token|invalid_grant|unauthorized/i.test(lower);
+  const isClientOrFilterErr =
+    finalErr.status === 400 &&
+    (finalErr.code === "content_filter" ||
+      finalErr.code === "content_filtered" ||
+      (finalErr.code === "invalid_request_error" && !isExplicitThrottleOrAuthText) ||
+      finalErr.code === "invalid_image" ||
+      finalErr.code === "invalid_image_url" ||
+      finalErr.code === "ssrf_blocked");
   // Check explicit quota exhaustion BEFORE generic HTTP 429 so `QuotaExceededException`, `monthly limit exceeded`,
   // and 429 responses carrying explicit quota text trip quota circuit-breaking instead of 3s transient backoff.
   const isQuotaErr =
+    !isClientOrFilterErr &&
     !isPayloadOrContextSizeErr &&
     !isConnLimitErr &&
     !isExplicitProxyOrNetErr &&
@@ -44,6 +55,7 @@ export function classifyUpstreamError(finalErr: GatewayError): {
       finalErr.status === 402 ||
       /usage.?limit|credits?.?(?:exhausted|insufficient|exceeded)|insufficient.?(?:quota|credits?|balance)|quota.?exceeded|exceeded\s+(?:your\s+)?(?:current\s+)?quota|quota\s+(?:has\s+been\s+)?(?:exhausted|exceeded|insufficient)|monthly\s+limit\s+exceeded|reached (?:your|its) (?:usage|session|monthly) limit/i.test(lower));
   const isRateLimitErr =
+    !isClientOrFilterErr &&
     !isExplicitProxyOrNetErr &&
     !isExplicitOverloadErr &&
     !isQuotaErr &&
@@ -51,6 +63,7 @@ export function classifyUpstreamError(finalErr: GatewayError): {
       finalErr.status === 429 ||
       /unexpected server response:\s*429|rate.?limit|too many requests|toomanyrequestsexception|throttl/i.test(lower));
   const isAuthErr =
+    !isClientOrFilterErr &&
     !isExplicitProxyOrNetErr &&
     !isExplicitOverloadErr &&
     !isRateLimitErr &&
@@ -61,6 +74,7 @@ export function classifyUpstreamError(finalErr: GatewayError): {
       finalErr.status === 403 ||
       /unexpected server response:\s*(?:401|403)|oidc refresh_token failed \((?:401|403)\)|unauthorized|invalid.?grant|invalid.?client|unauthorized.?client|expired.?token|invalid refresh token|(?:token|oauth|cookie|credential).?expired|access.?denied|authentication|oauth token refresh failed|session cookie/i.test(lower));
   const isProxyOrConnErr =
+    !isClientOrFilterErr &&
     !isPayloadOrContextSizeErr &&
     (isExplicitProxyOrNetErr ||
       isExplicitOverloadErr ||

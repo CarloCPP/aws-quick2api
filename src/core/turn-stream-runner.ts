@@ -449,14 +449,19 @@ export async function* runTurnStream(
     );
   };
 
-  const abortPseudo200ContentFilter = () => {
+  const abortPseudo200ContentFilter = (allowParkWs = true) => {
     clearAllStreamTimers();
     ended = true;
     contentFilterPrefixBuf = "";
     pendingRoutedThinking = null;
     const gatewayErr = buildContentFilterError("BUILT_IN automated check");
     push({ type: "__error", error: gatewayErr });
-    if (warmPool.isPrimarySharedWs(slotId, ws) && ws.readyState === WebSocket.OPEN && warmPool.releaseUntouchedWs(slotId, ws)) {
+    if (
+      allowParkWs &&
+      warmPool.isPrimarySharedWs(slotId, ws) &&
+      ws.readyState === WebSocket.OPEN &&
+      warmPool.releaseUntouchedWs(slotId, ws)
+    ) {
       wsParked = true;
     } else {
       safeCloseWs();
@@ -728,7 +733,7 @@ export async function* runTurnStream(
     }
     if (contentFilterPrefixBuf) {
       if (!hasEmittedToolCall && isPseudo200ContentFilterText(contentFilterPrefixBuf)) {
-        abortPseudo200ContentFilter();
+        abortPseudo200ContentFilter(allowParkWs);
         return;
       }
       contentFilterPrefixChecked = true;
@@ -905,11 +910,13 @@ export async function* runTurnStream(
 
   let intermediateChunkChars = 0;
   let intermediateChunkCloudToolUsed = false;
+  let intermediateChunkTextBuf = "";
 
   const sendChunkMessage = (idx: number) => {
     if (ws.readyState !== WebSocket.OPEN || ended) return;
     const isFinal = idx >= totalChunks - 1;
     awaitingChunkAck = !isFinal;
+    intermediateChunkTextBuf = "";
     const chunkText =
       totalChunks === 1
         ? chunks[idx]!
@@ -919,6 +926,7 @@ export async function* runTurnStream(
     const msgId = `msg-${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
     if (isFinal) {
       lastSentMessageId = msgId;
+      cumulativeNoOutputStartedAt = 0;
       onFinalChunkDispatched?.();
     }
     touchIdleTimer();
@@ -1124,6 +1132,18 @@ export async function* runTurnStream(
   };
   const advanceIntermediateChunk = (forChunkIdx: number) => {
     if (!awaitingChunkAck || advancingChunk || ended || activeChunkIndex !== forChunkIdx || activeChunkIndex >= totalChunks - 1) return;
+    if (intermediateChunkTextBuf) {
+      const chunkReply = intermediateChunkTextBuf;
+      intermediateChunkTextBuf = "";
+      if (isPseudo200UsageLimitText(chunkReply)) {
+        abortPseudo200QuotaLimit();
+        return;
+      }
+      if (isPseudo200ContentFilterText(chunkReply)) {
+        abortPseudo200ContentFilter(false);
+        return;
+      }
+    }
     awaitingChunkAck = false;
     clearPostUsageTimer();
     advancingChunk = true;
@@ -1251,6 +1271,16 @@ export async function* runTurnStream(
       if (activeChunkIndex < totalChunks - 1) {
         const curIdx = activeChunkIndex;
         if (evType === "message_complete") {
+          const chunkReply = intermediateChunkTextBuf;
+          intermediateChunkTextBuf = "";
+          if (chunkReply && isPseudo200UsageLimitText(chunkReply)) {
+            abortPseudo200QuotaLimit();
+            return;
+          }
+          if (chunkReply && isPseudo200ContentFilterText(chunkReply)) {
+            abortPseudo200ContentFilter(false);
+            return;
+          }
           advanceIntermediateChunk(curIdx);
           continue;
         } else if (evType === "stream_ended" || evType === "turn_aborted" || evType === "session_end") {
@@ -1265,7 +1295,11 @@ export async function* runTurnStream(
           touchIdleTimer();
           if (checkCumulativeNoOutputCap()) return;
           if (evType === "text_delta") {
-            intermediateChunkChars += String(payload.delta || "").trim().length;
+            const deltaText = String(payload.delta || "");
+            intermediateChunkChars += deltaText.trim().length;
+            if (deltaText && intermediateChunkTextBuf.length < 512) {
+              intermediateChunkTextBuf += deltaText.slice(0, 512 - intermediateChunkTextBuf.length);
+            }
           } else if (evType === "tool_start" || evType === "tool_result") {
             intermediateChunkCloudToolUsed = true;
           }
@@ -1524,7 +1558,7 @@ export async function* runTurnStream(
         finalizeTurn(String(ev.thread_id || threadId), evType === "message_complete");
         return;
       } else if (evType === "turn_aborted" || evType === "session_end") {
-        if (hasEmittedText || sawRealThinking || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0) {
+        if (hasEmittedText || hasEmittedToolCall || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0) {
           finalizeTurn(String(ev.thread_id || threadId), false);
         } else {
           clearAllStreamTimers();
@@ -1739,11 +1773,13 @@ export async function* runTurnStream(
       onWsOpen = null;
     }
     ws.off("pong", onWsPong);
-    if (!wsParked && !deferredGraceClose) {
+    if (!deferredGraceClose) {
       ws.off("message", onWsMessage);
       ws.off("error", onWsError);
       ws.off("close", onWsClose);
-      safeCloseWs();
+      if (!wsParked) {
+        safeCloseWs();
+      }
     }
   }
 }

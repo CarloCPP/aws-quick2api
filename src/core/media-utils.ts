@@ -746,7 +746,11 @@ export function mapAttachmentUploadError(
     return new GatewayError(`${contextLabel}: ${reason}`, 429, "rate_limit_exceeded");
   }
   if (!isOidcRefresh && (upstreamStatus === 401 || upstreamStatus === 403)) {
-    return new GatewayError(`${contextLabel}: ${reason}`, upstreamStatus, "upstream_auth_error");
+    const gwErr = new GatewayError(`${contextLabel}: ${reason}`, upstreamStatus, "upstream_auth_error");
+    if ((err as { oauthAlreadyRefreshed?: boolean })?.oauthAlreadyRefreshed) {
+      (gwErr as GatewayError & { oauthAlreadyRefreshed?: boolean }).oauthAlreadyRefreshed = true;
+    }
+    return gwErr;
   }
   if (!isOidcRefresh && upstreamStatus >= 400 && upstreamStatus < 500) {
     return new GatewayError(`${contextLabel}: ${reason}`, upstreamStatus, "invalid_request_error");

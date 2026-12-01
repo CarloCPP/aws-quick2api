@@ -1694,8 +1694,8 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     const { clientIpOf } = await import("../src/web/admin-auth.js");
     const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
 
-    // 1. P0-01: package.json & update-checker report 0.1.29
-    assert.equal(readPackageVersion(), "0.1.29");
+    // 1. P0-01: package.json & update-checker report 0.1.30
+    assert.equal(readPackageVersion(), "0.1.30");
 
     // 2. P1-11: redactSecrets covers semicolon Web cookies, single-token proxies, OIDC refresh tokens & email masking
     const redactedWeb = redactSecrets(
@@ -2765,13 +2765,13 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
           capturedCustomPrompts.push(String(inner.payload?.custom_prompt || ""));
           const tid = String(inner.payload?.thread_id || "th-hs");
           sendCloudOut(ws, { type: "message_start", thread_id: tid, payload: { role: "assistant" } });
-          sendCloudOut(ws, { type: "text_delta", thread_id: tid, payload: { text: "OK" } });
+          sendCloudOut(ws, { type: "text_delta", thread_id: tid, payload: { delta: "OK" } });
           sendCloudOut(ws, {
             type: "turn_usage",
             thread_id: tid,
             payload: { input_tokens: 10, output_tokens: 2, total_tokens: 12, model: "us.anthropic.claude-sonnet-5-5" },
           });
-          sendCloudOut(ws, { type: "turn_complete", thread_id: tid, payload: {} });
+          sendCloudOut(ws, { type: "message_complete", thread_id: tid, payload: {} });
         });
       });
     });
@@ -2908,6 +2908,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
           client.terminate();
         } catch { }
       }
+      gw.server.closeAllConnections?.();
       await gw.close();
       await new Promise<void>((resolve) => wss.close(() => mockUpstream.close(() => resolve())));
       rmSync(tmpDir, { recursive: true, force: true });

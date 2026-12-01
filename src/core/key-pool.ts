@@ -261,8 +261,25 @@ function getRemainingPercentForPool(quota: QuickPlanQuotaView | undefined, pool:
 }
 
 export const DEFAULT_MAX_INFLIGHT_PER_SLOT = 4;
+export const DEFAULT_RATE_LIMIT_COOLDOWN_MAX_MS = 300_000;
 export const DEFAULT_CONN_LIMIT_COOLDOWN_MS = 2_500;
 export const DEFAULT_CONCURRENCY_WAIT_MS = 4_000;
+
+function normalizeRealEmailForMatch(raw?: string): string | undefined {
+  const v = String(raw || "").trim().toLowerCase();
+  if (!v || v.includes("*") || /\s/.test(v)) return undefined;
+  const at = v.indexOf("@");
+  if (at <= 0 || at !== v.lastIndexOf("@")) return undefined;
+  const domain = v.slice(at + 1);
+  if (!domain || !domain.includes(".") || domain.startsWith(".") || domain.endsWith(".")) return undefined;
+  return v;
+}
+
+function normalizeAccountIdForMatch(raw?: string): string | undefined {
+  const v = String(raw || "").trim();
+  if (!v || v.length < 8 || v.includes("*") || /\s/.test(v)) return undefined;
+  return v;
+}
 
 export class UpstreamKeyPool {
   private readonly slots: InternalKeySlot[] = [];
@@ -278,6 +295,7 @@ export class UpstreamKeyPool {
   private readonly quotaProbeCooldownBySlot = new Map<string, number>();
   private readonly baseCooldownMs: number;
   private readonly maxInflightPerSlot: number;
+  private readonly rateLimitCooldownMaxMs: number;
   private readonly envFilePath?: string;
   private readonly identityFilePath?: string;
   private readonly poolStateWriter?: PoolStateWriter;
@@ -329,9 +347,14 @@ export class UpstreamKeyPool {
     | "showRoutedModelInThinking"
   >> & {
     maxInflightPerSlot?: number;
+    rateLimitCooldownMaxMs?: number;
   }) {
     this.baseCooldownMs = config.keyCooldownMs;
     this.maxInflightPerSlot = Math.max(1, config.maxInflightPerSlot ?? DEFAULT_MAX_INFLIGHT_PER_SLOT);
+    this.rateLimitCooldownMaxMs = Math.max(
+      1_000,
+      config.rateLimitCooldownMaxMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MAX_MS,
+    );
     this.lbStrategy = config.lbStrategy;
     this.sessionAffinityEnabled = config.sessionAffinityEnabled;
     this.sessionAffinityTtlMs = config.sessionAffinityTtlMs;
@@ -1726,13 +1749,14 @@ export class UpstreamKeyPool {
       slot.consecutiveRateLimits += 1;
       this.lastRateLimitEscalatedBySlot.set(slot.slotId, now);
     }
+    const ceilingMs = this.rateLimitCooldownMaxMs;
     const multiplier = Math.min(10, 2 ** (slot.consecutiveRateLimits - 1));
-    const baseBackoff = Math.min(300_000, this.baseCooldownMs * multiplier);
+    const baseBackoff = Math.min(ceilingMs, this.baseCooldownMs * multiplier);
     const jittered = Math.round(baseBackoff * (0.85 + Math.random() * 0.3));
     const effectiveBackoff =
       typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0
-        ? Math.min(300_000, Math.max(1_000, Math.round(retryAfterMs)))
-        : Math.min(300_000, Math.max(1_000, jittered));
+        ? Math.min(ceilingMs, Math.max(1_000, Math.round(retryAfterMs)))
+        : Math.min(ceilingMs, Math.max(1_000, jittered));
     const until = now + effectiveBackoff;
     if (until > slot.cooldownUntil) slot.cooldownUntil = until;
     this.affinityTable.evictAllForKey(slot.rawKey);
@@ -1939,6 +1963,14 @@ export class UpstreamKeyPool {
         };
         this.persistSavedIdentities();
       }
+      const validEmail =
+        email && !email.includes("***") && /^[^\s@]+@[^\s@]+$/.test(email.trim())
+          ? email.trim()
+          : undefined;
+      if (validEmail && slot.label && /^[^\s@]+\*\*\*[^\s@]*@[^\s@]+$/.test(slot.label.trim())) {
+        slot.label = validEmail;
+        this.persist({ mirrorToEnv: false });
+      }
     }
     if (extra?.cloudSessionCount !== undefined) slot.cloudSessionCount = extra.cloudSessionCount;
     if (extra?.tokenRemainingSec !== undefined) slot.tokenRemainingSec = extra.tokenRemainingSec;
@@ -2074,6 +2106,7 @@ export class UpstreamKeyPool {
       slot.autoDisabledReason = undefined;
       slot.autoDisabledKind = undefined;
       slot.autoResetAtMs = undefined;
+      slot.lastRuntimeQuotaTripAt = undefined;
       slot.apiPoolExhausted = false;
       slot.autoPoolExhausted = false;
       slot.cooldownUntil = 0;
@@ -2089,6 +2122,60 @@ export class UpstreamKeyPool {
     }
   }
 
+  private extractOAuthAccountIdentity(slot: InternalKeySlot): {
+    clientId?: string;
+    accountId?: string;
+    email?: string;
+  } {
+    if (slot.authType !== "oauth") return {};
+    const parsed = parseOAuthCredential(slot.rawKey);
+    return {
+      clientId: parsed?.clientId || undefined,
+      accountId: normalizeAccountIdForMatch(parsed?.accountId),
+      email:
+        normalizeRealEmailForMatch(slot.identity?.userEmail) ||
+        normalizeRealEmailForMatch(parsed?.email) ||
+        normalizeRealEmailForMatch(slot.label),
+    };
+  }
+
+  private findMatchingOAuthSlot(
+    clientId?: string,
+    accountId?: string,
+    email?: string,
+  ): InternalKeySlot | undefined {
+    // 1. Exact OIDC clientId match (same client registration token renewal)
+    if (clientId) {
+      const byClient = this.slots.find(
+        (s) => s.authType === "oauth" && parseOAuthCredential(s.rawKey)?.clientId === clientId,
+      );
+      if (byClient) return byClient;
+    }
+    // 2. Exact AWS accountId match (re-authorized OAuth with new clientId for same AWS account)
+    const normAccountId = normalizeAccountIdForMatch(accountId);
+    if (normAccountId) {
+      const byAccount = this.slots.find(
+        (s) => s.authType === "oauth" && this.extractOAuthAccountIdentity(s).accountId === normAccountId,
+      );
+      if (byAccount) return byAccount;
+    }
+    // 3. Exact real email match (case-insensitive; ignores masked/region placeholders)
+    const normEmail = normalizeRealEmailForMatch(email);
+    if (normEmail) {
+      const candidates = this.slots.filter(
+        (s) => s.authType === "oauth" && this.extractOAuthAccountIdentity(s).email === normEmail,
+      );
+      if (candidates.length === 1) return candidates[0];
+      if (candidates.length > 1) {
+        return (
+          candidates.find((s) => !s.enabled || Boolean(s.autoDisabledKind)) ||
+          candidates.sort((a, b) => b.addedAt - a.addedAt)[0]
+        );
+      }
+    }
+    return undefined;
+  }
+
   addKey(
     rawKey: string,
     enabled = true,
@@ -2096,7 +2183,20 @@ export class UpstreamKeyPool {
     proxyUrl?: string,
     chatAgentId?: string,
     group?: string | null,
+    emailHint?: string,
   ): KeySlotStatus {
+    return this.addOrUpdateKey(rawKey, enabled, label, proxyUrl, chatAgentId, group, emailHint).slot;
+  }
+
+  addOrUpdateKey(
+    rawKey: string,
+    enabled = true,
+    label?: string,
+    proxyUrl?: string,
+    chatAgentId?: string,
+    group?: string | null,
+    emailHint?: string,
+  ): { slot: KeySlotStatus; replaced: boolean; previousSlotId?: string } {
     let validProxy: string | undefined;
     try {
       validProxy = validateProxyUrl(proxyUrl);
@@ -2122,6 +2222,7 @@ export class UpstreamKeyPool {
       const prefix = `web:${webCred.accountId}|`;
       const existing = this.slots.find((s) => s.rawKey.startsWith(prefix));
       if (existing) {
+        const previousSlotId = existing.slotId;
         const prevProxy = existing.proxyUrl || "";
         const prevAgent = existing.chatAgentId || "";
         const prevGroup = existing.group || "";
@@ -2129,6 +2230,7 @@ export class UpstreamKeyPool {
         existing.enabled = enabled;
         existing.autoDisabledKind = undefined;
         existing.autoDisabledReason = undefined;
+        existing.lastSyncError = undefined;
         existing.cooldownUntil = 0;
         existing.connLimitCooldownUntil = 0;
         if (label?.trim()) existing.label = label.trim();
@@ -2148,18 +2250,26 @@ export class UpstreamKeyPool {
         this.persist();
         if (enabled) this.notifySlotAvailable(existing, this.maxInflightPerSlot);
         if (groupChanged || !enabled) this.wakeWaitersIfPoolDepleted();
-        return this.toSlotStatus(existing, this.affinityTable.countBySlot());
+        return { slot: this.toSlotStatus(existing, this.affinityTable.countBySlot()), replaced: true, previousSlotId };
       }
     } else if (normalized.startsWith("oauth:")) {
       const oauthCred = parseOAuthCredential(normalized);
       if (oauthCred) {
         evictOAuthTokenCache(oauthCred.clientId);
         syncOAuthTokenCacheFromCredential(oauthCred);
-        // Manual renewal: if an OAuth credential with the same clientId already exists, refresh in place.
-        const existing = this.slots.find(
-          (s) => s.authType === "oauth" && parseOAuthCredential(s.rawKey)?.clientId === oauthCred.clientId,
-        );
+        const matchEmail =
+          normalizeRealEmailForMatch(oauthCred.email) ||
+          normalizeRealEmailForMatch(emailHint) ||
+          normalizeRealEmailForMatch(label);
+        // Account-level renewal: match by clientId -> accountId -> real email so re-authorized OAuth
+        // overwrites the existing account slot in place while preserving group/proxy/agent metadata.
+        const existing = this.findMatchingOAuthSlot(oauthCred.clientId, oauthCred.accountId, matchEmail);
         if (existing) {
+          const previousSlotId = existing.slotId;
+          const prevClientId = parseOAuthCredential(existing.rawKey)?.clientId;
+          if (prevClientId && prevClientId !== oauthCred.clientId) {
+            evictOAuthTokenCache(prevClientId);
+          }
           const prevProxy = existing.proxyUrl || "";
           const prevAgent = existing.chatAgentId || "";
           const prevGroup = existing.group || "";
@@ -2167,6 +2277,9 @@ export class UpstreamKeyPool {
           existing.enabled = enabled;
           existing.autoDisabledKind = undefined;
           existing.autoDisabledReason = undefined;
+          existing.lastSyncError = undefined;
+          existing.apiPoolExhausted = false;
+          existing.autoPoolExhausted = false;
           existing.cooldownUntil = 0;
           existing.connLimitCooldownUntil = 0;
           existing.consecutiveAuthErrors = 0;
@@ -2177,6 +2290,22 @@ export class UpstreamKeyPool {
           if (proxyUrl !== undefined) existing.proxyUrl = validProxy;
           if (chatAgentId !== undefined) existing.chatAgentId = validChatAgentId;
           if (group !== undefined) existing.group = validGroup;
+          if (matchEmail || oauthCred.name) {
+            existing.identity = {
+              apiKeyName: existing.identity?.apiKeyName || "oauth-pkce (90d)",
+              ...(matchEmail
+                ? { userEmail: matchEmail }
+                : existing.identity?.userEmail
+                  ? { userEmail: existing.identity.userEmail }
+                  : {}),
+              ...(oauthCred.name
+                ? { displayName: oauthCred.name }
+                : existing.identity?.displayName
+                  ? { displayName: existing.identity.displayName }
+                  : {}),
+              createdAt: existing.identity?.createdAt || new Date().toISOString(),
+            };
+          }
           const groupChanged = (existing.group || "") !== prevGroup;
           if (
             !enabled ||
@@ -2190,11 +2319,12 @@ export class UpstreamKeyPool {
           this.persist();
           if (enabled) this.notifySlotAvailable(existing, this.maxInflightPerSlot);
           if (groupChanged || !enabled) this.wakeWaitersIfPoolDepleted();
-          return this.toSlotStatus(existing, this.affinityTable.countBySlot());
+          return { slot: this.toSlotStatus(existing, this.affinityTable.countBySlot()), replaced: true, previousSlotId };
         }
       }
     }
     const existingDirect = this.slots.find((s) => s.rawKey === normalized);
+    const previousDirectId = existingDirect?.slotId;
     const prevProxy = existingDirect?.proxyUrl || "";
     const prevAgent = existingDirect?.chatAgentId || "";
     const prevGroup = existingDirect?.group || "";
@@ -2202,6 +2332,15 @@ export class UpstreamKeyPool {
       ? (webCred.email?.trim() || `AWS #${webCred.accountId.slice(-4)}`)
       : undefined;
     const slot = this.upsertInternal(normalized, enabled, label || autoWebLabel);
+    const hintedEmail = normalizeRealEmailForMatch(emailHint);
+    if (slot.authType === "oauth" && hintedEmail && !normalizeRealEmailForMatch(slot.identity?.userEmail)) {
+      slot.identity = {
+        apiKeyName: slot.identity?.apiKeyName || "oauth-pkce (90d)",
+        userEmail: hintedEmail,
+        ...(slot.identity?.displayName ? { displayName: slot.identity.displayName } : {}),
+        createdAt: slot.identity?.createdAt || new Date().toISOString(),
+      };
+    }
     if (proxyUrl !== undefined) slot.proxyUrl = validProxy;
     if (chatAgentId !== undefined) slot.chatAgentId = validChatAgentId;
     if (group !== undefined) slot.group = validGroup;
@@ -2219,7 +2358,81 @@ export class UpstreamKeyPool {
     this.persist();
     if (enabled) this.notifySlotAvailable(slot, this.maxInflightPerSlot);
     if (existingDirect && (directGroupChanged || !enabled)) this.wakeWaitersIfPoolDepleted();
-    return this.toSlotStatus(slot, this.affinityTable.countBySlot());
+    return {
+      slot: this.toSlotStatus(slot, this.affinityTable.countBySlot()),
+      replaced: Boolean(existingDirect),
+      ...(previousDirectId ? { previousSlotId: previousDirectId } : {}),
+    };
+  }
+
+  /**
+   * Post-sync deduplication for bare OAuth imports whose JSON omitted email/label and only discovered
+   * real account identity after `syncKeyQuotas`. Safely merges older idle duplicate OAuth slots for
+   * the same accountId / verified email into the newly imported healthy slot, inheriting group/proxy/agent.
+   */
+  dedupeImportedOAuthSlots(candidateSlotIds: string[]): { mergedCount: number; survivingSlotIds: string[] } {
+    const resolvedCandidates = new Set(candidateSlotIds.map((id) => this.resolveSlotId(id)));
+    let mergedCount = 0;
+    let mutated = false;
+
+    for (const candId of [...resolvedCandidates]) {
+      const newSlot = this.slots.find((s) => s.slotId === this.resolveSlotId(candId));
+      if (!newSlot || newSlot.authType !== "oauth" || !newSlot.enabled || newSlot.lastSyncError) continue;
+      const newId = this.extractOAuthAccountIdentity(newSlot);
+      if (!newId.email && !newId.accountId) continue;
+
+      const duplicates = this.slots.filter((s) => {
+        if (s.slotId === newSlot.slotId || s.authType !== "oauth") return false;
+        if (s.activeInflight > 0) return false;
+        const otherId = this.extractOAuthAccountIdentity(s);
+        if (newId.accountId && otherId.accountId && newId.accountId === otherId.accountId) return true;
+        if (newId.email && otherId.email && newId.email === otherId.email) return true;
+        return false;
+      });
+
+      for (const oldSlot of duplicates) {
+        if (!newSlot.group && oldSlot.group) newSlot.group = oldSlot.group;
+        if (!newSlot.proxyUrl && oldSlot.proxyUrl) newSlot.proxyUrl = oldSlot.proxyUrl;
+        if (!newSlot.chatAgentId && oldSlot.chatAgentId) newSlot.chatAgentId = oldSlot.chatAgentId;
+        if (!newSlot.label && oldSlot.label) newSlot.label = oldSlot.label;
+
+        const idx = this.slots.findIndex((s) => s.slotId === oldSlot.slotId);
+        if (idx >= 0) {
+          this.slots.splice(idx, 1);
+          oldSlot.enabled = false;
+          this.seenEnvKeyHashes.add(hashEnvKeyForSeedTracking(oldSlot.rawKey));
+          const oldCid = parseOAuthCredential(oldSlot.rawKey)?.clientId;
+          if (oldCid && oldCid !== newId.clientId) evictOAuthTokenCache(oldCid);
+          this.affinityTable.rekeyEntries(oldSlot.rawKey, newSlot.rawKey, newSlot.slotId, newSlot.maskedKey);
+          this.quotaProbeCooldownBySlot.delete(oldSlot.slotId);
+          this.lastAuthFailureBySlot.delete(oldSlot.slotId);
+          this.lastRateLimitEscalatedBySlot.delete(oldSlot.slotId);
+          delete this.savedIdentities[oldSlot.slotId];
+          evictQuotaCachesForKey(oldSlot.rawKey);
+          for (const [k, v] of this.slotIdAliases.entries()) {
+            if (v === oldSlot.slotId) {
+              if (k === newSlot.slotId) this.slotIdAliases.delete(k);
+              else this.slotIdAliases.set(k, newSlot.slotId);
+            }
+          }
+          this.slotIdAliases.set(oldSlot.slotId, newSlot.slotId);
+          this.emitSlotInvalidated(oldSlot.slotId);
+          resolvedCandidates.delete(oldSlot.slotId);
+          mergedCount += 1;
+          mutated = true;
+        }
+      }
+    }
+
+    if (mutated) {
+      this.persistSavedIdentities();
+      this.persist();
+      this.wakeWaitersIfPoolDepleted();
+    }
+    const survivingSlotIds = [...resolvedCandidates]
+      .map((id) => this.resolveSlotId(id))
+      .filter((id) => this.slots.some((s) => s.slotId === id));
+    return { mergedCount, survivingSlotIds };
   }
 
   updateSlotMeta(
@@ -2288,6 +2501,7 @@ export class UpstreamKeyPool {
         this.lastRateLimitEscalatedBySlot.delete(slot.slotId);
         slot.apiPoolExhausted = false;
         slot.autoPoolExhausted = false;
+        slot.lastRuntimeQuotaTripAt = undefined;
         slot.autoDisabledReason = undefined;
         slot.autoDisabledKind = undefined;
         evictQuotaCachesForKey(slot.rawKey);

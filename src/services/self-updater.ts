@@ -629,6 +629,9 @@ export function rollbackSelfUpdate(opts: {
       "self_update_not_supervised",
     );
   }
+  if (updateInProgress) {
+    throw new GatewayError("An update is already in progress.", 409, "update_in_progress");
+  }
   const builtin = readBuiltinRuntimeInfo(opts.builtinAppRoot);
   const state = loadSelfUpdateState(opts.dataDir);
   if (!state.activeVersion) {
@@ -636,7 +639,7 @@ export function rollbackSelfUpdate(opts: {
   }
 
   let targetVersion: string | null = null;
-  if (state.previousVersion) {
+  if (state.previousVersion && compareSemver(state.previousVersion, builtin.version) > 0) {
     const prevDir = releaseDirForVersion(opts.dataDir, state.previousVersion);
     if (readAndValidateReleaseManifest(prevDir, builtin.depsHash)) {
       targetVersion = state.previousVersion;

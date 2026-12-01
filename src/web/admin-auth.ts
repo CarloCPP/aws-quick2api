@@ -504,8 +504,6 @@ export class AdminAuthManager {
     if (/[\x00-\x1f\x7f]/.test(trimmed) || trimmed.length > 128) {
       throw new GatewayError("New admin password must be 128 chars or fewer with no control characters.", 400, "invalid_password");
     }
-    this.adminPassword = trimmed;
-    this.signingSecret = this.rotateSecret();
     let persistedInDataDir = false;
     if (this.passwordFilePath) {
       const dir = path.dirname(this.passwordFilePath);
@@ -530,6 +528,8 @@ export class AdminAuthManager {
       if (!persistedInDataDir) throw err;
       // `.env` may be mounted read-only in Docker; password is safely stored in `${dataDir}/admin-password.json`.
     }
+    this.adminPassword = trimmed;
+    this.signingSecret = this.rotateSecret();
     return this.issueSessionToken();
   }
 

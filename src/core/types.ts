@@ -231,6 +231,10 @@ export interface GatewayConfig {
   parkedWsIdleTtlMs?: number;
   maxWarmSessions: number;
   keyCooldownMs: number;
+  /** Max concurrent in-flight turns per upstream account (`MAX_INFLIGHT_PER_KEY`, default 4). */
+  maxInflightPerSlot?: number;
+  /** Max 429 rate-limit backoff ceiling in ms (`RATE_LIMIT_COOLDOWN_MAX_MS`, default 300000). */
+  rateLimitCooldownMaxMs?: number;
   /** Default max in-flight requests per managed client key when the key has no own limit (0 = unlimited). */
   clientKeyMaxConcurrent: number;
   maxBodyBytes: number;
