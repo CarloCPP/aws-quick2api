@@ -1154,18 +1154,21 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
             body: JSON.stringify(explicitIds.length > 0 ? { slotIds: explicitIds } : {})
           });
           const totalDeleted = Number(r.totalDeleted || 0);
+          const totalPurged = Number(r.totalPurged || 0);
           const okCount = Number(r.okCount || 0);
           const failedCount = Number(r.failedCount || 0);
+          const purgeZh = totalPurged > 0 ? "，物理清除 " + totalPurged + " 条" : "";
+          const purgeEn = totalPurged > 0 ? ", hard-purged " + totalPurged : "";
           if (failedCount === 0) {
             notify(tr(
-              "清理完成：共删除 " + totalDeleted + " 条云端会话（" + okCount + " 个账号成功）。",
-              "Cleared " + totalDeleted + " cloud session(s) across " + okCount + " account(s)."
+              "清理完成：共删除 " + totalDeleted + " 条云端会话" + purgeZh + "（" + okCount + " 个账号成功）。",
+              "Cleared " + totalDeleted + " cloud session(s)" + purgeEn + " across " + okCount + " account(s)."
             ));
           } else {
             const firstErr = String((Array.isArray(r.results) ? r.results.find((x) => x.status === "error")?.error : "") || tr("未知错误", "Unknown error")).slice(0, 120);
             notify(tr(
-              "清理完成：共删除 " + totalDeleted + " 条，成功 " + okCount + " 个，失败 " + failedCount + " 个（" + firstErr + "）",
-              "Cleared " + totalDeleted + " session(s): " + okCount + " succeeded, " + failedCount + " failed (" + firstErr + ")"
+              "清理完成：共删除 " + totalDeleted + " 条" + purgeZh + "，成功 " + okCount + " 个，失败 " + failedCount + " 个（" + firstErr + "）",
+              "Cleared " + totalDeleted + " session(s)" + purgeEn + ": " + okCount + " succeeded, " + failedCount + " failed (" + firstErr + ")"
             ), true);
           }
           const clearedSlots = Array.isArray(r.keyPool)
