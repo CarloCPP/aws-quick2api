@@ -7,7 +7,7 @@ import {
   encodeCloudInputFrame,
   encodeGatewayJsonFrame,
 } from "../aws-quick/event-stream-cbor.js";
-import { cacheOAuthUserIdentity } from "../aws-quick/oauth-client.js";
+import { cacheOAuthUserIdentity, resolveOAuthAccessToken } from "../aws-quick/oauth-client.js";
 import { parseQuickCredential, stopSharedOutpost } from "../aws-quick/outpost-singleton.js";
 import type { SDKModel } from "../aws-quick/types.js";
 import {
@@ -395,6 +395,7 @@ export class QuickExecutionEngine {
     }
     const isIncognito = keyPool.getSettings().incognitoMode;
     if (this.warmPool.hasLivePrimaryOrStandby(slotId, isIncognito)) return;
+    if (this.warmPool.countStandbyWs() >= 16) return;
     if (!this.warmPool.tryClaimStandbyDial(slotId)) return;
 
     const timer = setTimeout(() => {
@@ -984,6 +985,8 @@ export class QuickExecutionEngine {
     }
 
     const excluded = new Set<string>();
+    const retriedAuthRefreshKeys = new Set<string>();
+    let totalAuthRefreshRetries = 0;
     const attachmentCache = new RequestAttachmentCache();
     let requiredAccountGroup = poolOpts?.accountGroup?.trim() || undefined;
     const unsubscribeGroupRename = requiredAccountGroup
@@ -1332,9 +1335,10 @@ export class QuickExecutionEngine {
               err = fallbackErr;
             }
           }
-          const finalErr = mapSdkError(err);
-          const msg = finalErr.message || "";
-          const {
+          let finalErr = mapSdkError(err);
+          const oauthAlreadyRefreshed = Boolean((err as { oauthAlreadyRefreshed?: boolean })?.oauthAlreadyRefreshed);
+          let msg = finalErr.message || "";
+          let {
             isConnLimitErr,
             isPayloadOrContextSizeErr,
             isSessionLifecycleErr,
@@ -1348,6 +1352,50 @@ export class QuickExecutionEngine {
           // Oversized payloads/contexts are client-side 400s: fail fast without burning the account pool.
           if (isPayloadOrContextSizeErr && !hasEmittedClientText) {
             throw new GatewayError(finalErr.message, 400, "invalid_request_error");
+          }
+
+          // Targeted 1-shot OAuth force-refresh ONLY for non-403 auth errors (e.g. reused/standby WS
+          // returning an in-band 401/ExpiredToken frame, bypassing dial-time 401 refresh).
+          // Real 403 (suspended/forbidden) NEVER wastes an OIDC refresh round-trip.
+          const is403AuthErr =
+            finalErr.status === 403 || /\b403\b|forbidden|suspended|account on hold/i.test(msg);
+          if (
+            isAuthErr &&
+            !is403AuthErr &&
+            !oauthAlreadyRefreshed &&
+            canRecoverBeforeText &&
+            !turn.signal?.aborted &&
+            totalAuthRefreshRetries < 3
+          ) {
+            const parsedCred = parseQuickCredential(lease.apiKey);
+            const immutableAuthKey =
+              parsedCred.mode === "oauth" && parsedCred.oauth?.clientId
+                ? `oauth:${parsedCred.oauth.clientId}`
+                : lease.slotId;
+            if (parsedCred.mode === "oauth" && parsedCred.oauth && !retriedAuthRefreshKeys.has(immutableAuthKey)) {
+              retriedAuthRefreshKeys.add(immutableAuthKey);
+              totalAuthRefreshRetries += 1;
+              try {
+                await resolveOAuthAccessToken(parsedCred.oauth, true, lease.proxyUrl);
+                if (!turn.stream && yieldedOutput) {
+                  yield resetBufferedNonStreamState();
+                }
+                attempt -= 1;
+                continue;
+              } catch (refreshErr) {
+                finalErr = mapSdkError(refreshErr);
+                msg = finalErr.message || "";
+                ({
+                  isConnLimitErr,
+                  isPayloadOrContextSizeErr,
+                  isSessionLifecycleErr,
+                  isQuotaErr,
+                  isRateLimitErr,
+                  isAuthErr,
+                  isProxyOrConnErr,
+                } = classifyUpstreamError(finalErr));
+              }
+            }
           }
 
           const evictedParked = isConnLimitErr
@@ -1590,6 +1638,19 @@ export class QuickExecutionEngine {
       // prompts never starve medium/large toolsets down to bare tool names; PromptPipeline compacts the rest.
       return Math.min(rawWire, 22_000);
     })();
+    const rawDeclaredToolNames = new Set<string>();
+    if (Array.isArray(turn.rawBody?.tools)) {
+      for (const rawT of turn.rawBody.tools) {
+        if (rawT && typeof rawT === "object") {
+          const rt = rawT as Record<string, unknown>;
+          if (typeof rt.name === "string" && rt.name.trim()) rawDeclaredToolNames.add(rt.name.trim());
+          if (rt.function && typeof rt.function === "object") {
+            const fnName = (rt.function as { name?: unknown }).name;
+            if (typeof fnName === "string" && fnName.trim()) rawDeclaredToolNames.add(fnName.trim());
+          }
+        }
+      }
+    }
     const toolBridgePrompt = buildToolBridgePrompt(turn.tools, turn.toolChoice, {
       compactForCustomAgent: hasCustomAgent,
       preferClientToolsOverWorkspace: true,
@@ -1597,6 +1658,7 @@ export class QuickExecutionEngine {
       hasTurnAttachments: hasNonInlineableFiles || (turn.images?.length ?? 0) > 0,
       ...(disableParallelToolUse ? { disableParallelToolUse: true } : {}),
       ...(effectiveSysPromptWireBytes > 0 ? { systemPromptBytes: effectiveSysPromptWireBytes } : {}),
+      ...(rawDeclaredToolNames.size > turn.tools.length ? { allDeclaredToolNames: rawDeclaredToolNames } : {}),
     });
     const pipelineOut = defaultPromptPipeline.run({
       rawSystemPrompt: turn.systemPrompt,

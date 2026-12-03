@@ -446,6 +446,8 @@ export function buildToolBridgePrompt(
     disableParallelToolUse?: boolean;
     /** Effective post-strategy wire byte length of the caller's system prompt, used to reserve headroom inside 44KB `custom_prompt`. */
     systemPromptBytes?: number;
+    /** Full set of caller-declared tool names (including those filtered out by `allowed_tools` subsetting) so collision aliasing stays symmetric with inbound parsing. */
+    allDeclaredToolNames?: ReadonlySet<string>;
   },
 ): string {
   if (!tools.length) return "";
@@ -455,6 +457,12 @@ export function buildToolBridgePrompt(
 
   let effectiveTools: readonly NormalizedTool[] = tools;
   let overrideTakenLowerNames: ReadonlySet<string> | undefined;
+  if (opts?.allDeclaredToolNames && opts.allDeclaredToolNames.size > 0) {
+    const merged = new Set<string>();
+    for (const n of opts.allDeclaredToolNames) merged.add(n.trim().toLowerCase());
+    for (const t of tools) merged.add(t.name.trim().toLowerCase());
+    overrideTakenLowerNames = merged;
+  }
   if (typeof toolChoice === "object" && toolChoice.type === "tool") {
     const targetName = toolChoice.name.trim();
     const matched = tools.filter((t) => t.name === targetName || t.wireName === targetName);
@@ -462,7 +470,9 @@ export function buildToolBridgePrompt(
       matched.length > 0
         ? matched
         : [{ name: targetName, inputSchema: { type: "object" } }];
-    overrideTakenLowerNames = new Set(tools.map((t) => t.name.trim().toLowerCase()));
+    if (!overrideTakenLowerNames) {
+      overrideTakenLowerNames = new Set(tools.map((t) => t.name.trim().toLowerCase()));
+    }
   }
 
   const serialized = serializeCompactedToolSchemas(

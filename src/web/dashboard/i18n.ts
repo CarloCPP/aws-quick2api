@@ -402,7 +402,11 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "加载中...": "Loading...",
       "模型定位": "Model Role",
       "默认模板": "Default",
-      "编辑模板": "Edit Template"
+      "编辑模板": "Edit Template",
+      "无痕隐私模式": "Incognito Privacy Mode",
+      "开启粘性会话": "Enable sticky sessions",
+      "自动熔断耗尽账号": "Auto-skip exhausted accounts",
+      "自动配置编程助手": "Auto-configure coding assistant"
     };
 
 
@@ -461,8 +465,8 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
         const clearBtn = document.createElement("button");
         clearBtn.type = "button";
         clearBtn.className = "c-sel-clear";
-        clearBtn.title = tr("恢复默认", "Reset to default");
-        clearBtn.setAttribute("aria-label", tr("恢复默认", "Reset to default"));
+        clearBtn.title = "恢复默认";
+        clearBtn.setAttribute("aria-label", "恢复默认");
         clearBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
         clearBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();

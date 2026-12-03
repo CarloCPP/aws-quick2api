@@ -73,7 +73,7 @@ const XML_FUNC_CALLS_OPEN_TAG_RE = /^<(?:antml:)?function_calls\s*>/i;
 function computeStreamingTagHoldLen(lower: string, allowXmlCloseTag: boolean): number {
   let holdLen = 0;
   for (const tag of STREAM_TRIGGER_PREFIXES) {
-    const maxCheck = Math.min(lower.length, tag.length - 1);
+    const maxCheck = Math.min(lower.length, tag.endsWith(">") ? tag.length - 1 : tag.length);
     for (let len = maxCheck; len > holdLen; len -= 1) {
       if (tag.startsWith(lower.slice(lower.length - len))) {
         holdLen = len;

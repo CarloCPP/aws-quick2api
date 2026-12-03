@@ -7,7 +7,7 @@ import {
   normalizeSystemReminderTagsForUpstream,
   sanitizeClientSystemPromptForQuick,
   trimRedundantIdeBoilerplateWhenToolsActive,
-} from "./tool-bridge.js";
+} from "./tool-bridge/prompt-sanitize.js";
 import type { SanitizeClientSystemPromptMode } from "./types.js";
 
 export interface SystemPromptStrategyContext {

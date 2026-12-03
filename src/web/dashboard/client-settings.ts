@@ -285,6 +285,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
           if (lastConsoleData && res && res.settings) lastConsoleData.settings = res.settings;
           window.__activeCustomAgentPrompt = normalized;
           window.__syncPromptUiState();
+          if (typeof window.__syncAdvRoutingSummary === "function") window.__syncAdvRoutingSummary();
           closePromptEditor();
           setRoutingAutoSaveState("saved", tr("已自动保存", "Auto-saved"));
           notify(tr("提示词模板已保存并热生效。", "Prompt template saved and applied."));

@@ -792,7 +792,7 @@ export async function* runTurnStream(
       hasEmittedText ||
       assistantOutputText.length > 0 ||
       completedStreamToolCalls.length > 0;
-    if (!hasVisibleOutput && (!finalMetrics || finalMetrics.outputTokens <= 0)) {
+    if (!hasVisibleOutput && !sawRealThinking && (!finalMetrics || finalMetrics.outputTokens <= 0)) {
       console.warn(
         JSON.stringify({
           event: "empty_upstream_turn",
@@ -802,7 +802,11 @@ export async function* runTurnStream(
           sawRealThinking,
         }),
       );
-      wsParked = false;
+      let reclaimedPrimaryOnEmpty = false;
+      if (allowParkWs && warmPool.isPrimarySharedWs(slotId, ws)) {
+        reclaimedPrimaryOnEmpty = warmPool.releaseUntouchedWs(slotId, ws);
+      }
+      wsParked = reclaimedPrimaryOnEmpty;
       ended = true;
       push({
         type: "__error",
@@ -812,7 +816,9 @@ export async function* runTurnStream(
           "empty_response",
         ),
       });
-      safeCloseWs();
+      if (!reclaimedPrimaryOnEmpty) {
+        safeCloseWs();
+      }
       return;
     }
     if (pendingLateRoutingCorrection) {

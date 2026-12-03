@@ -188,7 +188,7 @@ async function callWebQbsProxy(
         ...(signal ? { signal } : {}),
       },
       proxyUrl,
-      { maxRetries: 0 },
+      { maxRetries: attempt === 0 ? 1 : 0 },
     );
     if (
       attempt === 0 &&
@@ -365,7 +365,7 @@ export async function uploadWebBinaryAttachment(
         ...(signal ? { signal } : {}),
       },
       proxyUrl,
-      { maxRetries: 0 },
+      { maxRetries: attempt === 0 ? 1 : 0 },
     );
     if (
       attempt === 0 &&

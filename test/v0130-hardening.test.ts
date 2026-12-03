@@ -1582,12 +1582,58 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       await new Promise<void>((resolve) => wss2.close(() => resolve()));
     }
 
-    // 3. Static guard: HTTP retry callers pass `{ maxRetries: 0 }` into `fetchViaOptionalProxy` (no multiplicative stacking)
+    // 3. Static guard: HTTP retry callers pass `{ maxRetries: attempt === 0 ? 1 : 0 }` into `fetchViaOptionalProxy`
+    //    (preserves single keep-alive ECONNRESET tolerance on attempt 0 while preventing multiplicative retry stacking)
     const oauthSrc = readFileSync(path.resolve("src/aws-quick/oauth-client.ts"), "utf8");
     const webSrc = readFileSync(path.resolve("src/aws-quick/web-client.ts"), "utf8");
-    assert.ok(!oauthSrc.includes("maxRetries: attempt === 0 ? 1 : 0"), "OIDC refresh must NOT double-retry inside proxy layer");
-    assert.ok((oauthSrc.match(/maxRetries:\s*0/g) || []).length >= 4, "oauth-client retry loops must pass maxRetries: 0");
-    assert.ok((webSrc.match(/maxRetries:\s*0/g) || []).length >= 2, "web-client retry loops must pass maxRetries: 0");
+    assert.ok((oauthSrc.match(/maxRetries:\s*attempt === 0 \? 1 : 0/g) || []).length >= 3, "oauth-client retry loops must bound transport retry to attempt 0");
+    assert.ok((webSrc.match(/maxRetries:\s*attempt === 0 \? 1 : 0/g) || []).length >= 2, "web-client retry loops must bound transport retry to attempt 0");
+  });
+
+  it("audit fixes: <invoke exact chunk boundary holds tag, allowed_tools web_search+client_web_search stays symmetric, and pure-thinking empty turn is not rejected as 502", async () => {
+    const { StreamingToolCallFilter, buildToolBridgePrompt } = await import("../src/core/tool-bridge.js");
+    const { toolRecoverySetsForTurn, collectTurnEvents } = await import("../src/protocols/common.js");
+
+    // 1. Streaming chunk ending with exact 7-char "<invoke" must hold and parse XML tool call cleanly
+    const sf = new StreamingToolCallFilter(new Set(["web_search"]));
+    const e1 = sf.feedIncremental("Let me search. <invoke");
+    assert.ok(!e1.text.includes("<invoke"), `exact "<invoke" chunk boundary must be held, got text=${JSON.stringify(e1.text)}`);
+    const e2 = sf.feedIncremental(' name="client_web_search"><parameter name="q">test</parameter></invoke>');
+    const e3 = sf.flushIncremental();
+    const allEvs = [...e1.events, ...e2.events, ...e3.events];
+    const endEv = allEvs.find((e) => e.kind === "tool_call_end");
+    assert.ok(endEv && endEv.kind === "tool_call_end" && endEv.call.name === "web_search", "chunk-split <invoke must parse as web_search tool call");
+
+    // 2. allowed_tools subsetting web_search while client_web_search is also declared in rawBody.tools
+    //    must keep outbound schema unaliased (matching inbound allDeclaredToolNames)
+    const rawBody = {
+      tools: [
+        { name: "web_search", input_schema: { type: "object", properties: { q: { type: "string" } } } },
+        { name: "client_web_search", input_schema: { type: "object", properties: { q: { type: "string" } } } },
+      ],
+      tool_choice: { type: "allowed_tools", tools: [{ type: "function", function: { name: "web_search" } }] },
+    };
+    const bridgePrompt = buildToolBridgePrompt(
+      [{ name: "web_search", inputSchema: { type: "object", properties: { q: { type: "string" } } } }],
+      "auto",
+      { allDeclaredToolNames: new Set(["web_search", "client_web_search"]) },
+    );
+    assert.ok(bridgePrompt.includes('"name":"web_search"') && !bridgePrompt.includes('"name":"client_web_search"'), "must not alias web_search to colliding declared client_web_search");
+
+    const recSets = toolRecoverySetsForTurn({
+      tools: [{ name: "client_web_search", inputSchema: { type: "object" } }],
+      toolChoice: "auto",
+      rawBody,
+    });
+    assert.ok(recSets.allDeclaredToolNames?.has("client_web_search") && recSets.allDeclaredToolNames?.has("web_search"));
+    const collected = await collectTurnEvents(
+      (async function* () {
+        yield { type: "text" as const, text: '```\n<tool_call>{"name":"client_web_search","arguments":{"q":"hi"}}</tool_call>\n```' };
+        yield { type: "done" as const, stopReason: "stop" as const };
+      })(),
+      recSets,
+    );
+    assert.equal(collected.toolCalls[0]?.name, "client_web_search", "non-streaming bare-fence recovery must NOT mis-unalias declared client_web_search to web_search");
   });
 
   it("server.close() and SIGTERM shutdown are strictly single-flight so concurrent SIGTERM never truncates async disposeAll()", async () => {
