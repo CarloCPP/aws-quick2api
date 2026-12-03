@@ -1589,4 +1589,54 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     assert.ok((oauthSrc.match(/maxRetries:\s*0/g) || []).length >= 4, "oauth-client retry loops must pass maxRetries: 0");
     assert.ok((webSrc.match(/maxRetries:\s*0/g) || []).length >= 2, "web-client retry loops must pass maxRetries: 0");
   });
+
+  it("server.close() and SIGTERM shutdown are strictly single-flight so concurrent SIGTERM never truncates async disposeAll()", async () => {
+    const { createGatewayServer } = await import("../src/server.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { readFileSync } = await import("node:fs");
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "aq-sigterm-sf-"));
+    try {
+      const cfg = loadConfigFromEnv({
+        HOST: "127.0.0.1",
+        PORT: "0",
+        DATA_DIR: tmpDir,
+        AUTO_ENSURE_CODING_AGENT: "false",
+        ENABLE_UPDATE_CHECK: "false",
+      });
+      const gw = createGatewayServer({ config: cfg });
+      await new Promise<void>((resolve) => gw.server.listen(0, "127.0.0.1", () => resolve()));
+
+      // Intercept engine.disposeAll with an async delay to simulate pending shutdown cleanup
+      let disposeCalls = 0;
+      let disposeFinished = false;
+      const origDisposeAll = gw.engine.disposeAll.bind(gw.engine);
+      gw.engine.disposeAll = async () => {
+        disposeCalls += 1;
+        await new Promise((r) => setTimeout(r, 60));
+        await origDisposeAll();
+        disposeFinished = true;
+      };
+
+      // Simulate double SIGTERM calling close() twice concurrently
+      const p1 = gw.close();
+      const p2 = gw.close();
+      assert.strictEqual(p1, p2, "Concurrent gw.close() calls must return the exact same single-flight Promise");
+      let p2ResolvedEarly = false;
+      await p2.then(() => {
+        if (!disposeFinished) p2ResolvedEarly = true;
+      });
+      await p1;
+
+      assert.equal(disposeCalls, 1, "engine.disposeAll() must execute exactly once under double close/SIGTERM");
+      assert.equal(disposeFinished, true, "disposeAll() must finish before close() resolves");
+      assert.equal(p2ResolvedEarly, false, "2nd concurrent close() must NOT resolve early before async cleanup completes");
+
+      // Static guard: CLI SIGTERM handler in src/server.ts also uses single-flight shutdownPromise
+      const serverSrc = readFileSync(path.resolve("src/server.ts"), "utf8");
+      assert.ok(serverSrc.includes("if (shutdownPromise) return shutdownPromise;"), "CLI shutdown() must guard against double SIGTERM re-entry");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

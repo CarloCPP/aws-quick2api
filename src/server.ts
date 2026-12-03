@@ -1250,6 +1250,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
   server.requestTimeout = Math.max(120_000, config.runMaxTimeoutMs + 30_000);
   server.keepAliveTimeout = 65_000;
 
+  let closePromise: Promise<void> | null = null;
   return {
     server,
     engine,
@@ -1259,18 +1260,23 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
     usageTracker,
     usageLedger,
     traceLogger,
-    close: async () => {
-      closeAllOAuthServers();
-      await engine.disposeAll();
-      server.closeAllConnections?.();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      await keyPool.flushStateAsync().catch(() => { });
-      await keyPool.flushEnvMirrorAsync().catch(() => { });
-      keyPool.dispose();
-      clientKeys.flushStatsToDisk();
-      usageLedger.flush();
-      await traceLogger.flushAsync().catch(() => { });
-      traceLogger.flush();
+    close: () => {
+      if (!closePromise) {
+        closePromise = (async () => {
+          closeAllOAuthServers();
+          await engine.disposeAll();
+          server.closeAllConnections?.();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+          await keyPool.flushStateAsync().catch(() => { });
+          await keyPool.flushEnvMirrorAsync().catch(() => { });
+          keyPool.dispose();
+          clientKeys.flushStatsToDisk();
+          usageLedger.flush();
+          await traceLogger.flushAsync().catch(() => { });
+          traceLogger.flush();
+        })();
+      }
+      return closePromise;
     }
   };
 }
@@ -1458,10 +1464,18 @@ if (isMain) {
     console.error(JSON.stringify({ event: "uncaught_exception", message: redactSecrets(err.message) }));
   });
 
-  const shutdown = async (sig: string) => {
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = (sig: string) => {
+    if (shutdownPromise) return shutdownPromise;
     console.log(JSON.stringify({ event: "gateway_shutdown", signal: sig }));
-    await instance.close();
-    process.exit(0);
+    shutdownPromise = (async () => {
+      try {
+        await instance.close();
+      } finally {
+        process.exit(0);
+      }
+    })();
+    return shutdownPromise;
   };
 
   process.on("SIGINT", () => void shutdown("SIGINT"));
