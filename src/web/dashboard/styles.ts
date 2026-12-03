@@ -95,6 +95,17 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       width: 12px; height: 12px; color: var(--fg-muted); pointer-events: none; transition: transform 0.14s ease;
     }
     .c-sel-trigger.open + .c-sel-chev { transform: translateY(-50%) rotate(180deg); }
+    .c-sel-wrap.has-clear .c-sel-chev { display: none; }
+    .c-sel-clear {
+      position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+      width: 18px; height: 18px; padding: 0; border: none; border-radius: 99px;
+      background: transparent; color: var(--fg-muted);
+      display: none; align-items: center; justify-content: center; cursor: pointer;
+      transition: background-color 0.12s, color 0.12s;
+    }
+    .c-sel-wrap.has-clear .c-sel-clear { display: inline-flex; }
+    .c-sel-clear:hover { background: var(--subtle); color: var(--fg); }
+    .c-sel-clear svg { width: 11px; height: 11px; pointer-events: none; }
     .c-sel-menu {
       position: fixed; z-index: 120; display: none;
       background: var(--panel); color: var(--fg); border: 1px solid var(--border-strong);

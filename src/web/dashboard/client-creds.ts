@@ -66,11 +66,26 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
         }
         if (kw) {
           const idt = s.identity || {};
-          const hay = ((s.label || "") + " " + (s.group || "") + " " + (s.maskedKey || "") + " " + (s.maskedProxy || "") + " " + (s.chatAgentId || "") + " " + (idt.userEmail || "") + " " + (idt.displayName || "")).toLowerCase();
+          const planRaw = s.quota && s.quota.membershipType ? String(s.quota.membershipType) : "";
+          const planLabel = typeof shortPlan === "function" ? shortPlan(planRaw) : planRaw;
+          const hay = ((s.label || "") + " " + (s.group || "") + " " + (s.maskedKey || "") + " " + (s.maskedProxy || "") + " " + (s.chatAgentId || "") + " " + (idt.userEmail || "") + " " + (idt.displayName || "") + " " + planRaw + " " + planLabel).toLowerCase();
           if (!hay.includes(kw)) return false;
         }
         return true;
       });
+      const getSlotPlanSortMeta = (s) => {
+        const raw = s && s.quota && s.quota.membershipType ? String(s.quota.membershipType) : "";
+        const neat = (typeof shortPlan === "function" ? shortPlan(raw) : raw)
+          .replace(/[_-]+/g, " ")
+          .replace(/\\s+tier$/i, "")
+          .trim()
+          .toLowerCase();
+        if (!neat) return { rank: 0, name: "" };
+        if (/enterprise/i.test(neat)) return { rank: 5, name: neat };
+        if (/pro|plus|paid|advanced/i.test(neat)) return { rank: 4, name: neat };
+        if (/trial/i.test(neat)) return { rank: 3, name: neat };
+        return { rank: 2, name: neat };
+      };
       list.sort((a, b) => {
         if (sortBy === "oldest") return (a.addedAt || 0) - (b.addedAt || 0);
         if (sortBy === "quota") {
@@ -82,6 +97,16 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
         if (sortBy === "requests") {
           const diff = (b.totalSelected || 0) - (a.totalSelected || 0);
           if (diff !== 0) return diff;
+          return (b.addedAt || 0) - (a.addedAt || 0);
+        }
+        if (sortBy === "plan") {
+          const pa = getSlotPlanSortMeta(a);
+          const pb = getSlotPlanSortMeta(b);
+          if (pb.rank !== pa.rank) return pb.rank - pa.rank;
+          if (pa.name !== pb.name) return pa.name.localeCompare(pb.name);
+          const ra = a.quota && a.quota.premiumApiPool && a.quota.premiumApiPool.remainingPercent != null ? a.quota.premiumApiPool.remainingPercent : -1;
+          const rb = b.quota && b.quota.premiumApiPool && b.quota.premiumApiPool.remainingPercent != null ? b.quota.premiumApiPool.remainingPercent : -1;
+          if (rb !== ra) return rb - ra;
           return (b.addedAt || 0) - (a.addedAt || 0);
         }
         return (b.addedAt || 0) - (a.addedAt || 0);
@@ -241,6 +266,11 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
         if ($("credSearchInput")) $("credSearchInput").value = "";
         if ($("credGroupFilter")) { $("credGroupFilter").value = "all"; syncSelectUi($("credGroupFilter")); }
         if ($("credStatusFilter")) $("credStatusFilter").value = "all";
+        if ($("credSortFilter")) {
+          $("credSortFilter").value = "newest";
+          lsSet("aq_cred_sort", "newest");
+          syncSelectUi($("credSortFilter"));
+        }
         selectedCredStatuses.clear();
         persistCredStatusSelection();
         renderCredStatusMs();
@@ -363,7 +393,10 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
       };
     }
     if ($("credSearchInput")) $("credSearchInput").oninput = renderCredTable;
-    if ($("credGroupFilter")) $("credGroupFilter").onchange = renderCredTable;
+    if ($("credGroupFilter")) $("credGroupFilter").onchange = () => {
+      if (typeof syncSelectUi === "function") syncSelectUi($("credGroupFilter"));
+      renderCredTable();
+    };
     const restoreSelectPref = (sel, key) => {
       if (!sel) return;
       const saved = lsGet(key);
@@ -380,6 +413,7 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
     };
     if ($("credSortFilter")) $("credSortFilter").onchange = () => {
       lsSet("aq_cred_sort", $("credSortFilter").value);
+      if (typeof syncSelectUi === "function") syncSelectUi($("credSortFilter"));
       renderCredTable();
     };
     if ($("ovManageCredsBtn")) $("ovManageCredsBtn").onclick = () => switchTab("credentials");

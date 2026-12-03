@@ -351,6 +351,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "最早导入优先": "Oldest First",
       "剩余额度最多": "Most Quota Left",
       "调度次数最多": "Most Requests",
+      "按套餐等级优先": "Plan Tier First",
       "清理会话": "Clear Sessions",
       "导入 JSON": "Import JSON",
       "导出 JSON": "Export JSON",
@@ -400,6 +401,11 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       const opt = sel.options[sel.selectedIndex] || sel.options[0];
       sel._cSelLbl.textContent = opt ? opt.textContent : "";
       if (sel.classList.contains("mono")) sel._cSelTrigger.classList.add("mono");
+      const clearDef = sel.getAttribute("data-clear-default");
+      if (clearDef !== null && sel._cSelWrap) {
+        const canClear = Boolean(sel.value && sel.value !== clearDef);
+        sel._cSelWrap.classList.toggle("has-clear", canClear);
+      }
     }
     function enhanceSelect(sel) {
       if (!sel || (sel.getAttribute && sel.getAttribute("data-no-enhance") === "1")) return;
@@ -429,6 +435,26 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       wrap.appendChild(sel);
       wrap.appendChild(trigger);
       wrap.appendChild(chev);
+      const clearDef = sel.getAttribute("data-clear-default");
+      if (clearDef !== null) {
+        const clearBtn = document.createElement("button");
+        clearBtn.type = "button";
+        clearBtn.className = "c-sel-clear";
+        clearBtn.title = tr("恢复默认", "Reset to default");
+        clearBtn.setAttribute("aria-label", tr("恢复默认", "Reset to default"));
+        clearBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+        clearBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          closeCSelMenu();
+          if (sel.value !== clearDef) {
+            sel.value = clearDef;
+            sel.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+          syncSelectUi(sel);
+        });
+        wrap.appendChild(clearBtn);
+        sel._cSelClear = clearBtn;
+      }
       sel.classList.add("c-sel-native");
       sel.tabIndex = -1;
       sel.setAttribute("aria-hidden", "true");

@@ -329,7 +329,7 @@ export const DASHBOARD_MARKUP = `
               <div class="batch-bar-row" id="credFilterRow">
                 <div class="batch-bar-group">
                   <input id="credSearchInput" type="text" placeholder="搜邮箱 / 备注 / 分组 / 代理..." style="width:210px;" />
-                  <select id="credGroupFilter">
+                  <select id="credGroupFilter" data-clear-default="all">
                     <option value="all">全部分组</option>
                     <option value="__ungrouped__">未分组</option>
                   </select>
@@ -351,11 +351,12 @@ export const DASHBOARD_MARKUP = `
                     </button>
                     <div class="ms-menu" id="credStatusMsMenu" role="group" aria-label="按账号状态多选筛选"></div>
                   </div>
-                  <select id="credSortFilter">
+                  <select id="credSortFilter" data-clear-default="newest">
                     <option value="newest">最新导入优先</option>
                     <option value="oldest">最早导入优先</option>
                     <option value="quota">剩余额度最多</option>
                     <option value="requests">调度次数最多</option>
+                    <option value="plan">按套餐等级优先</option>
                   </select>
                   <button type="button" class="btn-xs btn-ghost" id="credResetFiltersBtn" style="display:none;">重置筛选</button>
                 </div>
