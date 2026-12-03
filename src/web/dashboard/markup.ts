@@ -541,10 +541,11 @@ export const DASHBOARD_MARKUP = `
           <div class="panel-box">
             <div class="panel-hdr">
               <div>
-                <h2>账号分配与防误拦策略</h2>
-                <p>所有配置修改后立即热生效并自动持久化保存，无需手动点击保存或重启服务</p>
+                <h2>常用路由与兼容策略</h2>
+                <p>修改后立即热生效并自动保存，无需重启服务</p>
               </div>
               <div style="display:flex;align-items:center;gap:8px;">
+                <button type="button" class="btn-xs btn-ghost" id="resetRoutingDefaultsBtn" style="display:none;" title="仅将本面板路由与策略恢复为出厂默认值">恢复默认</button>
                 <span class="autosave-pill saved" id="routingAutoSaveStatus" aria-live="polite">✓ 已自动保存</span>
                 <button class="btn-solid" id="saveRoutingBtn" style="display:none;" aria-hidden="true">保存配置</button>
               </div>
@@ -552,79 +553,90 @@ export const DASHBOARD_MARKUP = `
 
             <div class="setting-row">
               <div class="setting-info">
-                <h3>多账号分配方式</h3>
-                <p>决定每次对话交给哪个账号处理。推荐「智能按余量分配」，自动挑额度最充足、当前最空闲的健康账号。</p>
-              </div>
-              <select id="cfgLbStrategy" style="width:264px;min-width:264px;flex-shrink:0;" aria-label="多账号分配方式">
-                <option value="quota-aware">智能按余量分配（推荐 · 最空闲）</option>
-                <option value="least-busy">按空闲优先（谁最闲给谁）</option>
-                <option value="round-robin">依次轮流使用（均匀轮询）</option>
-              </select>
-            </div>
-
-            <div class="setting-row">
-              <div class="setting-info">
-                <h3>同一对话固定用同一账号</h3>
-                <p>开启后，同一个聊天窗口在有效期内会一直用同一个账号续聊（响应更快、上下文不断层）；原账号没额度或限流时会自动换到其他健康账号。</p>
-              </div>
-              <div style="display:flex;align-items:center;gap:12px;">
-                <label for="cfgAffinityTtl" style="font-size:12px;color:var(--fg-muted);">保留时长(秒):</label>
-                <input id="cfgAffinityTtl" type="number" min="60" max="86400" style="width:90px;" class="mono" />
-                <label class="switch"><input type="checkbox" id="cfgAffinityEnabled" aria-label="开启粘性会话" /><span class="slider"></span></label>
-              </div>
-            </div>
-
-            <div class="setting-row">
-              <div class="setting-info">
-                <h3>账号失效或没额度时自动跳过</h3>
-                <p>某个账号额度用完或登录过期时，当前对话会无感切到其他健康账号继续回答，同时自动暂停故障账号（等额度重置后会自动恢复）。</p>
-              </div>
-              <label class="switch"><input type="checkbox" id="cfgAutoDisable" aria-label="自动熔断故障账号" /><span class="slider"></span></label>
-            </div>
-
-            <div class="setting-row">
-              <div class="setting-info">
                 <h3>无痕隐私模式（不留云端记录）</h3>
-                <p>默认开启。聊天内容不会保存到 AWS Quick 云端历史记录，隐私更安全；如果关闭，对话会留在云端，之后可在「凭证与额度池」一键清空。</p>
+                <p>普通通道不保存云端历史；关闭后对话留存云端，可在「凭证与额度池」一键清空。</p>
               </div>
               <label class="switch"><input type="checkbox" id="cfgIncognitoMode" checked aria-label="无痕隐私模式" /><span class="slider"></span></label>
             </div>
 
             <div class="setting-row">
               <div class="setting-info">
-                <h3>自动配置编程专用助手 <code class="env-chip" title="对应 .env 配置项">AUTO_ENSURE_CODING_AGENT</code></h3>
-                <p>默认开启。首次使用新账号时自动创建并绑定轻量编程助手，让写代码和调用工具更稳定；点右侧可自定义默认提示词。</p>
+                <h3>客户端系统提示词兼容模式 <code class="env-chip" title="对应 .env 配置项">SANITIZE_CLIENT_SYSTEM_PROMPT</code></h3>
+                <p id="sanitizeModeHint">原样保留客户端提示词，改动最小，适合普通聊天和常规 API 调用。</p>
               </div>
-              <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                <span id="agentPromptStateBadge" class="tag">默认模板</span>
-                <button type="button" class="btn-xs" id="editAgentPromptBtn">编辑模板</button>
-                <label class="switch"><input type="checkbox" id="cfgAutoEnsureCodingAgent" checked aria-label="自动配置编程专用助手" /><span class="slider"></span></label>
-              </div>
+              <select id="cfgSanitizeClientSystemPrompt" style="width:276px;min-width:276px;flex-shrink:0;" aria-label="客户端系统提示词兼容模式">
+                <option value="false">标准兼容（默认 · 最小改动）</option>
+                <option value="whitelist">白名单瘦身（重型 IDE / smart 推荐）</option>
+                <option value="strip">纯净模式（抗误拦最强 · 仅保留工具）</option>
+              </select>
             </div>
 
             <div class="setting-row">
               <div class="setting-info">
                 <h3>在思考过程顶部显示实际模型 <code class="env-chip" title="对应 .env 配置项">SHOW_ROUTED_MODEL_IN_THINKING</code></h3>
-                <p>默认开启（推荐）。开启深度思考时，会在思考内容第一行标出实际命中的底层模型和思考档位，方便核对有没有走错模型；普通不思考的对话不会额外插字。</p>
+                <p>在思考块第一行标出实际命中的底层模型与思考档位，便于核对路由结果。</p>
               </div>
-              <select id="cfgShowRoutedModel" style="width:264px;min-width:264px;flex-shrink:0;" aria-label="在思考过程顶部显示实际模型">
+              <select id="cfgShowRoutedModel" style="width:276px;min-width:276px;flex-shrink:0;" aria-label="在思考过程顶部显示实际模型">
                 <option value="true">仅思考时显示（默认 · 推荐）</option>
                 <option value="always">每次对话都显示（强制全显）</option>
                 <option value="false">不显示（仅后台日志记录）</option>
               </select>
             </div>
+          </div>
 
-            <div class="setting-row">
-              <div class="setting-info">
-                <h3>客户端系统提示词兼容模式 <code class="env-chip" title="对应 .env 配置项">SANITIZE_CLIENT_SYSTEM_PROMPT</code></h3>
-                <p>默认档保持最小改动（纯聊天 100% 原样透传，带工具仅剔除第三方 CLI/IDE 品牌身份撞车句）；重型 IDE、公益站或 quick-smart 推荐切换为「白名单瘦身」（完整保留目录、项目规则、自定义 Skills 与全部工具）。</p>
-                <div id="sanitizeModeHint" class="setting-hint">当前效果：纯聊天 100% 原样透传；带工具时仅剔除第三方 CLI/IDE 品牌身份撞车句，不删任何业务规则（默认 · 最小改动）。</div>
+          <div class="panel-box adv-collapse-box" id="advRoutingBox">
+            <button type="button" class="adv-collapse-hdr" id="advRoutingToggleBtn" aria-expanded="false" aria-controls="advRoutingBody">
+              <span class="adv-collapse-left">
+                <svg class="adv-collapse-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>
+                <span class="adv-collapse-title">高级调度与助手配置</span>
+                <span class="adv-collapse-count">4 项</span>
+              </span>
+              <span class="adv-collapse-summary" id="advRoutingSummary">按余量分配 · 粘性 3600s · 自动熔断 · 默认助手</span>
+            </button>
+            <div class="adv-collapse-body" id="advRoutingBody">
+              <div class="setting-row">
+                <div class="setting-info">
+                  <h3>多账号分配方式</h3>
+                  <p>推荐「智能按余量分配」，自动挑选额度最充足且当前最空闲的健康账号。</p>
+                </div>
+                <select id="cfgLbStrategy" style="width:276px;min-width:276px;flex-shrink:0;" aria-label="多账号分配方式">
+                  <option value="quota-aware">智能按余量分配（推荐 · 最空闲）</option>
+                  <option value="least-busy">按空闲优先（谁最闲给谁）</option>
+                  <option value="round-robin">依次轮流使用（均匀轮询）</option>
+                </select>
               </div>
-              <select id="cfgSanitizeClientSystemPrompt" style="width:264px;min-width:264px;flex-shrink:0;" aria-label="客户端系统提示词兼容模式">
-                <option value="false">标准兼容（默认 · 最小改动）</option>
-                <option value="whitelist">白名单瘦身（重型 IDE / smart 推荐）</option>
-                <option value="strip">纯净模式（抗误拦最强 · 仅保留工具）</option>
-              </select>
+
+              <div class="setting-row">
+                <div class="setting-info">
+                  <h3>同一对话固定用同一账号</h3>
+                  <p>有效期内同会话复用同一账号续聊（热缓存更快）；原账号受限时自动切往其他健康账号。</p>
+                </div>
+                <div style="display:flex;align-items:center;gap:12px;">
+                  <label for="cfgAffinityTtl" style="font-size:12px;color:var(--fg-muted);">保留时长(秒):</label>
+                  <input id="cfgAffinityTtl" type="number" min="60" max="86400" style="width:90px;" class="mono" />
+                  <label class="switch"><input type="checkbox" id="cfgAffinityEnabled" aria-label="开启粘性会话" /><span class="slider"></span></label>
+                </div>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-info">
+                  <h3>账号失效或没额度时自动跳过</h3>
+                  <p>遇到耗尽或登录过期的账号时无感切换并自动暂停，待额度重置后自动恢复。</p>
+                </div>
+                <label class="switch"><input type="checkbox" id="cfgAutoDisable" aria-label="自动熔断故障账号" /><span class="slider"></span></label>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-info">
+                  <h3>自动配置编程专用助手 <code class="env-chip" title="对应 .env 配置项">AUTO_ENSURE_CODING_AGENT</code></h3>
+                  <p>首次使用新账号时自动创建并绑定轻量编程助手，提升代码与工具稳定性。</p>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                  <span id="agentPromptStateBadge" class="tag">默认模板</span>
+                  <button type="button" class="btn-xs" id="editAgentPromptBtn">编辑模板</button>
+                  <label class="switch"><input type="checkbox" id="cfgAutoEnsureCodingAgent" checked aria-label="自动配置编程专用助手" /><span class="slider"></span></label>
+                </div>
+              </div>
             </div>
           </div>
 

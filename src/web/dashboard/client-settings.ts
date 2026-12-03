@@ -26,6 +26,8 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         sessionAffinityTtlSeconds: ttlSeconds,
         autoDisableExhaustedKeys: $("cfgAutoDisable") ? $("cfgAutoDisable").checked : true,
         incognitoMode: $("cfgIncognitoMode") ? $("cfgIncognitoMode").checked : true,
+        taskLaneEnabled: $("cfgTaskLaneEnabled") ? $("cfgTaskLaneEnabled").checked : false,
+        taskLaneStateful: $("cfgTaskLaneStateful") ? $("cfgTaskLaneStateful").checked : true,
         autoEnsureCodingAgent: $("cfgAutoEnsureCodingAgent") ? $("cfgAutoEnsureCodingAgent").checked : true,
         customAgentPrompt: isBuiltInDefault ? "" : promptVal,
         showRoutedModelInThinking: $("cfgShowRoutedModel") ? $("cfgShowRoutedModel").value : "true",
@@ -49,6 +51,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         if ($("mStrategyTag") && $("cfgLbStrategy")) {
           $("mStrategyTag").textContent = $("cfgLbStrategy").value;
         }
+        if (typeof window.__syncAdvRoutingSummary === "function") window.__syncAdvRoutingSummary();
         notify(toastMsg || tr("策略已自动保存并热生效。", "Setting saved and applied."));
       } catch (e) {
         if (seq !== routingSaveSeq) return;
@@ -94,11 +97,120 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
           : tr("已关闭无痕隐私模式并自动保存。", "Incognito Privacy Mode disabled & saved."));
       };
     }
+    if ($("cfgTaskLaneEnabled")) {
+      $("cfgTaskLaneEnabled").onchange = async () => {
+        const wantOn = $("cfgTaskLaneEnabled").checked;
+        if ($("cfgTaskLaneStateful")) $("cfgTaskLaneStateful").disabled = !wantOn;
+        if ($("taskLaneStatefulRow")) {
+          $("taskLaneStatefulRow").classList.toggle("is-collapsed", !wantOn);
+          $("taskLaneStatefulRow").setAttribute("aria-hidden", wantOn ? "false" : "true");
+        }
+        await saveRoutingSettingsNow(wantOn
+          ? tr("已热启用 Opus 5.5 通道（quick-opus55）并自动保存。", "Opus 5.5 task lane enabled & saved (hot-applied).")
+          : tr("已热关闭 Opus 5.5 通道，已切回原版反代模式。", "Opus 5.5 task lane disabled (reverted to cloud lane)."));
+        if (typeof loadModelsCatalog === "function") void loadModelsCatalog(false);
+      };
+    }
+    if ($("cfgTaskLaneStateful")) {
+      $("cfgTaskLaneStateful").onchange = () => {
+        const wantOn = $("cfgTaskLaneStateful").checked;
+        void saveRoutingSettingsNow(wantOn
+          ? tr("Opus 5.5 已切换为热持续会话（闲置自动硬清）。", "Opus 5.5 set to stateful warm sessions (auto-purge on idle).")
+          : tr("Opus 5.5 已切换为单轮无痕模式（每轮用完即硬清）。", "Opus 5.5 set to stateless mode (auto-purge every turn)."));
+      };
+    }
     if ($("cfgAutoEnsureCodingAgent")) {
       $("cfgAutoEnsureCodingAgent").onchange = () => void saveRoutingSettingsNow(tr("自动编程助手策略已自动保存。", "Coding assistant policy saved."));
     }
     if ($("cfgShowRoutedModel")) {
       $("cfgShowRoutedModel").onchange = () => void saveRoutingSettingsNow(tr("思考顶部模型标注策略已自动保存。", "Thinking header model display saved."));
+    }
+
+    window.__syncAdvRoutingSummary = () => {
+      const el = $("advRoutingSummary");
+      if (!el) return;
+      const lb = $("cfgLbStrategy") ? $("cfgLbStrategy").value : "quota-aware";
+      const lbTxt = lb === "least-busy"
+        ? tr("空闲优先", "Least Busy")
+        : lb === "round-robin"
+          ? tr("均匀轮询", "Round Robin")
+          : tr("按余量分配", "Quota-Aware");
+      const affOn = $("cfgAffinityEnabled") ? $("cfgAffinityEnabled").checked : true;
+      const ttl = $("cfgAffinityTtl") ? (parseInt($("cfgAffinityTtl").value, 10) || 3600) : 3600;
+      const affTxt = affOn ? tr("粘性 " + ttl + "s", "Sticky " + ttl + "s") : tr("粘性关", "Sticky Off");
+      const autoDis = $("cfgAutoDisable") ? $("cfgAutoDisable").checked : true;
+      const disTxt = autoDis ? tr("自动熔断", "Auto-Failover") : tr("熔断关", "Failover Off");
+      const agentOn = $("cfgAutoEnsureCodingAgent") ? $("cfgAutoEnsureCodingAgent").checked : true;
+      const hasCustom = Boolean(window.__activeCustomAgentPrompt && window.__activeCustomAgentPrompt.trim());
+      const agentTxt = !agentOn
+        ? tr("助手关", "Agent Off")
+        : hasCustom
+          ? tr("自定义助手", "Custom Agent")
+          : tr("默认助手", "Default Agent");
+      el.textContent = [lbTxt, affTxt, disTxt, agentTxt].join(" · ");
+      if (typeof window.__syncResetRoutingBtn === "function") window.__syncResetRoutingBtn();
+    };
+    window.__syncResetRoutingBtn = () => {
+      const btn = $("resetRoutingDefaultsBtn");
+      if (!btn) return;
+      const cur = collectRoutingSettingsPayload();
+      const hasTaskLane = Boolean($("cfgTaskLaneEnabled"));
+      const isModified =
+        cur.lbStrategy !== "quota-aware" ||
+        cur.sessionAffinityEnabled !== true ||
+        Number(cur.sessionAffinityTtlSeconds) !== 3600 ||
+        cur.autoDisableExhaustedKeys !== true ||
+        cur.incognitoMode !== true ||
+        cur.autoEnsureCodingAgent !== true ||
+        Boolean(cur.customAgentPrompt && cur.customAgentPrompt.trim()) ||
+        (cur.showRoutedModelInThinking || "true") !== "true" ||
+        (cur.sanitizeClientSystemPrompt || "false") !== "false" ||
+        (hasTaskLane && (cur.taskLaneEnabled === true || cur.taskLaneStateful === false));
+      btn.style.display = isModified ? "inline-flex" : "none";
+    };
+    if ($("resetRoutingDefaultsBtn")) {
+      $("resetRoutingDefaultsBtn").onclick = async () => {
+        const ok = await uiConfirm({
+          title: tr("恢复本面板默认设置", "Reset Routing Panel Defaults"),
+          desc: tr(
+            "仅将「路由与亲和策略」面板内的设置项恢复为出厂默认值（不改动账号凭证、网关子密钥、模型开关与请求日志）。确认继续吗？",
+            "Reset ONLY the settings in this Routing & Policy panel back to factory defaults? Accounts, sub-keys, model toggles, and logs will NOT be affected."
+          ),
+          okText: tr("恢复默认", "Reset Defaults")
+        });
+        if (!ok) return;
+        if ($("cfgLbStrategy")) { $("cfgLbStrategy").value = "quota-aware"; syncSelectUi($("cfgLbStrategy")); }
+        if ($("cfgAffinityEnabled")) $("cfgAffinityEnabled").checked = true;
+        if ($("cfgAffinityTtl")) $("cfgAffinityTtl").value = "3600";
+        if ($("cfgAutoDisable")) $("cfgAutoDisable").checked = true;
+        if ($("cfgIncognitoMode")) $("cfgIncognitoMode").checked = true;
+        if ($("cfgTaskLaneEnabled")) $("cfgTaskLaneEnabled").checked = false;
+        if ($("cfgTaskLaneStateful")) {
+          $("cfgTaskLaneStateful").checked = true;
+          $("cfgTaskLaneStateful").disabled = true;
+        }
+        if ($("taskLaneStatefulRow")) {
+          $("taskLaneStatefulRow").classList.add("is-collapsed");
+          $("taskLaneStatefulRow").setAttribute("aria-hidden", "true");
+        }
+        if ($("cfgAutoEnsureCodingAgent")) $("cfgAutoEnsureCodingAgent").checked = true;
+        window.__activeCustomAgentPrompt = "";
+        if ($("cfgShowRoutedModel")) { $("cfgShowRoutedModel").value = "true"; syncSelectUi($("cfgShowRoutedModel")); }
+        if ($("cfgSanitizeClientSystemPrompt")) { $("cfgSanitizeClientSystemPrompt").value = "false"; syncSelectUi($("cfgSanitizeClientSystemPrompt")); }
+        if (typeof window.__syncPromptUiState === "function") window.__syncPromptUiState();
+        if (typeof window.__syncAdvRoutingSummary === "function") window.__syncAdvRoutingSummary();
+        await saveRoutingSettingsNow(tr("已恢复本面板默认设置并自动保存。", "Routing & policy settings restored to defaults."));
+        if (typeof loadModelsCatalog === "function") void loadModelsCatalog(false);
+      };
+    }
+    if ($("advRoutingToggleBtn") && $("advRoutingBox")) {
+      $("advRoutingToggleBtn").onclick = () => {
+        const isOpen = $("advRoutingBox").classList.toggle("open");
+        $("advRoutingToggleBtn").setAttribute("aria-expanded", isOpen ? "true" : "false");
+        if (isOpen && $("cfgLbStrategy") && typeof syncSelectUi === "function") {
+          syncSelectUi($("cfgLbStrategy"));
+        }
+      };
     }
 
     window.__syncSanitizeModeHint = () => {
@@ -108,29 +220,30 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
       const mode = selEl.value || "false";
       if (mode === "true") {
         hintEl.textContent = tr(
-          "当前效果（旧版兼容档）：以黑名单规则柔化重型 IDE 外壳并保留项目规则；建议直接切换为「白名单瘦身」获得更稳防误拦与更低 Token 消耗。",
-          "Active effect (Legacy Compat): Softens heavy IDE boilerplate via legacy blacklist rules while keeping project rules; switching to Whitelist Diet is recommended for stronger stability and lower token overhead."
+          "旧版柔化规则，保留项目规则；建议改选「白名单瘦身」获得更稳体验。",
+          "Legacy compat mode keeping project rules; Whitelist Diet is recommended."
         );
       } else if (mode === "whitelist") {
         hintEl.textContent = tr(
-          "当前效果：纯聊天、自建业务 API 与全部工具/MCP 完整保留；遇到 Codex CLI / Claude Code / Cursor 等重型 IDE 外壳时仅白名单提取工作目录、CLAUDE.md / AGENTS.md 规则、自定义 Skills 与 ToolSearch 列表，彻底剥离 10–28KB 第三方外壳样板，显著降低 smart 拒答。",
-          "Active effect: Preserves plain chat, bespoke business prompts, and all tools/MCP; for heavy coding IDEs (Codex CLI / Claude Code / Cursor), extracts ONLY cwd/env, CLAUDE.md / AGENTS.md rules, custom Skills, and ToolSearch index while dropping 10–28KB foreign IDE boilerplate."
+          "自动精简 Claude Code / Cursor 等 IDE 冗余外壳，保留项目规则与工具，减少拒答（推荐）。",
+          "Distills heavy IDE shells (Claude Code / Cursor / Codex) while keeping project rules & tools (recommended)."
         );
       } else if (mode === "strip") {
         hintEl.textContent = tr(
-          "当前效果：彻底丢弃客户端系统提示词，仅保留工具定义与 JSON 格式约束；抗误拦最强、延迟最低，但会忽略 CLAUDE.md 等自定义规则。",
-          "Active effect: Drops client system prompts completely, keeping only tool definitions and JSON format constraints. Strongest anti-block and lowest latency, but ignores CLAUDE.md / AGENTS.md."
+          "仅保留工具定义，完全忽略客户端系统提示词；防误拦最强，但会忽略自定义规则。",
+          "Keeps only tool schemas and drops client system prompts; strongest anti-block but ignores custom rules."
         );
       } else {
         hintEl.textContent = tr(
-          "当前效果：纯聊天 100% 原样透传；带工具时仅剔除第三方 CLI/IDE 品牌身份撞车句，不删任何业务规则（默认 · 最小改动）。",
-          "Active effect: 100% verbatim passthrough on plain chat; on tool turns only strips conflicting 3rd-party CLI/IDE brand identity lines without touching business rules (default · minimal)."
+          "原样保留客户端提示词，改动最小，适合普通聊天和常规 API 调用。",
+          "Preserves client system prompts with minimal edits; ideal for plain chat and standard APIs."
         );
       }
     };
 
     window.__syncPromptUiState = () => {
       window.__syncSanitizeModeHint();
+      if (typeof window.__syncResetRoutingBtn === "function") window.__syncResetRoutingBtn();
       const hasCustomAgent = !!(window.__activeCustomAgentPrompt && window.__activeCustomAgentPrompt.trim() && window.__activeCustomAgentPrompt.trim() !== (window.__defaultCustomAgentPrompt || "").trim());
       if ($("agentPromptStateBadge")) {
         $("agentPromptStateBadge").textContent = hasCustomAgent ? tr("已自定义", "Custom") : tr("默认模板", "Default");

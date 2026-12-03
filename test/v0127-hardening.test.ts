@@ -2560,7 +2560,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     const html = renderDashboardHtml("/dashboard", "test-nonce");
     assert.ok(html.includes('value="whitelist"'));
     assert.ok(html.includes("白名单瘦身（重型 IDE / smart 推荐）"));
-    assert.ok(html.includes("Whitelist Diet (Heavy IDE / smart Recommended)"));
+    assert.ok(html.includes("Whitelist Diet (IDE / smart)"));
   });
 
   it("never leaks raw cloud_tool_hijack mid-stream on smart/balanced after client text was already streamed", async () => {

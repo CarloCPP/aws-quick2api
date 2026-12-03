@@ -1102,6 +1102,7 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
         $("cfgShowRoutedModel").value = settings.showRoutedModelInThinking || "true";
         syncSelectUi($("cfgShowRoutedModel"));
       }
+      if (typeof window.__syncAdvRoutingSummary === "function") window.__syncAdvRoutingSummary();
       if ($("cfgSanitizeClientSystemPrompt")) {
         const sel = $("cfgSanitizeClientSystemPrompt");
         const sVal =
