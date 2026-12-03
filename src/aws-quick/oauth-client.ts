@@ -870,7 +870,7 @@ export async function resolveOAuthAccessToken(
             }),
           },
           proxyUrl,
-          { maxRetries: attempt === 0 ? 1 : 0 },
+          { maxRetries: 0 },
         );
         text = await resp.text();
         if ((resp.status === 429 || resp.status >= 500) && attempt < 1) {
@@ -1032,6 +1032,7 @@ export async function callOAuthQbsEvent(
         ...(signal ? { signal } : {}),
       },
       proxyUrl,
+      { maxRetries: 0 },
     );
     if (resp.status === 401 && !refreshedOn401) {
       await resp.text().catch(() => "");
@@ -1542,6 +1543,7 @@ export async function uploadOAuthBinaryAttachment(
         ...(signal ? { signal } : {}),
       },
       proxyUrl,
+      { maxRetries: 0 },
     );
     if (upRes.status === 401 && !refreshedOnUpload401) {
       await upRes.text().catch(() => "");

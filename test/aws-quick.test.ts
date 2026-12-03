@@ -10889,7 +10889,7 @@ describe("v0.1.25 P0 & P1 audit regression suite", () => {
           } catch (e) {
             finalErr = e;
           }
-          assert.equal(refreshCalls, 1, `broken OAuth slot must refresh at most once despite token rotation (got ${refreshCalls})`);
+          assert.equal(refreshCalls, 0, `403 OAuth slot must skip redundant engine-level OIDC refresh and fail over directly (got ${refreshCalls})`);
           assert.ok(finalErr instanceof Error && finalErr.message.includes("Healthy slot reached"), `got: ${String(finalErr)}`);
           assert.equal(pool.statusSnapshot()[0]!.autoDisabledKind, "auth");
         } finally {

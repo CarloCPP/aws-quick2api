@@ -1456,4 +1456,137 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       await new Promise<void>((resolve) => wss.close(() => resolve()));
     }
   });
+
+  it("retry slimming: 1-account transient retry skips self-cooldown (<1.5s), 2-account pool fails fast without 3rd retry, 403 skips OIDC refresh, and HTTP retry callers pass maxRetries:0", async () => {
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { WebSocketServer, default: WsClient } = await import("ws");
+    const { readFileSync } = await import("node:fs");
+
+    // 1. Single-account transient WS drop recovers via 1-shot retry in <1500ms (NO 2.5-4.5s self-cooldown!)
+    let dial1 = 0;
+    const wss1 = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss1.once("listening", () => resolve()));
+    const port1 = (wss1.address() as net.AddressInfo).port;
+    const sendCloud = (ws: import("ws").WebSocket, inner: Record<string, unknown>) => {
+      const esPayload = new TextEncoder().encode(
+        JSON.stringify({ payload: Buffer.from(JSON.stringify(inner), "utf8").toString("base64") }),
+      );
+      ws.send(encodeEventStream({ ":event-type": "rawOutputEvent", ":message-type": "event" }, esPayload));
+    };
+    wss1.on("connection", (ws) => {
+      dial1 += 1;
+      const attemptNo = dial1;
+      ws.on("message", (raw) => {
+        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+        const inner = JSON.parse(Buffer.from(outer.payload?.payload || "", "base64").toString("utf8")) as {
+          type: string;
+          payload?: Record<string, unknown>;
+        };
+        if (inner.type === "session_connect") {
+          sendCloud(ws, { type: "session_established", workingSessionId: `ws-s1-${attemptNo}` });
+          sendCloud(ws, { type: "connected", payload: { user: { email: "s1@example.com" } }, _transport: { version: 1, sequence: "1" } });
+          return;
+        }
+        if (inner.type !== "user_message") return;
+        const tid = String(inner.payload?.thread_id || "t-s1");
+        if (attemptNo === 1) {
+          ws.terminate(); // transient 1006 drop
+        } else {
+          sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "RECOVERED-FAST" }, _transport: { sequence: "2" } });
+          sendCloud(ws, { type: "turn_usage", thread_id: tid, payload: { input_tokens: 5, output_tokens: 4, total_tokens: 9 }, _transport: { sequence: "3" } });
+          sendCloud(ws, { type: "message_complete", thread_id: tid, payload: { text: "RECOVERED-FAST" }, _transport: { sequence: "4" } });
+        }
+      });
+    });
+
+    const mkKey = (cid: string) =>
+      serializeOAuthCredential({
+        region: "us-east-1",
+        issuerUrl: "https://view.awsapps.com/start",
+        wsHost: "qbs-cell-slim.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+        clientId: cid,
+        clientSecret: "csec_" + cid,
+        refreshToken: "aor_" + cid,
+        accessToken: "aoa_" + cid,
+        expiresAt: Date.now() + 3_600_000,
+      });
+
+    const cfg1 = loadConfigFromEnv({ QUICK_TOKENS: mkKey("cid_slim_1"), AUTO_ENSURE_CODING_AGENT: "false" });
+    const pool1 = new UpstreamKeyPool(cfg1);
+    const eng1 = new QuickExecutionEngine({
+      config: cfg1,
+      usageTracker: new UsageTracker(),
+      webSocketFactory: () => new WsClient(`ws://127.0.0.1:${port1}`),
+    });
+    try {
+      const t0 = Date.now();
+      let out = "";
+      const turn = parseAnthropicMessagesRequest({ model: "quick-balanced", max_tokens: 64, messages: [{ role: "user", content: "hi" }] });
+      for await (const ev of eng1.executeTurnWithPool(turn, pool1)) {
+        if (ev.type === "text") out += ev.text;
+      }
+      const dt = Date.now() - t0;
+      assert.equal(out, "RECOVERED-FAST");
+      assert.equal(dial1, 2);
+      assert.ok(dt < 1800, `Single-account transient retry must NOT self-block on 2.5-4.5s cooldown (took ${dt}ms)`);
+    } finally {
+      await eng1.disposeAll();
+      await new Promise<void>((resolve) => wss1.close(() => resolve()));
+    }
+
+    // 2. Multi-account (2 keys) pool fails fast after trying both accounts (dialCount === 2, NO 3rd same-slot retry)
+    let dial2 = 0;
+    const wss2 = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss2.once("listening", () => resolve()));
+    const port2 = (wss2.address() as net.AddressInfo).port;
+    wss2.on("connection", (ws) => {
+      dial2 += 1;
+      ws.on("message", (raw) => {
+        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+        const inner = JSON.parse(Buffer.from(outer.payload?.payload || "", "base64").toString("utf8")) as { type: string };
+        if (inner.type === "session_connect") {
+          sendCloud(ws, { type: "session_established", workingSessionId: `ws-s2-${dial2}` });
+          sendCloud(ws, { type: "connected", payload: { user: { email: `s2-${dial2}@example.com` } }, _transport: { version: 1, sequence: "1" } });
+          return;
+        }
+        if (inner.type === "user_message") ws.terminate();
+      });
+    });
+
+    const cfg2 = loadConfigFromEnv({
+      QUICK_TOKENS: `${mkKey("cid_slim_2a")},${mkKey("cid_slim_2b")}`,
+      AUTO_ENSURE_CODING_AGENT: "false",
+    });
+    const pool2 = new UpstreamKeyPool(cfg2);
+    const eng2 = new QuickExecutionEngine({
+      config: cfg2,
+      usageTracker: new UsageTracker(),
+      webSocketFactory: () => new WsClient(`ws://127.0.0.1:${port2}`),
+    });
+    try {
+      const turn = parseAnthropicMessagesRequest({ model: "quick-balanced", max_tokens: 64, messages: [{ role: "user", content: "hi" }] });
+      await assert.rejects(async () => {
+        for await (const _ev of eng2.executeTurnWithPool(turn, pool2)) {
+          // consume
+        }
+      }, /502|closed|upstream|terminated|dropped/i);
+      assert.equal(dial2, 2, "2-account pool must try each account once and fail fast without a 3rd same-slot retry");
+    } finally {
+      await eng2.disposeAll();
+      await new Promise<void>((resolve) => wss2.close(() => resolve()));
+    }
+
+    // 3. Static guard: HTTP retry callers pass `{ maxRetries: 0 }` into `fetchViaOptionalProxy` (no multiplicative stacking)
+    const oauthSrc = readFileSync(path.resolve("src/aws-quick/oauth-client.ts"), "utf8");
+    const webSrc = readFileSync(path.resolve("src/aws-quick/web-client.ts"), "utf8");
+    assert.ok(!oauthSrc.includes("maxRetries: attempt === 0 ? 1 : 0"), "OIDC refresh must NOT double-retry inside proxy layer");
+    assert.ok((oauthSrc.match(/maxRetries:\s*0/g) || []).length >= 4, "oauth-client retry loops must pass maxRetries: 0");
+    assert.ok((webSrc.match(/maxRetries:\s*0/g) || []).length >= 2, "web-client retry loops must pass maxRetries: 0");
+  });
 });

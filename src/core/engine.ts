@@ -7,7 +7,7 @@ import {
   encodeCloudInputFrame,
   encodeGatewayJsonFrame,
 } from "../aws-quick/event-stream-cbor.js";
-import { cacheOAuthUserIdentity, resolveOAuthAccessToken } from "../aws-quick/oauth-client.js";
+import { cacheOAuthUserIdentity } from "../aws-quick/oauth-client.js";
 import { parseQuickCredential, stopSharedOutpost } from "../aws-quick/outpost-singleton.js";
 import type { SDKModel } from "../aws-quick/types.js";
 import {
@@ -984,8 +984,6 @@ export class QuickExecutionEngine {
     }
 
     const excluded = new Set<string>();
-    const retriedAuthRefreshKeys = new Set<string>();
-    let totalAuthRefreshRetries = 0;
     const attachmentCache = new RequestAttachmentCache();
     let requiredAccountGroup = poolOpts?.accountGroup?.trim() || undefined;
     const unsubscribeGroupRename = requiredAccountGroup
@@ -1334,10 +1332,9 @@ export class QuickExecutionEngine {
               err = fallbackErr;
             }
           }
-          let finalErr = mapSdkError(err);
-          const oauthAlreadyRefreshed = Boolean((err as { oauthAlreadyRefreshed?: boolean })?.oauthAlreadyRefreshed);
-          let msg = finalErr.message || "";
-          let {
+          const finalErr = mapSdkError(err);
+          const msg = finalErr.message || "";
+          const {
             isConnLimitErr,
             isPayloadOrContextSizeErr,
             isSessionLifecycleErr,
@@ -1351,48 +1348,6 @@ export class QuickExecutionEngine {
           // Oversized payloads/contexts are client-side 400s: fail fast without burning the account pool.
           if (isPayloadOrContextSizeErr && !hasEmittedClientText) {
             throw new GatewayError(finalErr.message, 400, "invalid_request_error");
-          }
-
-          // On 401/403 auth errors for OAuth accounts, force-refresh once per immutable OIDC clientId
-          // (never keyed by `lease.slotId`, which rotates on single-use refresh tokens) before marking auth-failed.
-          // Allowed whenever no answer text/tool call has reached the client (even if thinking already streamed
-          // before an `oobRetry` / `hijackRetry` cold dial hit an expired access token).
-          if (
-            isAuthErr &&
-            !oauthAlreadyRefreshed &&
-            canRecoverBeforeText &&
-            !turn.signal?.aborted &&
-            totalAuthRefreshRetries < 3
-          ) {
-            const parsedCred = parseQuickCredential(lease.apiKey);
-            const immutableAuthKey =
-              parsedCred.mode === "oauth" && parsedCred.oauth?.clientId
-                ? `oauth:${parsedCred.oauth.clientId}`
-                : lease.slotId;
-            if (parsedCred.mode === "oauth" && parsedCred.oauth && !retriedAuthRefreshKeys.has(immutableAuthKey)) {
-              retriedAuthRefreshKeys.add(immutableAuthKey);
-              totalAuthRefreshRetries += 1;
-              try {
-                await resolveOAuthAccessToken(parsedCred.oauth, true, lease.proxyUrl);
-                if (!turn.stream && yieldedOutput) {
-                  yield resetBufferedNonStreamState();
-                }
-                attempt -= 1;
-                continue;
-              } catch (refreshErr) {
-                finalErr = mapSdkError(refreshErr);
-                msg = finalErr.message || "";
-                ({
-                  isConnLimitErr,
-                  isPayloadOrContextSizeErr,
-                  isSessionLifecycleErr,
-                  isQuotaErr,
-                  isRateLimitErr,
-                  isAuthErr,
-                  isProxyOrConnErr,
-                } = classifyUpstreamError(finalErr));
-              }
-            }
           }
 
           const evictedParked = isConnLimitErr
@@ -1429,6 +1384,17 @@ export class QuickExecutionEngine {
             }
           }
 
+          // Single-account self-healing: decide BEFORE recording transient cooldown so the single slot
+          // does not block itself for 2.5–4.5s in `leaseKeyWithWait` before its 1-shot retry.
+          // Multi-account pools (`maxAttempts > 1`) fail over to healthy accounts instead of re-hitting failed slots.
+          const willRetrySingleSlotTransient =
+            maxAttempts === 1 &&
+            !retriedTransientSameSlot &&
+            canRecoverBeforeText &&
+            !turn.signal?.aborted &&
+            finalErr.status !== 504 &&
+            (isProxyOrConnErr || isSessionLifecycleErr);
+
           if (isQuotaErr) {
             keyPool.reportQuotaExhausted(lease.apiKey, turn.requestedModel, msg);
           } else if (isConnLimitErr) {
@@ -1438,7 +1404,9 @@ export class QuickExecutionEngine {
             const retryAfterMs = retryAfterMatch ? Number(retryAfterMatch[1]) * 1_000 : undefined;
             keyPool.reportRateLimit(lease.apiKey, retryAfterMs);
           } else if (isProxyOrConnErr) {
-            keyPool.reportTransientError(lease.apiKey);
+            if (!willRetrySingleSlotTransient) {
+              keyPool.reportTransientError(lease.apiKey);
+            }
             // Evict ONLY this failed conversation's sticky binding (leaving all other healthy
             // conversations on this account untouched) so retries never stay stuck on a busy/broken slot.
             if (turn.conversationKey) {
@@ -1480,15 +1448,7 @@ export class QuickExecutionEngine {
             }
           }
 
-          // Single-account / exhausted-pool self-healing: retry transient socket/proxy/session hiccups
-          // once on the same slot with a short jittered backoff before surfacing 502 to the caller.
-          if (
-            !retriedTransientSameSlot &&
-            canRecoverBeforeText &&
-            !turn.signal?.aborted &&
-            finalErr.status !== 504 &&
-            (isProxyOrConnErr || isSessionLifecycleErr)
-          ) {
+          if (willRetrySingleSlotTransient) {
             retriedTransientSameSlot = true;
             excluded.delete(lease.apiKey);
             const waitMs = 400 + Math.floor(Math.random() * 250);
