@@ -973,13 +973,14 @@ async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-async function callOAuthQbsEvent(
+export async function callOAuthQbsEvent(
   cred: OAuthCredential,
   path: string,
-  httpMethod: "GET" | "POST",
+  httpMethod: "GET" | "POST" | "DELETE",
   bodyObj?: Record<string, unknown>,
   proxyUrl?: string,
   signal?: AbortSignal,
+  extraQueryParams?: Record<string, string>,
 ): Promise<unknown> {
   let forceRefresh = false;
   let failedAccessToken: string | undefined;
@@ -1017,6 +1018,7 @@ async function callOAuthQbsEvent(
             invokeAgent: {
               path,
               queryParams: {
+                ...(extraQueryParams ?? {}),
                 surfaceType,
                 appVersion: QUICK_APP_VERSION,
                 _method: httpMethod,
@@ -1721,4 +1723,85 @@ export async function listOAuthCloudSessions(
     updated_at: Number(s.updated_at || 0),
     message_count: Number(s.message_count || 0),
   }));
+}
+
+/**
+ * Soft-deletes a session (`DELETE store/sessions/{id}`). Note that soft-delete alone only
+ * hides the session from lists; `purgeDeletedOAuthSessions(..., 0)` is required to erase messages.
+ */
+export async function softDeleteOAuthSession(
+  cred: OAuthCredential,
+  sessionId: string,
+  proxyUrl?: string,
+): Promise<{ deleted: boolean; deletedAt?: number }> {
+  const cleanId = sessionId.trim();
+  if (!cleanId) return { deleted: false };
+  try {
+    const data = await callOAuthQbsEvent(
+      cred,
+      `store/sessions/${encodeURIComponent(cleanId)}`,
+      "DELETE",
+      undefined,
+      proxyUrl,
+    );
+    const rec = data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : undefined;
+    const deletedAt = typeof rec?.deleted_at === "number" ? rec.deleted_at : undefined;
+    return { deleted: true, ...(deletedAt !== undefined ? { deletedAt } : {}) };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/\b404\b/.test(msg)) return { deleted: true };
+    throw err;
+  }
+}
+
+/**
+ * Hard-purges soft-deleted sessions (`POST store/sessions/purge`, `{ max_age_days }`).
+ * With `maxAgeDays = 0`, permanently erases all soft-deleted sessions and their messages.
+ */
+export async function purgeDeletedOAuthSessions(
+  cred: OAuthCredential,
+  maxAgeDays = 0,
+  proxyUrl?: string,
+): Promise<{ purged: number }> {
+  const days = Number.isFinite(maxAgeDays) ? Math.max(0, Math.trunc(maxAgeDays)) : 0;
+  const data = await callOAuthQbsEvent(
+    cred,
+    "store/sessions/purge",
+    "POST",
+    { max_age_days: days },
+    proxyUrl,
+  );
+  const rec = data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : undefined;
+  const purged = typeof rec?.purged === "number" && Number.isFinite(rec.purged) ? rec.purged : 0;
+  return { purged };
+}
+
+/**
+ * Lists thread IDs from scheduled/task runs (`GET api/runs`) so `clear-cloud-sessions`
+ * can also clean up task-stream / scheduled run threads not returned by `session_list`.
+ */
+export async function listOAuthRunThreadIds(
+  cred: OAuthCredential,
+  limit = 100,
+  proxyUrl?: string,
+): Promise<string[]> {
+  const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(200, Math.trunc(limit))) : 100;
+  const data = await callOAuthQbsEvent(
+    cred,
+    "api/runs",
+    "GET",
+    undefined,
+    proxyUrl,
+    undefined,
+    { limit: String(safeLimit) },
+  );
+  const rec = data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : undefined;
+  const runs = Array.isArray(rec?.runs) ? rec.runs : [];
+  const seen = new Set<string>();
+  for (const item of runs) {
+    const r = item && typeof item === "object" && !Array.isArray(item) ? (item as Record<string, unknown>) : undefined;
+    const tid = typeof r?.thread_id === "string" ? r.thread_id.trim() : "";
+    if (tid) seen.add(tid);
+  }
+  return [...seen];
 }

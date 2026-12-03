@@ -7,8 +7,11 @@ import {
   getOAuthFlowStatus,
   isPermanentOAuthRevocationError,
   listOAuthCloudSessions,
+  listOAuthRunThreadIds,
   parseOAuthCredential,
+  purgeDeletedOAuthSessions,
   serializeOAuthCredential,
+  softDeleteOAuthSession,
   startOAuthPkceFlow,
 } from "../aws-quick/oauth-client.js";
 import { parseQuickCredential, withSharedOutpostLock } from "../aws-quick/outpost-singleton.js";
@@ -1309,13 +1312,33 @@ export async function tryHandleWebAdminRoute(
   }
 
   const clearCloudForTarget = async (target: ReturnType<typeof keyPool.allManagedKeys>[number]) => {
+    const cred = parseQuickCredential(target.rawKey);
     const list = await listCloudSessionsForTarget(target);
-    const deleted = await engine.deleteCloudSessionsForKey(target.rawKey, list.map((s) => s.id), target.proxyUrl);
-    const remaining = Math.max(0, list.length - deleted.length);
+    const idSet = new Set(list.map((s) => s.id));
+    if (cred.mode === "oauth" && cred.oauth) {
+      const runThreadIds = await listOAuthRunThreadIds(cred.oauth, 100, target.proxyUrl).catch(() => [] as string[]);
+      for (const tid of runThreadIds) idSet.add(tid);
+    }
+    const allIds = [...idSet];
+    const deletedViaWs = allIds.length > 0
+      ? await engine.deleteCloudSessionsForKey(target.rawKey, allIds, target.proxyUrl)
+      : [];
+    const deletedSet = new Set(deletedViaWs);
+    let purged = 0;
+    if (cred.mode === "oauth" && cred.oauth) {
+      const missedIds = allIds.filter((id) => !deletedSet.has(id));
+      for (const id of missedIds.slice(0, 50)) {
+        const res = await softDeleteOAuthSession(cred.oauth, id, target.proxyUrl).catch(() => ({ deleted: false }));
+        if (res.deleted) deletedSet.add(id);
+      }
+      const purgeRes = await purgeDeletedOAuthSessions(cred.oauth, 0, target.proxyUrl).catch(() => ({ purged: 0 }));
+      purged = purgeRes.purged;
+    }
+    const remaining = Math.max(0, allIds.length - deletedSet.size);
     keyPool.updateSlotQuotaCache(target.rawKey, undefined, undefined, undefined, {
       cloudSessionCount: remaining,
     });
-    return { deleted: deleted.length, remaining };
+    return { deleted: deletedSet.size, purged, remaining };
   };
 
   if (route === "/v1/admin/keys/clear-cloud-sessions" && req.method === "POST") {
@@ -1328,8 +1351,9 @@ export async function tryHandleWebAdminRoute(
     const targets = requestedSet.size > 0
       ? allKeys.filter((k) => requestedSet.has(k.slotId))
       : allKeys;
-    const settled: Array<PromiseSettledResult<{ slotId: string; label: string; deleted: number; remaining: number }>> =
-      new Array(targets.length);
+    const settled: Array<
+      PromiseSettledResult<{ slotId: string; label: string; deleted: number; purged: number; remaining: number }>
+    > = new Array(targets.length);
     let cursor = 0;
     const workers = Array.from({ length: Math.min(4, targets.length) }, async () => {
       while (cursor < targets.length) {
@@ -1345,6 +1369,7 @@ export async function tryHandleWebAdminRoute(
     });
     await Promise.all(workers);
     let totalDeleted = 0;
+    let totalPurged = 0;
     let okCount = 0;
     let failedCount = 0;
     const results = settled.map((item, idx) => {
@@ -1352,6 +1377,7 @@ export async function tryHandleWebAdminRoute(
       if (item.status === "fulfilled") {
         okCount += 1;
         totalDeleted += item.value.deleted;
+        totalPurged += item.value.purged;
         return { ...item.value, status: "ok" as const };
       }
       failedCount += 1;
@@ -1359,6 +1385,7 @@ export async function tryHandleWebAdminRoute(
         slotId: target.slotId,
         label: target.label || target.slotId,
         deleted: 0,
+        purged: 0,
         remaining: 0,
         status: "error" as const,
         error: item.reason instanceof Error ? item.reason.message : String(item.reason),
@@ -1367,6 +1394,7 @@ export async function tryHandleWebAdminRoute(
     sendJson(res, 200, {
       ok: true,
       totalDeleted,
+      totalPurged,
       okCount,
       failedCount,
       results,
@@ -1382,7 +1410,13 @@ export async function tryHandleWebAdminRoute(
     const target = keyPool.allManagedKeys().find((k) => k.slotId === resolvedId);
     if (!target) throw new GatewayError(`Key slot '${slotId}' not found.`, 404, "not_found");
     const r = await clearCloudForTarget(target);
-    sendJson(res, 200, { ok: true, deleted: r.deleted, remaining: r.remaining, keyPool: keyPool.statusSnapshot() });
+    sendJson(res, 200, {
+      ok: true,
+      deleted: r.deleted,
+      purged: r.purged,
+      remaining: r.remaining,
+      keyPool: keyPool.statusSnapshot(),
+    });
     return true;
   }
 
