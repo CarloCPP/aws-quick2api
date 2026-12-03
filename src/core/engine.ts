@@ -1291,6 +1291,7 @@ export class QuickExecutionEngine {
             gwErr.code !== "content_filter" &&
             gwErr.code !== "content_filtered" &&
             gwErr.code !== "cloud_tool_hijack" &&
+            gwErr.code !== "empty_response" &&
             !preClass.isQuotaErr &&
             !preClass.isConnLimitErr &&
             !preClass.isRateLimitErr &&

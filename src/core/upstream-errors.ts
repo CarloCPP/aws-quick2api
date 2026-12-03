@@ -76,6 +76,7 @@ export function classifyUpstreamError(finalErr: GatewayError): {
   const isProxyOrConnErr =
     !isClientOrFilterErr &&
     !isPayloadOrContextSizeErr &&
+    finalErr.code !== "empty_response" &&
     (isExplicitProxyOrNetErr ||
       isExplicitOverloadErr ||
       (!isQuotaErr &&

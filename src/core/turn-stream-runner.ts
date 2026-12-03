@@ -787,6 +787,34 @@ export async function* runTurnStream(
     }
     flushStopMatcherTail();
     if (ended) return;
+    const finalMetrics = proto.buildFinalMetrics();
+    const hasVisibleOutput =
+      hasEmittedText ||
+      assistantOutputText.length > 0 ||
+      completedStreamToolCalls.length > 0;
+    if (!hasVisibleOutput && (!finalMetrics || finalMetrics.outputTokens <= 0)) {
+      console.warn(
+        JSON.stringify({
+          event: "empty_upstream_turn",
+          slotId,
+          hasUsage: proto.hasUsage(),
+          outputTokens: finalMetrics?.outputTokens ?? 0,
+          sawRealThinking,
+        }),
+      );
+      wsParked = false;
+      ended = true;
+      push({
+        type: "__error",
+        error: new GatewayError(
+          "AWS Quick returned an empty response with no text, tool calls, or usage.",
+          502,
+          "empty_response",
+        ),
+      });
+      safeCloseWs();
+      return;
+    }
     if (pendingLateRoutingCorrection) {
       const corrected = pendingLateRoutingCorrection;
       pendingLateRoutingCorrection = null;

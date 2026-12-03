@@ -1328,4 +1328,132 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     const nwEnd = nwEvs.find((e) => e.kind === "tool_call_end");
     assert.ok(nwEnd && nwEnd.kind === "tool_call_end" && nwEnd.call.name === "WebSearch", "whitelist-free streaming also restores WebSearch");
   });
+
+  it("rejects silent empty upstream message_complete with 502 empty_response without retrying or tripping the account", async () => {
+    const { classifyUpstreamError } = await import("../src/core/upstream-errors.js");
+    const { GatewayError } = await import("../src/core/types.js");
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { WebSocketServer, default: WsClient } = await import("ws");
+
+    // 1. Error classifier must NOT treat empty_response as proxy/conn/auth/quota/rate error (zero failover/cooldown)
+    const cls = classifyUpstreamError(
+      new GatewayError("AWS Quick returned an empty response with no text, tool calls, or usage.", 502, "empty_response"),
+    );
+    assert.equal(cls.isProxyOrConnErr, false, "empty_response must NOT trigger proxy/conn failover");
+    assert.equal(cls.isAuthErr, false);
+    assert.equal(cls.isRateLimitErr, false);
+    assert.equal(cls.isQuotaErr, false);
+
+    // 2. Live mock WS: 1st turn returns silent empty message_complete + all-zero turn_usage -> 502 empty_response with 0 retries;
+    //    2nd turn on the same account returns normal text -> HTTP 200 OK (account stayed healthy).
+    let wsTurnCount = 0;
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", () => resolve()));
+    const addr = wss.address();
+    const wsPort = typeof addr === "object" && addr ? addr.port : 0;
+
+    const sendCloud = (ws: import("ws").WebSocket, inner: Record<string, unknown>) => {
+      const esPayload = new TextEncoder().encode(
+        JSON.stringify({ payload: Buffer.from(JSON.stringify(inner), "utf8").toString("base64") }),
+      );
+      ws.send(encodeEventStream({ ":event-type": "rawOutputEvent", ":message-type": "event" }, esPayload));
+    };
+
+    wss.on("connection", (ws) => {
+      ws.on("message", (raw) => {
+        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+        const inner = JSON.parse(Buffer.from(outer.payload?.payload || "", "base64").toString("utf8")) as {
+          type: string;
+          payload?: Record<string, unknown>;
+        };
+        if (inner.type === "session_connect") {
+          sendCloud(ws, { type: "session_established", workingSessionId: "ws-empty-guard" });
+          sendCloud(ws, { type: "connected", payload: { user: { email: "empty-test@example.com" } }, _transport: { version: 1, sequence: "1" } });
+          return;
+        }
+        if (inner.type !== "user_message") return;
+        wsTurnCount += 1;
+        const tid = String(inner.payload?.thread_id || "t-empty");
+        if (wsTurnCount === 1) {
+          sendCloud(ws, {
+            type: "turn_usage",
+            thread_id: tid,
+            payload: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 0 },
+            _transport: { sequence: "2" },
+          });
+          sendCloud(ws, { type: "message_complete", thread_id: tid, payload: { text: "" }, _transport: { sequence: "3" } });
+        } else {
+          sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "OK-AFTER-EMPTY" }, _transport: { sequence: "2" } });
+          sendCloud(ws, {
+            type: "turn_usage",
+            thread_id: tid,
+            payload: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+            _transport: { sequence: "3" },
+          });
+          sendCloud(ws, { type: "message_complete", thread_id: tid, payload: { text: "OK-AFTER-EMPTY" }, _transport: { sequence: "4" } });
+        }
+      });
+    });
+
+    const oauthKey = serializeOAuthCredential({
+      region: "us-east-1",
+      issuerUrl: "https://view.awsapps.com/start",
+      wsHost: "qbs-cell-empty.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+      clientId: "cid_empty_guard",
+      clientSecret: "csec_empty_guard",
+      refreshToken: "aor_empty_v1",
+      accessToken: "aoa_empty_valid",
+      expiresAt: Date.now() + 3_600_000,
+    });
+    const cfg = loadConfigFromEnv({ QUICK_TOKENS: oauthKey, AUTO_ENSURE_CODING_AGENT: "false" });
+    const pool = new UpstreamKeyPool(cfg);
+    const engine = new QuickExecutionEngine({
+      config: cfg,
+      usageTracker: new UsageTracker(),
+      webSocketFactory: () => new WsClient(`ws://127.0.0.1:${wsPort}`),
+    });
+
+    try {
+      const turn1 = parseAnthropicMessagesRequest({
+        model: "quick-balanced",
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hello" }],
+      });
+      let caught: unknown = null;
+      try {
+        for await (const _ev of engine.executeTurnWithPool(turn1, pool)) {
+          // consume
+        }
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught instanceof GatewayError, `Expected GatewayError, got ${String(caught)}`);
+      assert.equal(caught.status, 502);
+      assert.equal(caught.code, "empty_response");
+      assert.equal(wsTurnCount, 1, "Plan A must NOT retry on empty_response (zero extra latency)");
+      assert.equal(pool.enabledKeyCount(), 1, "empty_response must NOT disable or trip the account");
+
+      // Next request on the exact same healthy account succeeds cleanly
+      const turn2 = parseAnthropicMessagesRequest({
+        model: "quick-balanced",
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hello again" }],
+      });
+      let outText = "";
+      for await (const ev of engine.executeTurnWithPool(turn2, pool)) {
+        if (ev.type === "text") outText += ev.text;
+      }
+      assert.equal(outText, "OK-AFTER-EMPTY");
+      assert.equal(wsTurnCount, 2);
+    } finally {
+      await engine.disposeAll();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+  });
 });
