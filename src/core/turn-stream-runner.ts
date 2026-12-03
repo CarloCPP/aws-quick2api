@@ -93,6 +93,11 @@ export interface RunTurnStreamParams {
   guardCloudToolStartEarlyStop?: boolean;
   threadId: string;
   effectiveRootThreadId: string;
+  /**
+   * Task lane (`scheduled-*` threads) gets `scope: "task_stream"` on every upstream frame.
+   * Those frames are dropped as foreign by default, so the lane must explicitly opt in.
+   */
+  allowTaskStreamScope?: boolean;
   chunks: string[];
   effectiveCustomPrompt: string | null;
   attachments: QuickAttachment[];
@@ -106,6 +111,7 @@ export interface RunTurnStreamParams {
   /** Most recently observed upstream resolved model for this slot/agentMode (real `turn_usage` telemetry). */
   observedModelHint?: string;
   onResolvedModel?: (modelId: string) => void;
+  onTurnCompleted?: (nextPrefixHashes: string[]) => void;
   webSearchEnabled: boolean;
   usageTracker: UsageTracker;
   warmPool: WarmSessionPool;
@@ -886,48 +892,51 @@ export async function* runTurnStream(
         }
       }
       if (nextHashes.length > 0) {
+        params.onTurnCompleted?.(nextHashes);
         ws.off("message", onWsMessage);
         ws.off("error", onWsError);
         ws.off("close", onWsClose);
-        // Guard `editKey` registration against theoretical shared-API-key Turn-1 collisions:
-        // only enable native `edit_message` Retry/Edit when the caller supplies an explicit session
-        // identifier (`hdr_`/`pck_`/`meta_`/`usr_`, i.e. not implicit first-message `anc_`) OR the
-        // conversation already spans >= 2 completed prior assistant turns.
-        const hasExplicitSessionKey = Boolean(turn.conversationKey) && !/(?:^|:)anc_/.test(turn.conversationKey!);
-        const allowEditKey = hasExplicitSessionKey || (turn.priorAssistantTurns ?? 0) >= 2;
-        parkedForReuse = warmPool.park({
-          scope: turn.scope,
-          conversationKey: turn.conversationKey,
-          slotId,
-          isIncognito,
-          ...(chatAgentId ? { chatAgentId } : {}),
-          ...(warmGeneration !== undefined ? { expectedGeneration: warmGeneration } : {}),
-          prefixHashes: nextHashes,
-          ...(totalChunks === 1 && lastSentMessageId && turn.priorPrefixHash && !isInternalHelperCall && allowEditKey
-            ? { editPrefixHash: turn.priorPrefixHash, lastUserMessageId: lastSentMessageId }
-            : {}),
-          threadId: effectiveFinishThreadId,
-          rootThreadId: effectiveRootThreadId,
-          priority: isWarmIncremental || turn.estimatedInputTokens >= 1_500 ? 2 : 1,
-          ...(hasThreadAttachments || attachments.length > 0 ? { hasAttachments: true } : {}),
-          ...(allowParkWs
-            ? {
-              ws,
-              outpostId,
-              encodeFrame,
-              sharedHandleMeta: {
-                decodeFrame,
-                surfaceType,
-                appVersion,
-                surfaceName,
-                ...(actorArn ? { actorArn } : {}),
-              },
-              apiKey,
-              proxyUrl,
-              lastAckSeq: proto.getLastAckSequence(),
-            }
-            : {}),
-        });
+        if (!params.allowTaskStreamScope) {
+          // Guard `editKey` registration against theoretical shared-API-key Turn-1 collisions:
+          // only enable native `edit_message` Retry/Edit when the caller supplies an explicit session
+          // identifier (`hdr_`/`pck_`/`meta_`/`usr_`, i.e. not implicit first-message `anc_`) OR the
+          // conversation already spans >= 2 completed prior assistant turns.
+          const hasExplicitSessionKey = Boolean(turn.conversationKey) && !/(?:^|:)anc_/.test(turn.conversationKey!);
+          const allowEditKey = hasExplicitSessionKey || (turn.priorAssistantTurns ?? 0) >= 2;
+          parkedForReuse = warmPool.park({
+            scope: turn.scope,
+            conversationKey: turn.conversationKey,
+            slotId,
+            isIncognito,
+            ...(chatAgentId ? { chatAgentId } : {}),
+            ...(warmGeneration !== undefined ? { expectedGeneration: warmGeneration } : {}),
+            prefixHashes: nextHashes,
+            ...(totalChunks === 1 && lastSentMessageId && turn.priorPrefixHash && !isInternalHelperCall && allowEditKey
+              ? { editPrefixHash: turn.priorPrefixHash, lastUserMessageId: lastSentMessageId }
+              : {}),
+            threadId: effectiveFinishThreadId,
+            rootThreadId: effectiveRootThreadId,
+            priority: isWarmIncremental || turn.estimatedInputTokens >= 1_500 ? 2 : 1,
+            ...(hasThreadAttachments || attachments.length > 0 ? { hasAttachments: true } : {}),
+            ...(allowParkWs
+              ? {
+                ws,
+                outpostId,
+                encodeFrame,
+                sharedHandleMeta: {
+                  decodeFrame,
+                  surfaceType,
+                  appVersion,
+                  surfaceName,
+                  ...(actorArn ? { actorArn } : {}),
+                },
+                apiKey,
+                proxyUrl,
+                lastAckSeq: proto.getLastAckSequence(),
+              }
+              : {}),
+          });
+        }
       }
     }
     let reclaimedPrimary = false;
@@ -1241,7 +1250,7 @@ export async function* runTurnStream(
       const evType = String(ev.type || "");
       const payload = (ev.payload && typeof ev.payload === "object" ? ev.payload : {}) as Record<string, unknown>;
       const evScope = typeof ev.scope === "string" ? ev.scope.trim() : "";
-      if (evScope === "task_stream") {
+      if (evScope === "task_stream" && !params.allowTaskStreamScope) {
         continue;
       }
       const evThreadId = typeof ev.thread_id === "string" ? ev.thread_id.trim() : "";

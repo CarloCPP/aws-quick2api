@@ -374,6 +374,13 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "思考档位传法：① 模型名后缀如": "Reasoning effort: ① model suffix like",
       "；② 标准参数": "; ② standard param",
       "（网关自动映射）": "(auto-mapped by gateway)",
+      "Opus 5.5 任务通道 (": "Opus 5.5 Task Lane (",
+      "默认关闭。开启后可使用": "Off by default. Enables",
+      "（自带轻度思考，支持按需调高档位）；关闭后立即隐藏并拦截调用。": " (adaptive low thinking, raise effort on demand); hides & blocks requests when off.",
+      "Opus 5.5 热持续会话（闲置自动硬清）": "Opus 5.5 Warm Sessions (Auto-Purge Idle)",
+      "续聊更快更省额度，闲置 30 分钟自动彻底清理云端记录（将同步清空该账号云端回收站）；关闭则每轮用完立即清理。": "Faster & cheaper follow-ups; hard-purges after 30 min idle (also empties that account's AWS Quick cloud trash). When off, clears every turn.",
+      "Opus 5.5 任务通道": "Opus 5.5 Task Lane",
+      "Opus 5.5 热持续会话": "Opus 5.5 Warm Sessions",
       "清理会话": "Clear Sessions",
       "导入 JSON": "Import JSON",
       "导出 JSON": "Export JSON",
@@ -414,6 +421,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "无痕隐私模式": "Incognito Privacy Mode",
       "开启粘性会话": "Enable sticky sessions",
       "自动熔断耗尽账号": "Auto-skip exhausted accounts",
+      "自动熔断故障账号": "Auto-skip unhealthy accounts",
       "自动配置编程助手": "Auto-configure coding assistant"
     };
 

@@ -587,6 +587,22 @@ export const DASHBOARD_MARKUP = `
 
             <div class="setting-row">
               <div class="setting-info">
+                <h3>Opus 5.5 任务通道 (<code>quick-opus55</code>) <code class="env-chip" title="对应 .env 配置项">TASK_LANE_ENABLED</code></h3>
+                <p>默认关闭。开启后可使用 <code>quick-opus55</code>（自带轻度思考，支持按需调高档位）；关闭后立即隐藏并拦截调用。</p>
+              </div>
+              <label class="switch"><input type="checkbox" id="cfgTaskLaneEnabled" aria-label="Opus 5.5 任务通道" /><span class="slider"></span></label>
+            </div>
+
+            <div class="setting-row setting-subrow is-collapsed" id="taskLaneStatefulRow" aria-hidden="true">
+              <div class="setting-info">
+                <h3>Opus 5.5 热持续会话（闲置自动硬清） <code class="env-chip" title="对应 .env 配置项">TASK_LANE_STATEFUL</code></h3>
+                <p>续聊更快更省额度，闲置 30 分钟自动彻底清理云端记录（将同步清空该账号云端回收站）；关闭则每轮用完立即清理。</p>
+              </div>
+              <label class="switch"><input type="checkbox" id="cfgTaskLaneStateful" checked disabled aria-label="Opus 5.5 热持续会话" /><span class="slider"></span></label>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
                 <h3>客户端系统提示词兼容模式 <code class="env-chip" title="对应 .env 配置项">SANITIZE_CLIENT_SYSTEM_PROMPT</code></h3>
                 <p id="sanitizeModeHint">原样保留客户端提示词，改动最小，适合普通聊天和常规 API 调用。</p>
               </div>

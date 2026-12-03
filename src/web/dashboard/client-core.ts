@@ -1095,6 +1095,16 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
       $("cfgAffinityTtl").value = settings.sessionAffinityTtlSeconds || 3600;
       $("cfgAutoDisable").checked = settings.autoDisableExhaustedKeys !== false;
       if ($("cfgIncognitoMode")) $("cfgIncognitoMode").checked = settings.incognitoMode !== false;
+      const taskLaneOn = settings.taskLaneEnabled === true;
+      if ($("cfgTaskLaneEnabled")) $("cfgTaskLaneEnabled").checked = taskLaneOn;
+      if ($("cfgTaskLaneStateful")) {
+        $("cfgTaskLaneStateful").checked = settings.taskLaneStateful !== false;
+        $("cfgTaskLaneStateful").disabled = !taskLaneOn;
+      }
+      if ($("taskLaneStatefulRow")) {
+        $("taskLaneStatefulRow").classList.toggle("is-collapsed", !taskLaneOn);
+        $("taskLaneStatefulRow").setAttribute("aria-hidden", taskLaneOn ? "false" : "true");
+      }
       if ($("cfgAutoEnsureCodingAgent")) $("cfgAutoEnsureCodingAgent").checked = settings.autoEnsureCodingAgent !== false;
       window.__defaultCustomAgentPrompt = settings.defaultCustomAgentPrompt || "";
       window.__activeCustomAgentPrompt = settings.customAgentPrompt || "";

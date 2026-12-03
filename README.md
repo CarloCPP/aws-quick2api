@@ -120,6 +120,7 @@ flowchart LR
 | `quick-smart` | `smart` | `off` | `us.anthropic.claude-sonnet-5` / `us.anthropic.claude-opus-5-5`（动态路由） | 旗舰推理、复杂任务与架构设计 |
 | `quick-smart-think` | `smart` | `high` | `us.anthropic.claude-sonnet-5` / `us.anthropic.claude-opus-5-5`（动态路由） | 旗舰推理 + 高强度深度思考 |
 | `quick-advanced` | `advanced` | `high` | 视账号 Advanced 权限而定 | 高级工作流（需账号具备对应订阅权限，无权限时可在管理台禁用） |
+| `quick-opus55` | `smart`（任务流） | `off`（支持按需升档） | `us.anthropic.claude-opus-5-5`（视上游策略而定） | **默认关闭（实验特性）**：需开启 `TASK_LANE_ENABLED=true` 或在管理台热启，经由任务流作用域路由，详见 [task-lane-opus55.md](./docs/task-lane-opus55.md) |
 
 > **说明（重要）**：底层模型完全由 AWS Quick 服务端根据档位、账号订阅与实时调度策略动态分配（客户端无法强制指定底层模型 ID）。截至实测，`fast` 通常落 `claude-haiku-5-5`（1M 上下文），`balanced` 通常落 `claude-sonnet-5-5`，**`smart` 当前由 AWS 动态路由，可能落 `claude-sonnet-5` 或 `claude-opus-5-5`**（随 AWS 上游调度策略随时调整）。**客户端选型参考**：`quick-balanced`（通常路由至更新一代的 `claude-sonnet-5-5`）在工具调用兼容性与响应延迟上表现最为均衡，推荐作为 Claude Code / IDE 日常编码主力默认模型；当观测到当前订阅在 `smart` 档路由至 `claude-opus-5-5` 或需复杂深度推理时，可按需切换 `quick-smart` / `quick-smart-think`。默认 `SHOW_ROUTED_MODEL_IN_THINKING=true` 时，在开启思考（`effort != off` 或上游实际输出思考流）的轮次首行实时展示档位、思考程度及观测到的底层实际模型（`routed=` / `routed≈`；非流式直接输出精确 `routed=`），同时保持纯文本 `effort=off` 回复纯净不注入伪思考块；所有请求均返回 `x-quick-mode`、`x-quick-effort` 响应头（非流式请求及已观测槽位的流式请求同步返回 `x-quick-routed-model`，全新冷槽首次流式请求在 `turn_usage` 到达前以思考块头或控制台请求日志为准）、OpenAI `system_fingerprint` 与控制台请求日志，支持在管理台「路由与策略」随时热切换为 `true` / `always` / `false`。
 >
@@ -199,6 +200,7 @@ docker compose pull && docker compose up -d
 | `WARM_SESSION_TTL_MS` / `PARKED_WS_IDLE_TTL_MS` / `MAX_WARM_SESSIONS` | `3600000` / `3600000` / `256` | 单账号单 WS 16 路热会话复用缓存与空载保活时长（直连 OAuth 默认 60 分钟；走出口代理或 Web Cookie/Outpost 模式自动封顶 25 分钟以规避代理空闲断流） |
 | `UPDATE_CHECK_REPO` | `kuk-888/aws-quick2api` | 管理台新版本提示仓库（设为 `off` 关闭） |
 | `DISABLE_SELF_UPDATE` | `false` | 设为 `true` 可彻底禁用 Web 管理台一键热更新与回滚接口 |
+| `TASK_LANE_ENABLED` / `TASK_LANE_STATEFUL` / `TASK_LANE_AUTO_CLEANUP` | `false` / `true` / `true` | 实验性 Opus 5.5 任务流通道（`quick-opus55`，支持管理台实时热切换；默认关闭，关闭时目录隐藏且拦截调用）。开启后按账号维护 1 个命名锚点任务（`TASK_LANE_ANCHOR_NAME`，默认 `q2a-opus-anchor`），热会话默认闲置 30 分钟（`TASK_LANE_IDLE_TTL_MS=1800000`）自动软删并硬清；**注意：开启自动清理会调用账号级清理接口并同步清空该账号在官方端的云端回收站**，具体底层模型与可用性由 AWS Quick 上游策略决定 |
 
 ---
 

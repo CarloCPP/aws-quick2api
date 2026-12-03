@@ -217,6 +217,10 @@ export interface GatewayConfig {
   autoDisableExhaustedKeys: boolean;
   /** Privacy mode: when true, enables native AWS Quick incognito mode (default true). */
   incognitoMode: boolean;
+  /** Experimental Opus 5.5 task-stream lane toggle (`TASK_LANE_ENABLED`, default false; hot-reloadable). */
+  taskLaneEnabled?: boolean;
+  /** Opus 5.5 stateful warm-session toggle (`TASK_LANE_STATEFUL`, default true; hot-reloadable). */
+  taskLaneStateful?: boolean;
   envFilePath?: string;
   /** Directory for persistent runtime state (`gateway-keys.json`, `admin-session.key`, `usage-ledger.json`). */
   dataDir?: string;

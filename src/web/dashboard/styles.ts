@@ -1020,8 +1020,23 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       font-size: 11px; padding: 1px 4px; border-radius: 4px;
       background: var(--panel); border: 1px solid var(--border); color: var(--fg);
     }
+    .setting-subrow {
+      padding-left: 34px;
+      background: var(--subtle);
+      max-height: 160px;
+      overflow: hidden;
+      transition: max-height 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease, padding-top 0.2s ease, padding-bottom 0.2s ease, border-color 0.18s ease;
+    }
+    .setting-subrow.is-collapsed {
+      max-height: 0;
+      opacity: 0;
+      padding-top: 0;
+      padding-bottom: 0;
+      border-bottom-color: transparent;
+      pointer-events: none;
+    }
     @media (prefers-reduced-motion: reduce) {
-      .adv-collapse-chev, .adv-collapse-summary { transition: none; }
+      .adv-collapse-chev, .adv-collapse-summary, .setting-subrow { transition: none; }
     }
     .setting-info h3 { font-size: 13px; font-weight: 500; margin-bottom: 2px; }
     .setting-info p { font-size: 12px; color: var(--fg-muted); max-width: 640px; }

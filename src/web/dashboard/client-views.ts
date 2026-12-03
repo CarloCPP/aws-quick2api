@@ -377,6 +377,7 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
       if (id === "quick-smart") return tr("旗舰推理 · 复杂任务", "Flagship · Complex reasoning");
       if (id === "quick-smart-think") return tr("旗舰推理 · 深度思考", "Flagship · Deep thinking");
       if (id === "quick-advanced") return tr("高级工作流 · 需高阶权限", "Advanced · Paid tier");
+      if (id === "quick-opus55") return tr("旗舰任务 · Opus 5.5", "Flagship Task · Opus 5.5");
       return "—";
     }
 
@@ -420,6 +421,7 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
     function renderModelAliasesRef() {
       const tbody = $("modelAliasesBodyRows");
       if (!tbody) return;
+      const hasOpus55 = modelsCatalogCache.some((m) => m.id === "quick-opus55");
       const rows = [
         {
           target: "quick-fast",
@@ -433,8 +435,12 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
         },
         {
           target: "quick-smart",
-          aliases: ["claude-opus-4-6", "claude-opus-5-5", "claude-opus-5.5", "claude-fable-5-2", "gpt-5.3-codex", "codex-latest"],
-          note: tr("所有 Opus / Codex 别名；带 -think 映至 quick-smart-think", "All Opus / Codex aliases; -think routes to quick-smart-think")
+          aliases: hasOpus55
+            ? ["claude-opus-4-6", "claude-fable-5-2", "gpt-5.3-codex", "codex-latest", "gpt-sol"]
+            : ["claude-opus-4-6", "claude-opus-5-5", "claude-opus-5.5", "claude-fable-5-2", "gpt-5.3-codex", "codex-latest"],
+          note: hasOpus55
+            ? tr("通用 Opus / Codex 别名；带 -think 映至 quick-smart-think", "General Opus / Codex aliases; -think routes to quick-smart-think")
+            : tr("所有 Opus / Codex 别名；带 -think 映至 quick-smart-think", "All Opus / Codex aliases; -think routes to quick-smart-think")
         },
         {
           target: "quick-advanced",
@@ -442,6 +448,13 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
           note: tr("含 advanced / gpt-max 关键词（需订阅权限）", "Matches advanced / gpt-max (requires tier access)")
         }
       ];
+      if (hasOpus55) {
+        rows.push({
+          target: "quick-opus55",
+          aliases: ["claude-opus-5-5", "claude-opus-5.5", "us.anthropic.claude-opus-5-5", "quick-opus55-think"],
+          note: tr("任务通道开启时直通；关闭后自动回落 quick-smart", "Direct while task lane is ON; falls back to quick-smart when OFF")
+        });
+      }
       if ($("modelAliasesCount")) {
         $("modelAliasesCount").textContent = tr(rows.length + " 组", rows.length + " groups");
       }

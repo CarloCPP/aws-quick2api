@@ -243,6 +243,8 @@ export function loadConfigFromEnv(
     sessionAffinityTtlMs: parseIntEnv(env.SESSION_AFFINITY_TTL_MS, 60 * 60 * 1000) || 60 * 60 * 1000,
     autoDisableExhaustedKeys: parseBoolEnv(env.AUTO_DISABLE_EXHAUSTED_KEYS, true),
     incognitoMode: parseBoolEnv(env.INCOGNITO, true),
+    taskLaneEnabled: parseBoolEnv(env.TASK_LANE_ENABLED, false),
+    taskLaneStateful: parseBoolEnv(env.TASK_LANE_STATEFUL, true),
     envFilePath,
     dataDir: resolvedDataDir,
     usageLedgerFile: env.USAGE_LEDGER_FILE?.trim() || (resolvedDataDir ? path.join(resolvedDataDir, "usage-ledger.json") : undefined),
@@ -338,6 +340,8 @@ export function buildUpdatedPoolEnvContent(
     sessionAffinityTtlMs: number;
     autoDisableExhaustedKeys: boolean;
     incognitoMode?: boolean;
+    taskLaneEnabled?: boolean;
+    taskLaneStateful?: boolean;
     autoEnsureCodingAgent?: boolean;
     customAgentPrompt?: string;
     sanitizeClientSystemPrompt?: SanitizeClientSystemPromptMode;
@@ -359,6 +363,12 @@ export function buildUpdatedPoolEnvContent(
     AUTO_DISABLE_EXHAUSTED_KEYS: String(state.autoDisableExhaustedKeys),
     ...(typeof state.incognitoMode === "boolean"
       ? { INCOGNITO: String(state.incognitoMode) }
+      : {}),
+    ...(typeof state.taskLaneEnabled === "boolean"
+      ? { TASK_LANE_ENABLED: String(state.taskLaneEnabled) }
+      : {}),
+    ...(typeof state.taskLaneStateful === "boolean"
+      ? { TASK_LANE_STATEFUL: String(state.taskLaneStateful) }
       : {}),
     ...(typeof state.autoEnsureCodingAgent === "boolean"
       ? { AUTO_ENSURE_CODING_AGENT: String(state.autoEnsureCodingAgent) }

@@ -182,6 +182,8 @@ export interface PoolRoutingSettings {
   sessionAffinityTtlSeconds: number;
   autoDisableExhaustedKeys: boolean;
   incognitoMode: boolean;
+  taskLaneEnabled: boolean;
+  taskLaneStateful: boolean;
   autoEnsureCodingAgent: boolean;
   customAgentPrompt?: string;
   sanitizeClientSystemPrompt: SanitizeClientSystemPromptMode;
@@ -310,6 +312,8 @@ export class UpstreamKeyPool {
   private sessionAffinityTtlMs: number;
   private autoDisableExhaustedKeys: boolean;
   private incognitoMode: boolean;
+  private taskLaneEnabled: boolean;
+  private taskLaneStateful: boolean;
   private autoEnsureCodingAgent: boolean;
   private customAgentPrompt?: string;
   private sanitizeClientSystemPrompt: SanitizeClientSystemPromptMode;
@@ -342,6 +346,8 @@ export class UpstreamKeyPool {
     | "chatAgentId"
     | "keyChatAgentIds"
     | "autoEnsureCodingAgent"
+    | "taskLaneEnabled"
+    | "taskLaneStateful"
     | "customAgentPrompt"
     | "sanitizeClientSystemPrompt"
     | "showRoutedModelInThinking"
@@ -360,6 +366,8 @@ export class UpstreamKeyPool {
     this.sessionAffinityTtlMs = config.sessionAffinityTtlMs;
     this.autoDisableExhaustedKeys = config.autoDisableExhaustedKeys;
     this.incognitoMode = config.incognitoMode !== false;
+    this.taskLaneEnabled = config.taskLaneEnabled === true;
+    this.taskLaneStateful = config.taskLaneStateful !== false;
     this.autoEnsureCodingAgent = config.autoEnsureCodingAgent !== false;
     this.customAgentPrompt = config.customAgentPrompt?.trim() || undefined;
     this.sanitizeClientSystemPrompt = parseSanitizeClientSystemPromptMode(config.sanitizeClientSystemPrompt);
@@ -389,6 +397,12 @@ export class UpstreamKeyPool {
       this.sessionAffinityTtlMs = persistedState.sessionAffinityTtlMs;
       this.autoDisableExhaustedKeys = persistedState.autoDisableExhaustedKeys;
       this.incognitoMode = persistedState.incognitoMode;
+      if (typeof persistedState.taskLaneEnabled === "boolean") {
+        this.taskLaneEnabled = persistedState.taskLaneEnabled;
+      }
+      if (typeof persistedState.taskLaneStateful === "boolean") {
+        this.taskLaneStateful = persistedState.taskLaneStateful;
+      }
       this.autoEnsureCodingAgent = persistedState.autoEnsureCodingAgent;
       this.customAgentPrompt = persistedState.customAgentPrompt.trim() || undefined;
       this.sanitizeClientSystemPrompt = parseSanitizeClientSystemPromptMode(persistedState.sanitizeClientSystemPrompt);
@@ -909,6 +923,8 @@ export class UpstreamKeyPool {
       sessionAffinityTtlMs: this.sessionAffinityTtlMs,
       autoDisableExhaustedKeys: this.autoDisableExhaustedKeys,
       incognitoMode: this.incognitoMode,
+      taskLaneEnabled: this.taskLaneEnabled,
+      taskLaneStateful: this.taskLaneStateful,
       autoEnsureCodingAgent: this.autoEnsureCodingAgent,
       customAgentPrompt: this.customAgentPrompt ?? "",
       sanitizeClientSystemPrompt: this.sanitizeClientSystemPrompt,
@@ -932,6 +948,8 @@ export class UpstreamKeyPool {
       sessionAffinityTtlSeconds: Math.round(this.sessionAffinityTtlMs / 1000),
       autoDisableExhaustedKeys: this.autoDisableExhaustedKeys,
       incognitoMode: this.incognitoMode,
+      taskLaneEnabled: this.taskLaneEnabled,
+      taskLaneStateful: this.taskLaneStateful,
       autoEnsureCodingAgent: this.autoEnsureCodingAgent,
       ...(this.customAgentPrompt ? { customAgentPrompt: this.customAgentPrompt } : {}),
       sanitizeClientSystemPrompt: this.sanitizeClientSystemPrompt,
@@ -954,6 +972,12 @@ export class UpstreamKeyPool {
     }
     if (typeof patch.incognitoMode === "boolean") {
       this.incognitoMode = patch.incognitoMode;
+    }
+    if (typeof patch.taskLaneEnabled === "boolean") {
+      this.taskLaneEnabled = patch.taskLaneEnabled;
+    }
+    if (typeof patch.taskLaneStateful === "boolean") {
+      this.taskLaneStateful = patch.taskLaneStateful;
     }
     if (typeof patch.autoEnsureCodingAgent === "boolean") {
       this.autoEnsureCodingAgent = patch.autoEnsureCodingAgent;

@@ -6,6 +6,8 @@ export interface SDKModelParameter {
   values: Array<string | { value: string; label?: string }>;
 }
 
+export type GatewayLane = "cloud" | "task";
+
 export interface SDKModel {
   id: string;
   name?: string;
@@ -14,6 +16,13 @@ export interface SDKModel {
   parameters?: SDKModelParameter[];
   agentMode: QuickAgentMode;
   thinkingEffort: QuickThinkingEffort;
+  /**
+   * Upstream execution lane. `cloud` (default) = normal `user-conversation` scope.
+   * `task` = rewrite the thread id to `scheduled-<anchor-agent-id>--<suffix>` so the server
+   * resolves the model through `cloud.default.smart` (Opus 5.5) instead of the
+   * `cloud.user-conversation.smart` overlay (Sonnet 5 on the free tier).
+   */
+  lane?: GatewayLane;
 }
 
 export interface ModelSelection {
@@ -23,6 +32,8 @@ export interface ModelSelection {
   thinkingEffort: QuickThinkingEffort;
   /** True when caller explicitly set thinking/effort (via model suffix/brackets or request body). */
   explicitThinkingEffort?: boolean;
+  /** Execution lane resolved from the model catalog (see `SDKModel.lane`). */
+  lane?: GatewayLane;
 }
 
 export interface CloudSessionMeta {

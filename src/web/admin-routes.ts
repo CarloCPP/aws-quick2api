@@ -7,6 +7,7 @@ import {
   getOAuthFlowStatus,
   isPermanentOAuthRevocationError,
   listOAuthCloudSessions,
+  listOAuthRunThreadIds,
   parseOAuthCredential,
   purgeDeletedOAuthSessions,
   serializeOAuthCredential,
@@ -14,6 +15,7 @@ import {
   startOAuthPkceFlow,
 } from "../aws-quick/oauth-client.js";
 import { parseQuickCredential, withSharedOutpostLock } from "../aws-quick/outpost-singleton.js";
+import { listScheduledAgents, TASK_LANE_ANCHOR_DEFAULT_NAME } from "../aws-quick/scheduled-anchor.js";
 import { listWebCloudSessions } from "../aws-quick/web-client.js";
 import type { SDKModel } from "../aws-quick/types.js";
 import {
@@ -32,7 +34,12 @@ import { isRecord } from "../protocols/common.js";
 import { openAiChatAdapter } from "../protocols/openai.js";
 import type { ClientGatewayKeyManager } from "../services/client-keys.js";
 import type { ModelAccessController } from "../services/model-access.js";
-import { listLiveModels, resolveKnownModelId } from "../services/model-catalog.js";
+import {
+  filterTaskLaneModels,
+  listLiveModels,
+  resolveKnownModelId,
+  TASK_LANE_MODEL_IDS,
+} from "../services/model-catalog.js";
 import type { UsageLedger, LedgerRange } from "../services/usage-ledger.js";
 import type { AccountQuotaReport } from "../services/quota-service.js";
 import type { RequestTraceLogger } from "../services/request-logger.js";
@@ -342,6 +349,12 @@ export async function tryHandleWebAdminRoute(
     if (typeof body.incognitoMode === "boolean") {
       patch.incognitoMode = body.incognitoMode;
     }
+    if (typeof body.taskLaneEnabled === "boolean") {
+      patch.taskLaneEnabled = body.taskLaneEnabled;
+    }
+    if (typeof body.taskLaneStateful === "boolean") {
+      patch.taskLaneStateful = body.taskLaneStateful;
+    }
     if (typeof body.autoEnsureCodingAgent === "boolean") {
       patch.autoEnsureCodingAgent = body.autoEnsureCodingAgent;
     }
@@ -412,11 +425,19 @@ export async function tryHandleWebAdminRoute(
     keyPool.updateSettings(patch);
     const nextSettings = keyPool.getSettings();
     config.incognitoMode = nextSettings.incognitoMode;
+    config.taskLaneEnabled = nextSettings.taskLaneEnabled;
+    config.taskLaneStateful = nextSettings.taskLaneStateful;
     config.autoEnsureCodingAgent = nextSettings.autoEnsureCodingAgent;
     config.chatAgentId = nextSettings.chatAgentId;
     config.customAgentPrompt = nextSettings.customAgentPrompt;
     config.sanitizeClientSystemPrompt = nextSettings.sanitizeClientSystemPrompt;
     config.showRoutedModelInThinking = nextSettings.showRoutedModelInThinking;
+    if (
+      prevSettings.taskLaneEnabled !== nextSettings.taskLaneEnabled ||
+      prevSettings.taskLaneStateful !== nextSettings.taskLaneStateful
+    ) {
+      engine.invalidateTaskLaneAll();
+    }
     if (prevSettings.incognitoMode !== nextSettings.incognitoMode) {
       engine.invalidateWarmSessionsAll();
     } else if (
@@ -536,9 +557,13 @@ export async function tryHandleWebAdminRoute(
   // 7. Model Access Control
   if (route === "/v1/admin/models" && req.method === "GET") {
     const catalogKey = keyPool.enabledKeyCount() > 0 ? keyPool.peekKeyForCatalog() : "";
-    const live = await listLiveModels(catalogKey, ctx.modelListFetcher);
+    const taskLaneEnabled = keyPool.getSettings().taskLaneEnabled;
+    const live = filterTaskLaneModels(
+      await listLiveModels(catalogKey, ctx.modelListFetcher),
+      taskLaneEnabled
+    );
     sendJson(res, 200, {
-      models: modelAccess.buildAdminCatalog(live),
+      models: filterTaskLaneModels(modelAccess.buildAdminCatalog(live), taskLaneEnabled),
       disabledModels: modelAccess.disabledSnapshot()
     });
     return true;
@@ -742,8 +767,21 @@ export async function tryHandleWebAdminRoute(
       messages: [{ role: "user", content: body.prompt }]
     };
     const turn = openAiChatAdapter.parse(chatBody, {}, abortSignal);
-    if (!resolveKnownModelId(turn.requestedModel)) {
+    const taskLaneEnabled = keyPool.getSettings().taskLaneEnabled;
+    const canonicalPgModel = resolveKnownModelId(turn.requestedModel, { taskLaneEnabled });
+    if (!canonicalPgModel) {
       throw new GatewayError(`Model '${turn.requestedModel}' not found.`, 404, "model_not_found", "model");
+    }
+    if (
+      (TASK_LANE_MODEL_IDS as readonly string[]).includes(canonicalPgModel) &&
+      !taskLaneEnabled
+    ) {
+      throw new GatewayError(
+        `Model '${turn.requestedModel}' is not enabled on this gateway.`,
+        404,
+        "model_not_found",
+        "model"
+      );
     }
     turn.scope = "admin_playground";
     const lang = resolveAdminLang(req);
@@ -1313,8 +1351,32 @@ export async function tryHandleWebAdminRoute(
   const clearCloudForTarget = async (target: ReturnType<typeof keyPool.allManagedKeys>[number]) => {
     const cred = parseQuickCredential(target.rawKey);
     const list = await listCloudSessionsForTarget(target);
-    const allIds = [...new Set(list.map((s) => s.id))];
-    const runsOk = true;
+    const idSet = new Set(list.map((s) => s.id));
+    let runsOk = true;
+    let runsError: string | undefined;
+    if (cred.mode === "oauth" && cred.oauth) {
+      try {
+        const wantedAnchor =
+          (process.env.TASK_LANE_ANCHOR_NAME || TASK_LANE_ANCHOR_DEFAULT_NAME).trim() ||
+          TASK_LANE_ANCHOR_DEFAULT_NAME;
+        const scheduledAgents = await listScheduledAgents(cred.oauth, target.proxyUrl);
+        const gatewayAnchorPrefixes = scheduledAgents
+          .filter((a) => a.id && (a.name === wantedAnchor || a.name === "opus-proxy-slot0"))
+          .map((a) => `scheduled-${a.id}--`);
+        if (gatewayAnchorPrefixes.length > 0) {
+          const runThreadIds = await listOAuthRunThreadIds(cred.oauth, 200, target.proxyUrl);
+          for (const tid of runThreadIds) {
+            if (gatewayAnchorPrefixes.some((pfx) => tid.startsWith(pfx))) {
+              idSet.add(tid);
+            }
+          }
+        }
+      } catch (err) {
+        runsOk = false;
+        runsError = err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160);
+      }
+    }
+    const allIds = [...idSet];
     const deletedViaWs = allIds.length > 0
       ? await engine.deleteCloudSessionsForKey(target.rawKey, allIds, target.proxyUrl)
       : [];
@@ -1342,10 +1404,16 @@ export async function tryHandleWebAdminRoute(
         purgeError = err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160);
       }
     }
+    engine.invalidateTaskLaneForKey(target.rawKey);
     const softRemaining = Math.max(0, allIds.length - deletedSet.size);
     const remaining = purgeOk ? softRemaining : allIds.length;
-    const partial = !purgeOk || softRemaining > 0;
-    const warning = !purgeOk ? `hard-purge failed: ${purgeError}` : "";
+    const partial = !runsOk || !purgeOk || softRemaining > 0;
+    const warning = [
+      !runsOk ? `api/runs failed: ${runsError}` : "",
+      !purgeOk ? `hard-purge failed: ${purgeError}` : "",
+    ]
+      .filter(Boolean)
+      .join("; ");
     keyPool.updateSlotQuotaCache(target.rawKey, undefined, undefined, undefined, {
       cloudSessionCount: remaining,
     });

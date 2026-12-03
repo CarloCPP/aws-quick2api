@@ -45,6 +45,8 @@ export interface PersistedPoolState {
   sessionAffinityTtlMs: number;
   autoDisableExhaustedKeys: boolean;
   incognitoMode: boolean;
+  taskLaneEnabled?: boolean;
+  taskLaneStateful?: boolean;
   autoEnsureCodingAgent: boolean;
   customAgentPrompt: string;
   sanitizeClientSystemPrompt?: SanitizeClientSystemPromptMode;
@@ -158,6 +160,8 @@ export function loadPoolStateFromDisk(stateFilePath: string): PersistedPoolState
       autoDisableExhaustedKeys:
         typeof parsed.autoDisableExhaustedKeys === "boolean" ? parsed.autoDisableExhaustedKeys : true,
       incognitoMode: typeof parsed.incognitoMode === "boolean" ? parsed.incognitoMode : true,
+      ...(typeof parsed.taskLaneEnabled === "boolean" ? { taskLaneEnabled: parsed.taskLaneEnabled } : {}),
+      ...(typeof parsed.taskLaneStateful === "boolean" ? { taskLaneStateful: parsed.taskLaneStateful } : {}),
       autoEnsureCodingAgent: typeof parsed.autoEnsureCodingAgent === "boolean" ? parsed.autoEnsureCodingAgent : true,
       customAgentPrompt: typeof parsed.customAgentPrompt === "string" ? parsed.customAgentPrompt : "",
       sanitizeClientSystemPrompt: parseSanitizeClientSystemPromptMode(parsed.sanitizeClientSystemPrompt),

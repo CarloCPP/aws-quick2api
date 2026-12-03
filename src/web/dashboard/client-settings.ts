@@ -26,6 +26,8 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         sessionAffinityTtlSeconds: ttlSeconds,
         autoDisableExhaustedKeys: $("cfgAutoDisable") ? $("cfgAutoDisable").checked : true,
         incognitoMode: $("cfgIncognitoMode") ? $("cfgIncognitoMode").checked : true,
+        taskLaneEnabled: $("cfgTaskLaneEnabled") ? $("cfgTaskLaneEnabled").checked : false,
+        taskLaneStateful: $("cfgTaskLaneStateful") ? $("cfgTaskLaneStateful").checked : true,
         autoEnsureCodingAgent: $("cfgAutoEnsureCodingAgent") ? $("cfgAutoEnsureCodingAgent").checked : true,
         customAgentPrompt: isBuiltInDefault ? "" : promptVal,
         showRoutedModelInThinking: $("cfgShowRoutedModel") ? $("cfgShowRoutedModel").value : "true",
@@ -95,6 +97,28 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
           : tr("已关闭无痕隐私模式并自动保存。", "Incognito Privacy Mode disabled & saved."));
       };
     }
+    if ($("cfgTaskLaneEnabled")) {
+      $("cfgTaskLaneEnabled").onchange = async () => {
+        const wantOn = $("cfgTaskLaneEnabled").checked;
+        if ($("cfgTaskLaneStateful")) $("cfgTaskLaneStateful").disabled = !wantOn;
+        if ($("taskLaneStatefulRow")) {
+          $("taskLaneStatefulRow").classList.toggle("is-collapsed", !wantOn);
+          $("taskLaneStatefulRow").setAttribute("aria-hidden", wantOn ? "false" : "true");
+        }
+        await saveRoutingSettingsNow(wantOn
+          ? tr("已热启用 Opus 5.5 通道（quick-opus55）并自动保存。", "Opus 5.5 task lane enabled & saved (hot-applied).")
+          : tr("已热关闭 Opus 5.5 通道，已切回原版反代模式。", "Opus 5.5 task lane disabled (reverted to cloud lane)."));
+        if (typeof loadModelsCatalog === "function") void loadModelsCatalog(false);
+      };
+    }
+    if ($("cfgTaskLaneStateful")) {
+      $("cfgTaskLaneStateful").onchange = () => {
+        const wantOn = $("cfgTaskLaneStateful").checked;
+        void saveRoutingSettingsNow(wantOn
+          ? tr("Opus 5.5 已切换为热持续会话（闲置自动硬清）。", "Opus 5.5 set to stateful warm sessions (auto-purge on idle).")
+          : tr("Opus 5.5 已切换为单轮无痕模式（每轮用完即硬清）。", "Opus 5.5 set to stateless mode (auto-purge every turn)."));
+      };
+    }
     if ($("cfgAutoEnsureCodingAgent")) {
       $("cfgAutoEnsureCodingAgent").onchange = () => void saveRoutingSettingsNow(tr("自动编程助手策略已自动保存。", "Coding assistant policy saved."));
     }
@@ -130,6 +154,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
       const btn = $("resetRoutingDefaultsBtn");
       if (!btn) return;
       const cur = collectRoutingSettingsPayload();
+      const hasTaskLane = Boolean($("cfgTaskLaneEnabled"));
       const isModified =
         cur.lbStrategy !== "quota-aware" ||
         cur.sessionAffinityEnabled !== true ||
@@ -139,7 +164,8 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         cur.autoEnsureCodingAgent !== true ||
         Boolean(cur.customAgentPrompt && cur.customAgentPrompt.trim()) ||
         (cur.showRoutedModelInThinking || "true") !== "true" ||
-        (cur.sanitizeClientSystemPrompt || "false") !== "false";
+        (cur.sanitizeClientSystemPrompt || "false") !== "false" ||
+        (hasTaskLane && (cur.taskLaneEnabled === true || cur.taskLaneStateful === false));
       btn.style.display = isModified ? "inline-flex" : "none";
     };
     if ($("resetRoutingDefaultsBtn")) {
@@ -158,6 +184,15 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         if ($("cfgAffinityTtl")) $("cfgAffinityTtl").value = "3600";
         if ($("cfgAutoDisable")) $("cfgAutoDisable").checked = true;
         if ($("cfgIncognitoMode")) $("cfgIncognitoMode").checked = true;
+        if ($("cfgTaskLaneEnabled")) $("cfgTaskLaneEnabled").checked = false;
+        if ($("cfgTaskLaneStateful")) {
+          $("cfgTaskLaneStateful").checked = true;
+          $("cfgTaskLaneStateful").disabled = true;
+        }
+        if ($("taskLaneStatefulRow")) {
+          $("taskLaneStatefulRow").classList.add("is-collapsed");
+          $("taskLaneStatefulRow").setAttribute("aria-hidden", "true");
+        }
         if ($("cfgAutoEnsureCodingAgent")) $("cfgAutoEnsureCodingAgent").checked = true;
         window.__activeCustomAgentPrompt = "";
         if ($("cfgShowRoutedModel")) { $("cfgShowRoutedModel").value = "true"; syncSelectUi($("cfgShowRoutedModel")); }

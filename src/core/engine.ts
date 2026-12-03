@@ -93,6 +93,8 @@ import {
   SOFT_REFUSAL_PATTERNS,
 } from "./upstream-errors.js";
 import { MAX_PARKED_WS_PER_SLOT, WarmSessionPool, type StandbyRemovalReason } from "./warm-session-pool.js";
+import { ExecutionLaneRegistry } from "./execution-lanes.js";
+import { TaskLaneStrategy } from "./task-lane.js";
 
 export type AgentFactory = unknown;
 
@@ -148,6 +150,7 @@ export class QuickExecutionEngine {
   private readonly observedModelBySlotMode = new Map<string, string>();
   private readonly observedModelByMode = new Map<string, string>();
   private readonly warmPool: WarmSessionPool;
+  private readonly laneRegistry: ExecutionLaneRegistry;
   private readonly ensuringAgentBySlot = new Map<string, Promise<string | undefined>>();
   private readonly autoEnsureFailedSlots = new Map<string, { failedAt: number; count: number }>();
   private readonly standbyWarmupTimers = new Set<NodeJS.Timeout>();
@@ -184,6 +187,8 @@ export class QuickExecutionEngine {
       standbyTtlMs: options.standbyTtlMs,
       onStandbyRemoved: (slotId, reason) => this.handleStandbyRemoved(slotId, reason),
     });
+    // Pluggable execution lanes: unregistering `TaskLaneStrategy` cleanly uninstalls Opus 5.5 task-stream routing.
+    this.laneRegistry = new ExecutionLaneRegistry().register(new TaskLaneStrategy());
     this.autoEnsureCodingAgent =
       options.config.autoEnsureCodingAgent !== undefined
         ? options.config.autoEnsureCodingAgent
@@ -231,12 +236,27 @@ export class QuickExecutionEngine {
     };
   }
 
+  /** Drops cached lane thread mappings for an account (e.g. after `clear-cloud-sessions`). */
+  invalidateTaskLaneForKey(rawKey: string): number {
+    return this.laneRegistry.invalidateAccountAll(rawKey);
+  }
+
+  /** Drops all cached task-lane mappings (e.g. when runtime lane settings are toggled). */
+  invalidateTaskLaneAll(): void {
+    const taskLane = this.laneRegistry.get("task");
+    if (taskLane instanceof TaskLaneStrategy) {
+      taskLane.invalidateAll();
+    }
+  }
+
   async sweepStaleAssets(): Promise<void> {
     this.warmPool.sweepExpired();
+    this.laneRegistry.sweepAll();
   }
 
   async disposeAll(): Promise<void> {
     this.disposed = true;
+    await this.laneRegistry.disposeAll();
     if (this.standbyMaintainTimer) {
       clearInterval(this.standbyMaintainTimer);
       this.standbyMaintainTimer = undefined;
@@ -641,9 +661,14 @@ export class QuickExecutionEngine {
     }
   }
 
-  async resolveModel(apiKey: string, requestedModel: string, body: Record<string, unknown>) {
+  async resolveModel(
+    apiKey: string,
+    requestedModel: string,
+    body: Record<string, unknown>,
+    opts?: { taskLaneEnabled?: boolean },
+  ) {
     const models = await listLiveModels(apiKey, this.modelListFetcher);
-    return resolveModelSelection(requestedModel, body, models.find((m) => m.id === requestedModel));
+    return resolveModelSelection(requestedModel, body, models.find((m) => m.id === requestedModel), opts);
   }
 
   async deleteCloudSessionsForKey(apiKey: string, sessionIds: string[], proxyUrl?: string): Promise<string[]> {
@@ -1282,10 +1307,12 @@ export class QuickExecutionEngine {
 
           const preClass = classifyUpstreamError(gwErr);
           const canRetryWithoutClientText = !hasEmittedClientText || !turn.stream;
-          // Fail-safe: warm_incremental failure before any client answer text/tool falls back once to cold replay.
+          // Fail-safe: warm_incremental failure (or deleted task-lane anchor `no longer exists`) before
+          // any client answer text/tool falls back once to cold replay on a fresh thread/anchor.
           // Never double-hang on 504 timeouts (already waited full timeout budget).
+          const isDeletedTaskAnchorErr = /no longer exists/i.test(gwErr.message);
           if (
-            lastExecMode === "warm_incremental" &&
+            (lastExecMode === "warm_incremental" || isDeletedTaskAnchorErr) &&
             canRetryWithoutClientText &&
             !turn.signal?.aborted &&
             gwErr.status !== 504 &&
@@ -1607,7 +1634,9 @@ export class QuickExecutionEngine {
     const normalizedChatAgentId = chatAgentId ? normalizeChatAgentShortId(chatAgentId) || undefined : undefined;
     const warmGeneration =
       turnOpts?.expectedWarmGeneration ?? this.warmPool.getSlotGeneration(lease.slotId);
-    const { selection: resolvedSelection } = await this.resolveModel(lease.apiKey, turn.requestedModel, turn.rawBody);
+    const { selection: resolvedSelection } = await this.resolveModel(lease.apiKey, turn.requestedModel, turn.rawBody, {
+      taskLaneEnabled: keyPool ? keyPool.getSettings().taskLaneEnabled : this.config.taskLaneEnabled,
+    });
     const selection =
       turnOpts?.overrideAgentMode && resolvedSelection.agentMode === "fast"
         ? { ...resolvedSelection, agentMode: turnOpts.overrideAgentMode }
@@ -1679,10 +1708,11 @@ export class QuickExecutionEngine {
       );
     }
     const effectiveSystemPromptChars = pipelineOut.effectiveSystemPromptChars;
-    const customPrompt = pipelineOut.customPrompt;
+    let customPrompt = pipelineOut.customPrompt;
     let activeEditBranch = turnOpts?.editBranch;
     let warmHit =
       !activeEditBranch &&
+        selection.lane !== "task" &&
         !turnOpts?.forceColdReplay &&
         turn.priorPrefixHash &&
         turn.incrementalUserText !== undefined
@@ -1791,6 +1821,41 @@ export class QuickExecutionEngine {
     }
     let threadId = warmThreadId || crypto.randomUUID();
     let effectiveRootThreadId = rootThreadId || threadId;
+
+    // ---- Pluggable execution lane (e.g. TaskLaneStrategy for Opus 5.5) ----
+    const laneRuntimeConfig = keyPool
+      ? {
+          taskLaneEnabled: keyPool.getSettings().taskLaneEnabled,
+          taskLaneStateful: keyPool.getSettings().taskLaneStateful,
+        }
+      : {
+          taskLaneEnabled: this.config.taskLaneEnabled,
+          taskLaneStateful: this.config.taskLaneStateful,
+        };
+    let effectiveOverridePromptText = turnOpts?.overridePromptText;
+    const laneHandle = await this.laneRegistry.prepareTurn(selection.lane, {
+      selection,
+      isOAuthAccount,
+      oauthCred: cred.oauth,
+      effectiveProxy,
+      turn,
+      customPrompt,
+      hasActiveClientTools,
+      overridePromptText: effectiveOverridePromptText,
+      forceColdReplay: Boolean(turnOpts?.forceColdReplay),
+      runtimeConfig: laneRuntimeConfig,
+    });
+    if (laneHandle) {
+      activeEditBranch = undefined;
+      warmThreadId = undefined;
+      hasThreadAttachments = false;
+      threadId = laneHandle.threadId;
+      effectiveRootThreadId = threadId;
+      isWarmIncremental = laneHandle.incremental;
+      customPrompt = laneHandle.customPrompt;
+      effectiveOverridePromptText = laneHandle.overridePromptText;
+    }
+    try {
     const reqAttCache = turnOpts?.attachmentCache;
 
     const ensureHeadroomBeforeDial = async () => {
@@ -1908,8 +1973,8 @@ export class QuickExecutionEngine {
     const nonInlineSourceFiles = rawSourceFiles.filter((f) => !isInlineableNormalizedFile(f));
     const rawSourceImages = isWarmIncremental ? (turn.incrementalImages ?? []) : turn.images;
     const rawPromptEst =
-      turnOpts?.overridePromptText !== undefined
-        ? turnOpts.overridePromptText
+      effectiveOverridePromptText !== undefined
+        ? effectiveOverridePromptText
         : isWarmIncremental
           ? turn.incrementalUserText
           : turn.fullTranscriptText;
@@ -2062,7 +2127,7 @@ export class QuickExecutionEngine {
         customPrompt,
         incremental: isWarmIncremental,
         threadId,
-        overridePromptText: turnOpts?.overridePromptText,
+        overridePromptText: effectiveOverridePromptText,
         isOAuthAccount,
         oauthCred: cred.oauth,
         isWeb,
@@ -2178,7 +2243,7 @@ export class QuickExecutionEngine {
         slotId: lease.slotId,
         threadId,
         isWarmIncremental,
-        overridePromptText: turnOpts?.overridePromptText,
+        overridePromptText: effectiveOverridePromptText,
         prompt: withFastToolReminder(prompt),
         customPrompt,
         attachments,
@@ -2567,6 +2632,7 @@ export class QuickExecutionEngine {
         !turnOpts?.isHijackRetry,
       threadId,
       effectiveRootThreadId,
+      allowTaskStreamScope: Boolean(laneHandle?.allowTaskStreamScope),
       chunks,
       effectiveCustomPrompt,
       attachments,
@@ -2589,10 +2655,20 @@ export class QuickExecutionEngine {
       onResolvedModel: (modelId) => {
         this.recordObservedModel(lease.slotId, selection.agentMode, modelId);
         onExecMeta?.({ ...buildBaseExecMeta(), resolvedModel: modelId });
+        laneHandle?.onResolvedModel?.(modelId);
+      },
+      onTurnCompleted: (nextPrefixHashes) => {
+        laneHandle?.onTurnCompleted?.(nextPrefixHashes);
       },
       webSearchEnabled: this.webSearchEnabled,
       usageTracker: this.usageTracker,
       warmPool: this.warmPool,
     });
+    } catch (laneTurnErr) {
+      laneHandle?.onTurnError?.(laneTurnErr);
+      throw laneTurnErr;
+    } finally {
+      laneHandle?.onTurnFinally?.();
+    }
   }
 }

@@ -155,8 +155,10 @@ describe("Model catalog & parameter resolution", () => {
 
   it("formats OpenAI /v1/models list", () => {
     const list = formatOpenAiModelList(AWS_QUICK_MODELS);
-    assert.equal(list.length, 6);
+    // Derive the expectation from the catalog so adding models never breaks this assertion.
+    assert.equal(list.length, AWS_QUICK_MODELS.length);
     assert.equal(list[0]!.owned_by, "aws-quick");
+    assert.ok(list.some((m) => m.id === "quick-opus55"), "task-lane model is listed");
   });
 });
 

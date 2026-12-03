@@ -31,11 +31,13 @@ import { ModelAccessController } from "./services/model-access.js";
 import {
   contextWindowForModel,
   DEFAULT_MODEL_CREATED_UNIX,
+  filterTaskLaneModels,
   formatOpenAiModelList,
   listLiveModels,
   resolveEffectiveCapabilityModelId,
   resolveKnownModelId,
   resolveModelSelection,
+  TASK_LANE_MODEL_IDS,
   type ResolvedModelSelection,
 } from "./services/model-catalog.js";
 import { fetchAllAccountQuotas } from "./services/quota-service.js";
@@ -508,9 +510,21 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
 
   /** Reject unknown base model ids with 404 before any account-pool / spend-guard logic runs. Does not touch pool scheduling state. */
   async function assertModelExists(requestedModel: string, accountGroup?: string | null): Promise<void> {
-    const canonical = resolveKnownModelId(requestedModel);
+    const taskLaneEnabled = keyPool.getSettings().taskLaneEnabled;
+    const canonical = resolveKnownModelId(requestedModel, { taskLaneEnabled });
     if (!canonical) {
       throw new GatewayError(`Model '${requestedModel}' not found.`, 404, "model_not_found", "model");
+    }
+    if (
+      !taskLaneEnabled &&
+      (TASK_LANE_MODEL_IDS as readonly string[]).includes(canonical)
+    ) {
+      throw new GatewayError(
+        `Model '${requestedModel}' is not enabled on this gateway.`,
+        404,
+        "model_not_found",
+        "model",
+      );
     }
     if (!options.modelListFetcher) return;
     const probeKey =
@@ -892,7 +906,9 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             ? keyPool.peekKeyForCatalog(clientAuth.accountGroup)
             : "";
         const models = await listLiveModels(catalogKey, options.modelListFetcher);
-        const globallyEnabled = modelAccess.filterOpenAiModels(formatOpenAiModelList(models));
+        const globallyEnabled = modelAccess.filterOpenAiModels(
+          formatOpenAiModelList(filterTaskLaneModels(models, keyPool.getSettings().taskLaneEnabled))
+        );
         const permittedForKey = clientKeys.filterModelsForClient(clientAuth, globallyEnabled);
         if (isAnthropicCaller(req)) {
           const data = permittedForKey.map(anthropicModelEntry);
@@ -922,11 +938,12 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             ? keyPool.peekKeyForCatalog(clientAuth.accountGroup)
             : "";
         const rawModels = await listLiveModels(catalogKey, options.modelListFetcher);
-        const canonicalId = resolveKnownModelId(targetId);
+        const taskLaneEnabled = keyPool.getSettings().taskLaneEnabled;
+        const canonicalId = resolveKnownModelId(targetId, { taskLaneEnabled });
         if (!canonicalId) {
           throw new GatewayError(`Model '${targetId}' not found.`, 404, "model_not_found", "model");
         }
-        const models = formatOpenAiModelList(rawModels);
+        const models = formatOpenAiModelList(filterTaskLaneModels(rawModels, taskLaneEnabled));
         // Variant/alias ids such as `quick-balanced[effort=high]` or `quick/claude-opus-4-6-high` are accepted by POST; accept them here too.
         const found =
           models.find((m) => m.id === targetId) ??
@@ -937,7 +954,9 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         if (!found) {
           throw new GatewayError(`Model '${targetId}' not found.`, 404, "model_not_found", "model");
         }
-        const { selection: detailSelection } = resolveModelSelection(targetId, {});
+        const { selection: detailSelection } = resolveModelSelection(targetId, {}, undefined, {
+          taskLaneEnabled: keyPool.getSettings().taskLaneEnabled,
+        });
         const effectiveDetailId = resolveEffectiveCapabilityModelId(detailSelection);
         modelAccess.assertModelAllowed(canonicalId);
         modelAccess.assertModelAllowed(effectiveDetailId);
@@ -956,11 +975,14 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             ? (body as { model?: unknown }).model
             : undefined;
         if (typeof rawCountModel === "string" && rawCountModel.trim()) {
-          const canonicalModelId = resolveKnownModelId(rawCountModel) ?? rawCountModel;
+          const taskLaneEnabled = keyPool.getSettings().taskLaneEnabled;
+          const canonicalModelId = resolveKnownModelId(rawCountModel, { taskLaneEnabled }) ?? rawCountModel;
           await assertModelExists(canonicalModelId, clientAuth.accountGroup);
           const countBodyObj =
             body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
-          const { selection: countSelection } = resolveModelSelection(rawCountModel, countBodyObj);
+          const { selection: countSelection } = resolveModelSelection(rawCountModel, countBodyObj, undefined, {
+            taskLaneEnabled,
+          });
           enforceModelAccessWithAdaptiveFallback(clientAuth, canonicalModelId, countSelection, countBodyObj);
         }
         sendJson(res, 200, { input_tokens: estimateAnthropicTokens(body) }, { allowCors: true });
@@ -1060,9 +1082,12 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             : null;
           let reqSelection: ResolvedModelSelection;
           try {
-            const canonicalModelId = resolveKnownModelId(turn.requestedModel) ?? turn.requestedModel;
+            const taskLaneEnabled = keyPool.getSettings().taskLaneEnabled;
+            const canonicalModelId = resolveKnownModelId(turn.requestedModel, { taskLaneEnabled }) ?? turn.requestedModel;
             await assertModelExists(canonicalModelId, clientAuth.accountGroup);
-            reqSelection = resolveModelSelection(turn.requestedModel, turn.rawBody).selection;
+            reqSelection = resolveModelSelection(turn.requestedModel, turn.rawBody, undefined, {
+              taskLaneEnabled,
+            }).selection;
             const { fallbackToBase } = enforceModelAccessWithAdaptiveFallback(
               clientAuth,
               canonicalModelId,
