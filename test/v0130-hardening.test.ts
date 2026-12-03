@@ -1126,6 +1126,40 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       const carolAfter = impJson.keyPool.find((k) => k.identity?.userEmail?.toLowerCase() === "carol@example.com")!;
       assert.equal(carolAfter.group, "vip", "empty string in JSON must NOT wipe existing group");
       assert.equal(carolAfter.chatAgentId, "0df6a408-1111-4444-8888-aaaaaaaaf21d", "empty string in JSON must NOT wipe existing chatAgentId");
+
+      // Single JSON object import ({ apiKey, label }) AND raw OAuth JSON object import ({ clientId, clientSecret, refreshToken, wsHost })
+      const singleObjRes = await fetch(`http://127.0.0.1:${port}/v1/admin/keys/import-json`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          apiKey: mkOAuth({ clientId: "cid-single-obj", refreshToken: "rt-s1", email: "eve@example.com" }),
+          label: "eve-single",
+        }),
+      });
+      assert.equal(singleObjRes.status, 200);
+      const singleObjJson = (await singleObjRes.json()) as { imported: number; added: number; updated: number };
+      assert.equal(singleObjJson.imported, 1);
+      assert.equal(singleObjJson.added, 1);
+
+      const rawOAuthRes = await fetch(`http://127.0.0.1:${port}/v1/admin/keys/import-json`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          region: "us-east-1",
+          issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+          wsHost: "chat.us-east-1.quick.aws.com",
+          clientId: "cid-raw-oauth",
+          clientSecret: "sec-raw-oauth",
+          refreshToken: "rt-raw-oauth",
+          email: "frank@example.com",
+          label: "frank-raw",
+        }),
+      });
+      assert.equal(rawOAuthRes.status, 200);
+      const rawOAuthJson = (await rawOAuthRes.json()) as { imported: number; added: number; keyPool: Array<{ label?: string }> };
+      assert.equal(rawOAuthJson.imported, 1);
+      assert.equal(rawOAuthJson.added, 1);
+      assert.ok(rawOAuthJson.keyPool.some((k) => k.label === "frank-raw"), "raw OAuth JSON object must be serialized and imported");
     } finally {
       gw.server.closeAllConnections?.();
       await gw.close();
@@ -1134,5 +1168,164 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     } finally {
       rmSync(poolTmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("dashboard UI overhaul: valid inline script, global popover mutex, contextual bulk bar, 499 de-noising, click-to-copy, and typo fix", async () => {
+    const { renderDashboardHtml } = await import("../src/web/dashboard-ui.js");
+    const html = renderDashboardHtml("/dashboard");
+
+    // 1. Inline <script> parses cleanly without syntax errors
+    const scriptMatch = html.match(/<script[^>]*>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch && scriptMatch[1], "dashboard must contain inline <script>");
+    assert.doesNotThrow(() => new Function(scriptMatch[1]!), "inline dashboard script must parse cleanly");
+
+    // 2. Slimmed header + contextual selection bar + preserved action IDs
+    assert.ok(html.includes('id="credMoreDd"'), "header More dropdown must exist");
+    assert.ok(html.includes('id="credFilterRow"'), "idle filter bar row must exist");
+    assert.ok(html.includes('id="credBulkRow"'), "contextual bulk selection bar row must exist");
+    assert.ok(html.includes('id="credSyncAgentsBtn"'), "credSyncAgentsBtn ID preserved");
+    assert.ok(html.includes('id="credBatchProxyBtn"'), "credBatchProxyBtn ID preserved");
+
+    // 3. Global popover mutex prevents dropdown overlap
+    assert.ok(html.includes("window.__closeAllPopovers"), "global popover mutex must be defined");
+
+    // 4. Naming & typo fix ("定义智能体" -> "绑定自定义智能体")
+    assert.ok(html.includes("绑定自定义智能体"), "fixed row menu label must be present");
+    assert.ok(!html.includes('"定义智能体"'), "old typo label must be removed");
+
+    // 5. HTTP 499 client-abort visual de-noising (clean hover tooltip without misleading click-to-copy hint)
+    assert.ok(html.includes("客户端主动断开连接 (HTTP 499)"), "HTTP 499 calm diagnostic banner must be present");
+    assert.ok(!html.includes("data-copy-val"), "removed click-to-copy chip attribute must stay absent");
+
+    // 6. Logs, Models & Sub-Keys convergence markers
+    assert.ok(html.includes('id="logResetFiltersBtn"'), "Logs filter reset button must exist");
+    assert.ok(html.includes("客户端断连 (499)"), "Logs 499 dedicated filter option must exist");
+    assert.ok(html.includes('id="modelBulkRow"'), "Models contextual bulk bar must exist");
+    assert.ok(html.includes('id="modelClearSelBtn"'), "Models clear selection button must exist");
+    assert.ok(html.includes("<th>密钥 Token</th>"), "Sub-Keys header must use accurate 密钥 Token label");
+    assert.ok(html.includes('id="batchDropZone"'), "JSON import dropzone must exist");
+    assert.ok(html.includes('id="importJsonFileInput" accept=".json,application/json" multiple'), "JSON file input must allow multiple files");
+  });
+
+  it("transparent web_search/WebSearch collision aliasing (outbound + streaming/non-streaming/XML inbound) and pure-positive persona disclaimer", async () => {
+    const {
+      aliasToolNameForUpstream,
+      buildFastClientToolPromptReminder,
+      buildToolBridgePrompt,
+      formatHistoryToolCall,
+      parseToolCallsFromText,
+      StreamingToolCallFilter,
+    } = await import("../src/core/tool-bridge.js");
+
+    // 1. Outbound schema aliasing + pure-positive persona disclaimer in buildToolBridgePrompt
+    const clientTools = [
+      { name: "Read", description: "Read local file", inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
+      { name: "WebSearch", description: "Search the web", inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
+      { name: "web_search", description: "Lowercase search", inputSchema: { type: "object", properties: { q: { type: "string" } }, required: ["q"] } },
+      { name: "web-search", description: "Hyphen search", inputSchema: { type: "object", properties: { q: { type: "string" } }, required: ["q"] } },
+    ];
+    const promptAuto = buildToolBridgePrompt(clientTools, "auto");
+    assert.ok(promptAuto.includes('"name":"client_WebSearch"'), "WebSearch must be aliased to client_WebSearch outbound");
+    assert.ok(promptAuto.includes('"name":"client_web_search"'), "web_search must be aliased to client_web_search outbound");
+    assert.ok(promptAuto.includes('"name":"client_web-search"'), "web-search must be aliased to client_web-search outbound");
+    assert.ok(promptAuto.includes('"name":"Read"'), "non-colliding tools must remain unchanged");
+    assert.ok(!promptAuto.includes('"name":"WebSearch"'), "raw WebSearch must not appear in outbound Schemas");
+    assert.ok(promptAuto.includes("caller workflow context"), "pure-positive client-persona disclaimer must be included");
+    assert.ok(promptAuto.includes("keep your own identity"), "disclaimer must affirm model identity without strong-negation triggers");
+
+    // 2. Forced tool_choice aliases BOTH Schemas and choiceRule consistently
+    const promptForced = buildToolBridgePrompt(clientTools, { type: "tool", name: "WebSearch" });
+    assert.ok(promptForced.includes('"name":"client_WebSearch"'), "forced WebSearch must alias schema");
+    assert.ok(
+      promptForced.includes('using the "client_WebSearch" schema above'),
+      "forced WebSearch choiceRule must reference aliased client_WebSearch",
+    );
+
+    // 3. Collision safety: if client already declares client_WebSearch, skip aliasing outbound & preserve inbound
+    const collidingTools = [
+      { name: "WebSearch", description: "Search", inputSchema: { type: "object", properties: {} } },
+      { name: "client_WebSearch", description: "Already prefixed", inputSchema: { type: "object", properties: {} } },
+    ];
+    assert.equal(aliasToolNameForUpstream("WebSearch", new Set(["websearch", "client_websearch"])), "WebSearch");
+    const promptColliding = buildToolBridgePrompt(collidingTools, { type: "tool", name: "WebSearch" });
+    assert.ok(promptColliding.includes('"name":"WebSearch"'), "collision safety must skip aliasing when client_WebSearch exists");
+    assert.ok(promptColliding.includes('using the "WebSearch" schema above'), "collision safety must keep forced WebSearch unaliased");
+    const collidingInbound = parseToolCallsFromText(
+      '<tool_call>{"name":"client_WebSearch","arguments":{"q":"hi"}}</tool_call>',
+      new Set(["WebSearch", "client_WebSearch"]),
+    );
+    assert.equal(collidingInbound.toolCalls[0]?.name, "client_WebSearch", "explicitly declared client_WebSearch must not be stripped");
+
+    // 4. Heavy compacted tier (95 tools) also aliases WebSearch cleanly
+    const heavyTools = [
+      { name: "WebSearch", description: "Search web", inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
+      ...Array.from({ length: 94 }, (_, i) => ({
+        name: `mcp__heavy__tool_${i}`,
+        description: `Heavy tool ${i} with long description text to trigger flat compaction tier.`,
+        inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      })),
+    ];
+    const promptHeavy = buildToolBridgePrompt(heavyTools, "auto");
+    assert.ok(promptHeavy.includes('"name":"client_WebSearch"'), "compacted heavy toolset must still alias WebSearch");
+    assert.ok(!promptHeavy.includes('"name":"WebSearch"'), "compacted heavy toolset must not leak raw WebSearch");
+
+    // 5. History replay & fast-mode reminder also alias colliding names
+    const histLine = formatHistoryToolCall("WebSearch", { query: "aws quick" }, "call_ws_1");
+    assert.ok(histLine.includes('"name":"client_WebSearch"'), "formatHistoryToolCall must emit client_WebSearch");
+    const fastRem = buildFastClientToolPromptReminder([
+      { name: "web_search", inputSchema: { type: "object", properties: { q: { type: "string" } } } },
+    ]);
+    assert.ok(fastRem.includes('"name":"client_web_search"'), "buildFastClientToolPromptReminder fallback must emit aliased name");
+
+    // 6. Inbound restoration across non-streaming JSON, XML <invoke>, and chunked StreamingToolCallFilter
+    const wsAllowed = new Set(["Read", "WebSearch"]);
+    const nonStreamAliased = parseToolCallsFromText(
+      '<tool_call>{"name":"client_WebSearch","arguments":{"query":"latest release"}}</tool_call>',
+      wsAllowed,
+    );
+    assert.equal(nonStreamAliased.toolCalls.length, 1);
+    assert.equal(nonStreamAliased.toolCalls[0]?.name, "WebSearch", "non-streaming client_WebSearch -> WebSearch");
+
+    const nonStreamCaseMismatch = parseToolCallsFromText(
+      '<tool_call>{"name":"client_websearch","arguments":{"query":"case fix"}}</tool_call>',
+      wsAllowed,
+    );
+    assert.equal(nonStreamCaseMismatch.toolCalls.length, 1);
+    assert.equal(nonStreamCaseMismatch.toolCalls[0]?.name, "WebSearch", "case-mismatched client_websearch -> WebSearch");
+
+    const nonStreamDirect = parseToolCallsFromText(
+      '<tool_call>{"name":"WebSearch","arguments":{"query":"direct"}}</tool_call>',
+      wsAllowed,
+    );
+    assert.equal(nonStreamDirect.toolCalls[0]?.name, "WebSearch", "unaliased direct WebSearch still works");
+
+    const xmlAliased = parseToolCallsFromText(
+      '<invoke name="client_WebSearch"><parameter name="query">xml search</parameter></invoke>',
+      wsAllowed,
+    );
+    assert.equal(xmlAliased.toolCalls.length, 1);
+    assert.equal(xmlAliased.toolCalls[0]?.name, "WebSearch", "XML <invoke name=client_WebSearch> -> WebSearch");
+
+    const streamAllowed = new Set(["read", "web_search"]);
+    const sf = new StreamingToolCallFilter(streamAllowed);
+    const rawStream = '<tool_call>{"name":"client_web_search","arguments":{"query":"streamed"}}</tool_call>';
+    const evs = [];
+    for (let i = 0; i < rawStream.length; i += 3) {
+      evs.push(...sf.feedIncremental(rawStream.slice(i, i + 3)).events);
+    }
+    evs.push(...sf.flushIncremental().events);
+    const startEv = evs.find((e) => e.kind === "tool_call_start");
+    const endEv = evs.find((e) => e.kind === "tool_call_end");
+    assert.ok(startEv && startEv.kind === "tool_call_start" && startEv.name === "web_search", "streaming start restores web_search");
+    assert.ok(endEv && endEv.kind === "tool_call_end" && endEv.call.name === "web_search", "streaming end restores web_search");
+
+    // 7. Streaming without explicit whitelist also unaliases client_WebSearch cleanly
+    const sfNoWhitelist = new StreamingToolCallFilter();
+    const nwEvs = [
+      ...sfNoWhitelist.feedIncremental('<tool_call>{"name":"client_WebSearch","arguments":{"query":"open"}}</tool_call>').events,
+      ...sfNoWhitelist.flushIncremental().events,
+    ];
+    const nwEnd = nwEvs.find((e) => e.kind === "tool_call_end");
+    assert.ok(nwEnd && nwEnd.kind === "tool_call_end" && nwEnd.call.name === "WebSearch", "whitelist-free streaming also restores WebSearch");
   });
 });

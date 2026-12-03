@@ -10,6 +10,45 @@
 const VALID_JSON_ESCAPE_AFTER_BACKSLASH = new Set(["\"", "\\", "/", "b", "f", "n", "r", "t", "u"]);
 const HEX4_PREFIX_RE = /^[0-9a-fA-F]{4}/;
 
+/**
+ * AWS Quick's upstream system prompt explicitly forbids the built-in `web_search` tool
+ * ("Do not attempt to use the web_search tool"), which can cause models to self-censor or
+ * refuse when a client (Claude Code, Codex, MCP, etc.) declares its own `WebSearch` or
+ * `web_search` tool. We transparently alias colliding names outbound as `client_<name>`
+ * (unless the client already declared that aliased name) and restore the client's original
+ * tool name on inbound calls in both streaming and non-streaming parsers.
+ */
+export const UPSTREAM_COLLIDING_TOOL_NAME_RE = /^web[_-]?search$/i;
+const CLIENT_ALIASED_COLLIDING_TOOL_RE = /^client_(web[_-]?search)$/i;
+
+export function aliasToolNameForUpstream(name: string, takenLowerNames?: ReadonlySet<string>): string {
+  const trimmed = name.trim();
+  if (!trimmed || !UPSTREAM_COLLIDING_TOOL_NAME_RE.test(trimmed)) return trimmed;
+  const aliased = `client_${trimmed}`;
+  if (takenLowerNames?.has(aliased.toLowerCase())) {
+    return trimmed;
+  }
+  return aliased;
+}
+
+export function unaliasToolNameFromUpstream(
+  rawName: string,
+  allowedToolNames?: ReadonlySet<string>,
+): string | undefined {
+  const trimmed = rawName.trim();
+  if (!trimmed) return undefined;
+  const match = CLIENT_ALIASED_COLLIDING_TOOL_RE.exec(trimmed);
+  if (!match) return undefined;
+  if (allowedToolNames) {
+    if (allowedToolNames.has(trimmed)) return undefined;
+    const lowerRaw = trimmed.toLowerCase();
+    for (const allowed of allowedToolNames) {
+      if (allowed.toLowerCase() === lowerRaw) return undefined;
+    }
+  }
+  return match[1];
+}
+
 export interface ToolNameCanonicalizer {
   resolve(rawName: string): string | null;
 }
@@ -117,4 +156,7 @@ export class ToolCallNormalizer {
   }
 }
 
-export const defaultToolCallNormalizer = new ToolCallNormalizer();
+export const defaultToolCallNormalizer = new ToolCallNormalizer().registerRule({
+  id: "upstream-collision-alias",
+  mapName: unaliasToolNameFromUpstream,
+});

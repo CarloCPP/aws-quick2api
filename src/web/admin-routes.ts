@@ -7,6 +7,7 @@ import {
   getOAuthFlowStatus,
   isPermanentOAuthRevocationError,
   listOAuthCloudSessions,
+  parseOAuthCredential,
   serializeOAuthCredential,
   startOAuthPkceFlow,
 } from "../aws-quick/oauth-client.js";
@@ -830,9 +831,11 @@ export async function tryHandleWebAdminRoute(
       ? body
       : isRecord(body) && Array.isArray(body.credentials)
         ? body.credentials
-        : null;
+        : isRecord(body)
+          ? [body]
+          : null;
     if (!rawList || rawList.length === 0) {
-      throw new GatewayError("`credentials` array required.", 400, "invalid_request_error");
+      throw new GatewayError("`credentials` array or credential object required.", 400, "invalid_request_error");
     }
     let imported = 0;
     let addedCount = 0;
@@ -843,7 +846,41 @@ export async function tryHandleWebAdminRoute(
     const allImportedSlotIds: string[] = [];
     for (let idx = 0; idx < rawList.length; idx += 1) {
       const item = rawList[idx];
-      if (!isRecord(item) || typeof item.apiKey !== "string" || !item.apiKey.trim()) {
+      if (!isRecord(item)) {
+        skipped += 1;
+        continue;
+      }
+      let resolvedApiKey = typeof item.apiKey === "string" && item.apiKey.trim() ? item.apiKey.trim() : "";
+      if (
+        !resolvedApiKey &&
+        typeof item.clientId === "string" &&
+        item.clientId.trim() &&
+        typeof item.clientSecret === "string" &&
+        item.clientSecret.trim() &&
+        typeof item.refreshToken === "string" &&
+        item.refreshToken.trim() &&
+        typeof item.wsHost === "string" &&
+        item.wsHost.trim()
+      ) {
+        const candidate = serializeOAuthCredential({
+          region: typeof item.region === "string" && item.region.trim() ? item.region.trim() : "us-east-1",
+          issuerUrl: typeof item.issuerUrl === "string" ? item.issuerUrl.trim() : "",
+          wsHost: item.wsHost.trim(),
+          clientId: item.clientId.trim(),
+          clientSecret: item.clientSecret.trim(),
+          refreshToken: item.refreshToken.trim(),
+          ...(typeof item.accessToken === "string" && item.accessToken.trim() ? { accessToken: item.accessToken.trim() } : {}),
+          ...(typeof item.expiresAt === "number" && Number.isFinite(item.expiresAt) ? { expiresAt: item.expiresAt } : {}),
+          ...(typeof item.accountId === "string" && item.accountId.trim() ? { accountId: item.accountId.trim() } : {}),
+          ...(typeof item.email === "string" && item.email.trim() ? { email: item.email.trim() } : {}),
+          ...(typeof item.name === "string" && item.name.trim() ? { name: item.name.trim() } : {}),
+        });
+        const validated = parseOAuthCredential(candidate);
+        if (validated) {
+          resolvedApiKey = serializeOAuthCredential(validated);
+        }
+      }
+      if (!resolvedApiKey) {
         skipped += 1;
         continue;
       }
@@ -855,7 +892,7 @@ export async function tryHandleWebAdminRoute(
               ? item.userEmail.trim()
               : undefined;
         const resAdd = keyPool.addOrUpdateKey(
-          item.apiKey,
+          resolvedApiKey,
           item.enabled !== false,
           typeof item.label === "string" && item.label.trim() ? item.label : undefined,
           typeof item.proxyUrl === "string" && item.proxyUrl.trim() ? item.proxyUrl : undefined,
