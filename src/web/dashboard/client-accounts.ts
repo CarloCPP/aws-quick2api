@@ -1156,19 +1156,21 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
           const totalDeleted = Number(r.totalDeleted || 0);
           const totalPurged = Number(r.totalPurged || 0);
           const okCount = Number(r.okCount || 0);
+          const partialCount = Number(r.partialCount || 0);
           const failedCount = Number(r.failedCount || 0);
           const purgeZh = totalPurged > 0 ? "，物理清除 " + totalPurged + " 条" : "";
           const purgeEn = totalPurged > 0 ? ", hard-purged " + totalPurged : "";
-          if (failedCount === 0) {
+          if (failedCount === 0 && partialCount === 0) {
             notify(tr(
               "清理完成：共删除 " + totalDeleted + " 条云端会话" + purgeZh + "（" + okCount + " 个账号成功）。",
               "Cleared " + totalDeleted + " cloud session(s)" + purgeEn + " across " + okCount + " account(s)."
             ));
           } else {
-            const firstErr = String((Array.isArray(r.results) ? r.results.find((x) => x.status === "error")?.error : "") || tr("未知错误", "Unknown error")).slice(0, 120);
+            const issueRow = Array.isArray(r.results) ? r.results.find((x) => x.status === "error" || x.status === "partial") : null;
+            const firstErr = String((issueRow && (issueRow.error || issueRow.warning)) || tr("部分硬清理未完成", "Partial purge error")).slice(0, 140);
             notify(tr(
-              "清理完成：共删除 " + totalDeleted + " 条" + purgeZh + "，成功 " + okCount + " 个，失败 " + failedCount + " 个（" + firstErr + "）",
-              "Cleared " + totalDeleted + " session(s)" + purgeEn + ": " + okCount + " succeeded, " + failedCount + " failed (" + firstErr + ")"
+              "清理部分完成：共软删 " + totalDeleted + " 条" + purgeZh + "，完全成功 " + okCount + " 个，部分成功 " + partialCount + " 个，失败 " + failedCount + " 个（" + firstErr + "）",
+              "Partially cleared " + totalDeleted + " session(s)" + purgeEn + ": " + okCount + " ok, " + partialCount + " partial, " + failedCount + " failed (" + firstErr + ")"
             ), true);
           }
           const clearedSlots = Array.isArray(r.keyPool)

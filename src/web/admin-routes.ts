@@ -1315,9 +1315,16 @@ export async function tryHandleWebAdminRoute(
     const cred = parseQuickCredential(target.rawKey);
     const list = await listCloudSessionsForTarget(target);
     const idSet = new Set(list.map((s) => s.id));
+    let runsOk = true;
+    let runsError: string | undefined;
     if (cred.mode === "oauth" && cred.oauth) {
-      const runThreadIds = await listOAuthRunThreadIds(cred.oauth, 100, target.proxyUrl).catch(() => [] as string[]);
-      for (const tid of runThreadIds) idSet.add(tid);
+      try {
+        const runThreadIds = await listOAuthRunThreadIds(cred.oauth, 200, target.proxyUrl);
+        for (const tid of runThreadIds) idSet.add(tid);
+      } catch (err) {
+        runsOk = false;
+        runsError = err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160);
+      }
     }
     const allIds = [...idSet];
     const deletedViaWs = allIds.length > 0
@@ -1325,20 +1332,49 @@ export async function tryHandleWebAdminRoute(
       : [];
     const deletedSet = new Set(deletedViaWs);
     let purged = 0;
+    let purgeOk = true;
+    let purgeError: string | undefined;
     if (cred.mode === "oauth" && cred.oauth) {
+      const oauthCred = cred.oauth;
       const missedIds = allIds.filter((id) => !deletedSet.has(id));
-      for (const id of missedIds.slice(0, 50)) {
-        const res = await softDeleteOAuthSession(cred.oauth, id, target.proxyUrl).catch(() => ({ deleted: false }));
-        if (res.deleted) deletedSet.add(id);
+      let missIdx = 0;
+      const missWorkers = Array.from({ length: Math.min(5, missedIds.length) }, async () => {
+        while (missIdx < missedIds.length) {
+          const id = missedIds[missIdx++]!;
+          const res = await softDeleteOAuthSession(oauthCred, id, target.proxyUrl).catch(() => ({ deleted: false }));
+          if (res.deleted) deletedSet.add(id);
+        }
+      });
+      await Promise.all(missWorkers);
+      try {
+        const purgeRes = await purgeDeletedOAuthSessions(oauthCred, 0, target.proxyUrl);
+        purged = purgeRes.purged;
+      } catch (err) {
+        purgeOk = false;
+        purgeError = err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160);
       }
-      const purgeRes = await purgeDeletedOAuthSessions(cred.oauth, 0, target.proxyUrl).catch(() => ({ purged: 0 }));
-      purged = purgeRes.purged;
     }
-    const remaining = Math.max(0, allIds.length - deletedSet.size);
+    const softRemaining = Math.max(0, allIds.length - deletedSet.size);
+    const remaining = purgeOk ? softRemaining : allIds.length;
+    const partial = !runsOk || !purgeOk || softRemaining > 0;
+    const warning = [
+      !runsOk ? `api/runs failed: ${runsError}` : "",
+      !purgeOk ? `hard-purge failed: ${purgeError}` : "",
+    ]
+      .filter(Boolean)
+      .join("; ");
     keyPool.updateSlotQuotaCache(target.rawKey, undefined, undefined, undefined, {
       cloudSessionCount: remaining,
     });
-    return { deleted: deletedSet.size, purged, remaining };
+    return {
+      deleted: deletedSet.size,
+      purged,
+      remaining,
+      purgeOk,
+      runsOk,
+      partial,
+      ...(warning ? { warning } : {}),
+    };
   };
 
   if (route === "/v1/admin/keys/clear-cloud-sessions" && req.method === "POST") {
@@ -1352,7 +1388,17 @@ export async function tryHandleWebAdminRoute(
       ? allKeys.filter((k) => requestedSet.has(k.slotId))
       : allKeys;
     const settled: Array<
-      PromiseSettledResult<{ slotId: string; label: string; deleted: number; purged: number; remaining: number }>
+      PromiseSettledResult<{
+        slotId: string;
+        label: string;
+        deleted: number;
+        purged: number;
+        remaining: number;
+        purgeOk: boolean;
+        runsOk: boolean;
+        partial: boolean;
+        warning?: string;
+      }>
     > = new Array(targets.length);
     let cursor = 0;
     const workers = Array.from({ length: Math.min(4, targets.length) }, async () => {
@@ -1371,13 +1417,18 @@ export async function tryHandleWebAdminRoute(
     let totalDeleted = 0;
     let totalPurged = 0;
     let okCount = 0;
+    let partialCount = 0;
     let failedCount = 0;
     const results = settled.map((item, idx) => {
       const target = targets[idx]!;
       if (item.status === "fulfilled") {
-        okCount += 1;
         totalDeleted += item.value.deleted;
         totalPurged += item.value.purged;
+        if (item.value.partial) {
+          partialCount += 1;
+          return { ...item.value, status: "partial" as const };
+        }
+        okCount += 1;
         return { ...item.value, status: "ok" as const };
       }
       failedCount += 1;
@@ -1387,6 +1438,9 @@ export async function tryHandleWebAdminRoute(
         deleted: 0,
         purged: 0,
         remaining: 0,
+        purgeOk: false,
+        runsOk: false,
+        partial: false,
         status: "error" as const,
         error: item.reason instanceof Error ? item.reason.message : String(item.reason),
       };
@@ -1396,6 +1450,7 @@ export async function tryHandleWebAdminRoute(
       totalDeleted,
       totalPurged,
       okCount,
+      partialCount,
       failedCount,
       results,
       keyPool: keyPool.statusSnapshot(),
@@ -1415,6 +1470,10 @@ export async function tryHandleWebAdminRoute(
       deleted: r.deleted,
       purged: r.purged,
       remaining: r.remaining,
+      purgeOk: r.purgeOk,
+      runsOk: r.runsOk,
+      status: r.partial ? "partial" : "ok",
+      ...(r.warning ? { warning: r.warning } : {}),
       keyPool: keyPool.statusSnapshot(),
     });
     return true;

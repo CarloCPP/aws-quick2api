@@ -133,7 +133,6 @@ export class StreamingToolCallFilter {
     opts?: StreamingToolCallFilterOptions,
   ) {
     this.allowedToolNames = allowedToolNames;
-    this.toolNameResolver = defaultToolCallNormalizer.createFastResolver(allowedToolNames);
     let resolvedOpts: StreamingToolCallFilterOptions | undefined;
     if (isReadonlyStringSet(customToolNamesOrOpts)) {
       this.customToolNames = customToolNamesOrOpts;
@@ -143,6 +142,10 @@ export class StreamingToolCallFilter {
       this.customToolNames = resolvedOpts?.customToolNames;
     }
     this.allDeclaredToolNames = resolvedOpts?.allDeclaredToolNames;
+    this.toolNameResolver = defaultToolCallNormalizer.createFastResolver(
+      allowedToolNames,
+      this.allDeclaredToolNames,
+    );
     this.explicitSuppressDisallowed = resolvedOpts?.suppressDisallowedTools === true;
     this.suppressDisallowedTools = resolvedOpts?.suppressDisallowedTools ?? false;
   }
@@ -420,7 +423,7 @@ export class StreamingToolCallFilter {
           );
           const tc =
             parsed && isAllowedCall
-              ? buildNormalizedToolCall(parsed, this.allowedToolNames, this.customToolNames)
+              ? buildNormalizedToolCall(parsed, this.allowedToolNames, this.customToolNames, this.allDeclaredToolNames)
               : null;
           // If the first `<tool_call>` omitted `</tool_call>` and a second `<tool_call>` appeared
           // before the closing tag in the same chunk, fall through to `STREAM_HEADER_RE` so both calls parse cleanly.
@@ -862,7 +865,7 @@ export class StreamingToolCallFilter {
         }
 
         const innerBody = bodyWork.slice(bodyStart, bodyStart + closeMatch.index);
-        const tc = parseXmlInvokeBlock(invokeName, innerBody, this.allowedToolNames, this.customToolNames, false);
+        const tc = parseXmlInvokeBlock(invokeName, innerBody, this.allowedToolNames, this.customToolNames, false, this.allDeclaredToolNames);
         const afterInvoke = bodyWork.slice(bodyStart + closeMatch.index + closeMatch[0].length);
         if (tc) {
           this.emitBufferedToolCall(tc, events, ordered);
@@ -899,7 +902,7 @@ export class StreamingToolCallFilter {
           );
           const tc =
             parsed && isAllowedCall
-              ? buildNormalizedToolCall(parsed, this.allowedToolNames, this.customToolNames)
+              ? buildNormalizedToolCall(parsed, this.allowedToolNames, this.customToolNames, this.allDeclaredToolNames)
               : null;
           if (tc || !rawBlock.toLowerCase().includes(openLower)) {
             const after = this.blockBuf.slice(closeIdx + TOOL_CALL_CLOSE.length);
@@ -932,7 +935,7 @@ export class StreamingToolCallFilter {
             );
             const tcBalanced =
               parsedBalanced && isAllowedBalanced
-                ? buildNormalizedToolCall(parsedBalanced, this.allowedToolNames, this.customToolNames)
+                ? buildNormalizedToolCall(parsedBalanced, this.allowedToolNames, this.customToolNames, this.allDeclaredToolNames)
                 : null;
             let nextPos = balancedEnd;
             const strayClose = XML_STRAY_CLOSING_PREFIX_RE.exec(this.blockBuf.slice(nextPos));
@@ -1142,7 +1145,7 @@ export class StreamingToolCallFilter {
       this.blockBuf = "";
       this.mode = "text";
       if (rem) {
-        const parsedTail = parseToolCallsFromText(rem, this.allowedToolNames, this.customToolNames);
+        const parsedTail = parseToolCallsFromText(rem, this.allowedToolNames, this.customToolNames, this.allDeclaredToolNames);
         const filteredTailText = this.stripDisallowedBlocksFromText(parsedTail.cleanText).trim();
         if (filteredTailText) ordered.push({ kind: "text", text: filteredTailText });
         for (const tc of parsedTail.toolCalls) {
@@ -1158,7 +1161,7 @@ export class StreamingToolCallFilter {
       const rawXml = this.blockBuf;
       this.blockBuf = "";
       this.mode = "text";
-      const parsedXml = parseToolCallsFromText(rawXml, this.allowedToolNames, this.customToolNames);
+      const parsedXml = parseToolCallsFromText(rawXml, this.allowedToolNames, this.customToolNames, this.allDeclaredToolNames);
       if (parsedXml.cleanText) ordered.push({ kind: "text", text: parsedXml.cleanText });
       for (const tc of parsedXml.toolCalls) {
         if (this.isToolAllowed(tc.name)) {
@@ -1172,6 +1175,7 @@ export class StreamingToolCallFilter {
       `${TOOL_CALL_OPEN}${this.blockBuf}`,
       this.allowedToolNames,
       this.customToolNames,
+      this.allDeclaredToolNames,
     );
     this.blockBuf = "";
     this.mode = "text";
@@ -1241,7 +1245,7 @@ export class StreamingToolCallFilter {
       this.pending = "";
       return { remainingText: rem, toolCalls: [] };
     }
-    const { cleanText, toolCalls } = parseToolCallsFromText(this.captured, this.allowedToolNames, this.customToolNames);
+    const { cleanText, toolCalls } = parseToolCallsFromText(this.captured, this.allowedToolNames, this.customToolNames, this.allDeclaredToolNames);
     this.captured = "";
     this.capturing = false;
     return { remainingText: cleanText, toolCalls };

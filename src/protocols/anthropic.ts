@@ -385,6 +385,7 @@ export function parseAnthropicMessagesRequest(
   const rawSystemPrompt = flattenAnthropicSystem(body.system);
   const midConversationSystemParts: string[] = [];
   const { customTools: tools, nativeSdkTools } = parseAnthropicTools(body.tools);
+  const takenToolLowerNames = new Set(tools.map((t) => t.name.trim().toLowerCase()));
   const toolChoice = parseAnthropicToolChoice(body.tool_choice);
 
   const items: AnthropicTurnLine[] = [];
@@ -471,7 +472,7 @@ export function parseAnthropicMessagesRequest(
         const id = typeof block.id === "string" ? block.id : "";
         const name = typeof block.name === "string" ? block.name : "";
         if (id || name) toolCallRefs.push({ id, name });
-        toolUseLines.push(formatHistoryToolCall(name, block.input ?? {}, id));
+        toolUseLines.push(formatHistoryToolCall(name, block.input ?? {}, id, takenToolLowerNames));
       } else if (bType === "tool_result") {
         const toolUseId = typeof block.tool_use_id === "string" ? block.tool_use_id.trim() : "";
         const isError = block.is_error === true;

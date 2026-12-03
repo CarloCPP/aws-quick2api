@@ -421,10 +421,11 @@ export function buildNormalizedToolCall(
   parsed: Record<string, unknown>,
   allowedToolNames?: ReadonlySet<string>,
   customToolNames?: ReadonlySet<string>,
+  allDeclaredToolNames?: ReadonlySet<string>,
 ): NormalizedToolCall | null {
   const rawName = typeof parsed.name === "string" ? parsed.name.trim() : "";
   if (!rawName) return null;
-  const name = defaultToolCallNormalizer.resolveAllowedToolName(rawName, allowedToolNames);
+  const name = defaultToolCallNormalizer.resolveAllowedToolName(rawName, allowedToolNames, allDeclaredToolNames);
   if (!name) return null;
   const rawArgs = parsed.arguments ?? parsed.input;
   let argsObject: Record<string, unknown>;
@@ -572,10 +573,11 @@ export function parseXmlInvokeBlock(
   allowedToolNames?: ReadonlySet<string>,
   customToolNames?: ReadonlySet<string>,
   allowTruncatedTail = false,
+  allDeclaredToolNames?: ReadonlySet<string>,
 ): NormalizedToolCall | null {
   const rawName = nameRaw.trim();
   if (!rawName || !XML_VALID_TOOL_NAME_RE.test(rawName)) return null;
-  const name = defaultToolCallNormalizer.resolveAllowedToolName(rawName, allowedToolNames);
+  const name = defaultToolCallNormalizer.resolveAllowedToolName(rawName, allowedToolNames, allDeclaredToolNames);
   if (!name) {
     return null;
   }
@@ -620,7 +622,7 @@ export function parseXmlInvokeBlock(
     }
   }
 
-  return buildNormalizedToolCall({ name, arguments: argsObject }, allowedToolNames, customToolNames);
+  return buildNormalizedToolCall({ name, arguments: argsObject }, allowedToolNames, customToolNames, allDeclaredToolNames);
 }
 
 /**
@@ -677,6 +679,7 @@ export function parseToolCallsFromText(
   text: string,
   allowedToolNames?: ReadonlySet<string>,
   customToolNames?: ReadonlySet<string>,
+  allDeclaredToolNames?: ReadonlySet<string>,
 ): {
   cleanText: string;
   toolCalls: NormalizedToolCall[];
@@ -715,7 +718,7 @@ export function parseToolCallsFromText(
       const bodyStart = idx + xmlMatch!.length;
       const closeMatch = XML_INVOKE_CLOSE_RE.exec(text.slice(bodyStart));
       const innerBody = closeMatch ? text.slice(bodyStart, bodyStart + closeMatch.index) : text.slice(bodyStart);
-      const tc = parseXmlInvokeBlock(xmlMatch!.name, innerBody, allowedToolNames, customToolNames, !closeMatch);
+      const tc = parseXmlInvokeBlock(xmlMatch!.name, innerBody, allowedToolNames, customToolNames, !closeMatch, allDeclaredToolNames);
       const blockEnd = closeMatch ? bodyStart + closeMatch.index + closeMatch[0].length : text.length;
       if (tc) {
         let beforeBlock = text.slice(cursor, idx);
@@ -742,7 +745,7 @@ export function parseToolCallsFromText(
     if (closeIdx !== -1) {
       const rawBlock = text.slice(contentStart, closeIdx).trim();
       const parsed = tryParseJsonObject(rawBlock);
-      const tc = parsed ? buildNormalizedToolCall(parsed, allowedToolNames, customToolNames) : null;
+      const tc = parsed ? buildNormalizedToolCall(parsed, allowedToolNames, customToolNames, allDeclaredToolNames) : null;
       const beforeBlock = text.slice(cursor, idx);
       const blockEnd = closeIdx + closeLen;
       if (tc) {
@@ -766,7 +769,7 @@ export function parseToolCallsFromText(
         const balancedSlice = text.slice(contentStart, balancedEnd).trim();
         const parsedBalanced = tryParseJsonObject(balancedSlice);
         const tcBalanced = parsedBalanced
-          ? buildNormalizedToolCall(parsedBalanced, allowedToolNames, customToolNames)
+          ? buildNormalizedToolCall(parsedBalanced, allowedToolNames, customToolNames, allDeclaredToolNames)
           : null;
         if (tcBalanced) {
           textParts.push(
@@ -786,7 +789,7 @@ export function parseToolCallsFromText(
       // Otherwise attempt whole-tail recovery for truncated final `<tool_call>`.
       const rawTail = text.slice(contentStart);
       const parsed = tryParseJsonObject(rawTail);
-      const tc = parsed ? buildNormalizedToolCall(parsed, allowedToolNames, customToolNames) : null;
+      const tc = parsed ? buildNormalizedToolCall(parsed, allowedToolNames, customToolNames, allDeclaredToolNames) : null;
       if (tc) {
         textParts.push(
           text.slice(cursor, idx).replace(/(^|\n)[ \t]*\[call_id=[^\]\r\n]+\][ \t]*\r?\n?$/, "$1"),
@@ -816,7 +819,7 @@ export function parseToolCallsFromText(
         /<tool_call|\b(?:example|for instance|syntax|format is|looks like)\b|示例|例如|格式如下/i.test(preamble);
       if (!looksLikeDocExample) {
         const inner = m[2]!.trim();
-        const innerParsed = parseToolCallsFromText(inner, allowedToolNames, customToolNames);
+        const innerParsed = parseToolCallsFromText(inner, allowedToolNames, customToolNames, allDeclaredToolNames);
         if (innerParsed.toolCalls.length > 0 && innerParsed.cleanText === "") {
           toolCalls.push(...innerParsed.toolCalls);
           cleanText = preamble;

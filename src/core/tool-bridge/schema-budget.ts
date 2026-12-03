@@ -474,7 +474,8 @@ export function buildToolBridgePrompt(
 
   let choiceRule: string;
   if (typeof toolChoice === "object" && toolChoice.type === "tool") {
-    const targetName = aliasToolNameForUpstream(toolChoice.name.trim(), overrideTakenLowerNames);
+    const resolvedForcedName = (effectiveTools[0]?.name || toolChoice.name).trim();
+    const targetName = aliasToolNameForUpstream(resolvedForcedName, overrideTakenLowerNames);
     choiceRule =
       `Active action for this turn: For this step in my workflow, please format your reply as a single ` +
       `${TOOL_CALL_OPEN}{"name":"${targetName}","arguments":{...}}${TOOL_CALL_CLOSE} snippet using the "${targetName}" schema above ` +

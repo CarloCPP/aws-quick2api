@@ -1725,6 +1725,8 @@ export async function listOAuthCloudSessions(
   }));
 }
 
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9_.:-]{1,200}$/;
+
 /**
  * Soft-deletes a session (`DELETE store/sessions/{id}`). Note that soft-delete alone only
  * hides the session from lists; `purgeDeletedOAuthSessions(..., 0)` is required to erase messages.
@@ -1735,7 +1737,9 @@ export async function softDeleteOAuthSession(
   proxyUrl?: string,
 ): Promise<{ deleted: boolean; deletedAt?: number }> {
   const cleanId = sessionId.trim();
-  if (!cleanId) return { deleted: false };
+  if (!cleanId || !SAFE_SESSION_ID_RE.test(cleanId) || /^\.+$/.test(cleanId)) {
+    return { deleted: false };
+  }
   try {
     const data = await callOAuthQbsEvent(
       cred,

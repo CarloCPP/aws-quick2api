@@ -34,16 +34,20 @@ export function aliasToolNameForUpstream(name: string, takenLowerNames?: Readonl
 export function unaliasToolNameFromUpstream(
   rawName: string,
   allowedToolNames?: ReadonlySet<string>,
+  allDeclaredToolNames?: ReadonlySet<string>,
 ): string | undefined {
   const trimmed = rawName.trim();
   if (!trimmed) return undefined;
   const match = CLIENT_ALIASED_COLLIDING_TOOL_RE.exec(trimmed);
   if (!match) return undefined;
-  if (allowedToolNames) {
-    if (allowedToolNames.has(trimmed)) return undefined;
+  const collisionScope = allDeclaredToolNames && allDeclaredToolNames.size > 0
+    ? allDeclaredToolNames
+    : allowedToolNames;
+  if (collisionScope) {
+    if (collisionScope.has(trimmed)) return undefined;
     const lowerRaw = trimmed.toLowerCase();
-    for (const allowed of allowedToolNames) {
-      if (allowed.toLowerCase() === lowerRaw) return undefined;
+    for (const declared of collisionScope) {
+      if (declared.toLowerCase() === lowerRaw) return undefined;
     }
   }
   return match[1];
@@ -56,7 +60,11 @@ export interface ToolNameCanonicalizer {
 export interface ToolCallNormalizationRule {
   readonly id: string;
   /** Optional custom name remap invoked before exact/case-insensitive resolution. */
-  mapName?(rawName: string, allowedToolNames?: ReadonlySet<string>): string | undefined;
+  mapName?(
+    rawName: string,
+    allowedToolNames?: ReadonlySet<string>,
+    allDeclaredToolNames?: ReadonlySet<string>,
+  ): string | undefined;
 }
 
 export class ToolCallNormalizer {
@@ -81,12 +89,16 @@ export class ToolCallNormalizer {
    *    so case-sensitive lowercase clients (DSH, OpenCode, Pi, Cline) never drop calls or fail with
    *    `unknown tool`. If two declared tools collide in lowercase, refuses to guess and returns `null`.
    */
-  resolveAllowedToolName(rawName: string, allowedToolNames?: ReadonlySet<string>): string | null {
+  resolveAllowedToolName(
+    rawName: string,
+    allowedToolNames?: ReadonlySet<string>,
+    allDeclaredToolNames?: ReadonlySet<string>,
+  ): string | null {
     let candidate = rawName.trim();
     if (!candidate) return null;
     for (const rule of this.rules) {
       if (rule.mapName) {
-        const mapped = rule.mapName(candidate, allowedToolNames);
+        const mapped = rule.mapName(candidate, allowedToolNames, allDeclaredToolNames);
         if (mapped && mapped.trim()) candidate = mapped.trim();
       }
     }
@@ -106,7 +118,10 @@ export class ToolCallNormalizer {
   /**
    * Builds a pre-indexed O(1) resolver for hot streaming loops (`StreamingToolCallFilter`).
    */
-  createFastResolver(allowedToolNames?: ReadonlySet<string>): ToolNameCanonicalizer {
+  createFastResolver(
+    allowedToolNames?: ReadonlySet<string>,
+    allDeclaredToolNames?: ReadonlySet<string>,
+  ): ToolNameCanonicalizer {
     const lowerMap = new Map<string, string | null>();
     if (allowedToolNames) {
       for (const toolName of allowedToolNames) {
@@ -121,7 +136,7 @@ export class ToolCallNormalizer {
         if (!candidate) return null;
         for (const rule of this.rules) {
           if (rule.mapName) {
-            const mapped = rule.mapName(candidate, allowedToolNames);
+            const mapped = rule.mapName(candidate, allowedToolNames, allDeclaredToolNames);
             if (mapped && mapped.trim()) candidate = mapped.trim();
           }
         }
