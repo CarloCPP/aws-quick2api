@@ -1059,7 +1059,8 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       display: flex; flex-direction: column;
       box-shadow: 0 20px 48px rgba(0, 0, 0, 0.22);
     }
-    .modal-body { padding: 16px; display: flex; flex-direction: column; gap: 14px; overflow-y: auto; flex: 1; }
+    .modal-body { padding: 16px; display: flex; flex-direction: column; gap: 14px; overflow-y: auto; flex: 1; min-height: 0; }
+    .modal-body > * { flex-shrink: 0; }
     .modal-foot {
       padding: 12px 16px; border-top: 1px solid var(--border); background: var(--subtle);
       display: flex; justify-content: flex-end; gap: 8px; flex-shrink: 0;

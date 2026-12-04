@@ -898,8 +898,12 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
     };
 
     $("ckScopeSelect").onchange = () => {
-      $("ckModelsPickerWrap").style.display = $("ckScopeSelect").value === "custom" ? "block" : "none";
-      if ($("ckScopeSelect").value === "custom") renderCkChecklist();
+      const isCustom = $("ckScopeSelect").value === "custom";
+      $("ckModelsPickerWrap").style.display = isCustom ? "block" : "none";
+      if (isCustom) {
+        renderCkChecklist();
+        $("ckModelsPickerWrap").scrollIntoView({ block: "nearest" });
+      }
     };
     $("ckModelSearch").oninput = renderCkChecklist;
     $("ckPickAllBtn").onclick = () => {
