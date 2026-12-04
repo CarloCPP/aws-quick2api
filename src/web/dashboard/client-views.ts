@@ -25,7 +25,8 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
         if (typeFilter === "error" && (r.status !== "error" || Number(r.httpStatus) === 499)) return false;
         if (typeFilter === "aborted" && !(r.status === "error" && Number(r.httpStatus) === 499)) return false;
         if (kw) {
-          const hay = (r.requestedModel + " " + (r.accountLabel || "") + " " + (r.accountGroup || "") + " " + (r.maskedKey || "") + " " + (r.clientKeyName || "") + " " + (r.client || "") + " " + (r.userAgent || "")).toLowerCase();
+          const conv = String((r.fingerprint && r.fingerprint.conversation) || "").toLowerCase();
+          const hay = (r.requestedModel + " " + (r.accountLabel || "") + " " + (r.accountGroup || "") + " " + (r.maskedKey || "") + " " + (r.clientKeyName || "") + " " + (r.client || "") + " " + (r.userAgent || "") + (conv ? (" " + conv + " #" + conv) : "")).toLowerCase();
           if (!hay.includes(kw)) return false;
         }
         return true;
@@ -101,6 +102,17 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
         if (r.outputChars > 0) ctxSubParts.push(esc(tr("输出 ", "Out ") + fmt(r.outputChars) + tr(" 字", " ch")));
         if (r.toolCount > 0 && r.emittedToolCallsCount === 0) ctxSubParts.push(esc(r.toolCount + tr(" 工具", " tools")));
         if (ctxSubParts.length === 0) ctxSubParts.push(esc(tr("上下文 ", "Ctx ") + fmt(r.transcriptTotalChars || 0) + tr(" 字", " ch")));
+        const convRaw = (r.fingerprint && r.fingerprint.conversation) ? String(r.fingerprint.conversation).trim() : "";
+        if (convRaw) {
+          const convShort = convRaw.length > 8 ? convRaw.slice(0, 8) : convRaw;
+          const isConvActive = kw === ("#" + convRaw.toLowerCase()) || kw === convRaw.toLowerCase();
+          const convTip = isConvActive
+            ? tr("当前已按此会话筛选 · 点击取消筛选", "Filtering by this session · click to clear")
+            : tr("会话指纹 #" + convRaw + " · 点击一键筛选同会话请求", "Session #" + convRaw + " · click to filter same-session requests");
+          ctxSubParts.unshift(
+            '<button type="button" class="conv-hash-chip mono' + (isConvActive ? ' active' : '') + '" data-click="filterLogByConv" data-arg="' + esc(convRaw) + '" title="' + esc(convTip) + '">#' + esc(convShort) + '</button>'
+          );
+        }
 
         const routedShort = m.resolvedModel ? String(m.resolvedModel).replace(/^us\\.anthropic\\./, "") : "";
         const routedCls = routedShort.toLowerCase().includes("opus")
@@ -131,6 +143,22 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
         '</tr>';
       }).join("") : '<tr><td colspan="7" style="text-align:center;color:var(--fg-muted);padding:32px;">' + esc(logsCache.length === 0 ? tr('当前暂无内存实时日志（服务重启会清空内存日志；历史累计与最近 10 条请求见「总览监控」）', 'No in-memory logs yet (restarts clear memory logs; historical stats & latest 10 requests remain in Overview)') : tr('当前筛选条件下无匹配日志', 'No matching request logs')) + '</td></tr>';
     }
+
+    window.filterLogByConv = (conv) => {
+      const target = String(conv || "").trim();
+      if (!target) return;
+      const inp = $("logSearchInput");
+      if (!inp) return;
+      const cur = inp.value.trim().toLowerCase();
+      const token = "#" + target;
+      if (cur === token.toLowerCase() || cur === target.toLowerCase()) {
+        inp.value = "";
+      } else {
+        inp.value = token;
+      }
+      if (openTraceId) window.closeTraceDrawer();
+      renderLogsTable();
+    };
 
     async function fetchLogs() {
       try {
@@ -255,7 +283,12 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
           row(esc(tr('调用 Key / 账号分组', 'Client Key / Account Group')), esc(d.clientKeyName || '—') + ' / ' + esc(d.accountGroup || tr('全局凭证池（未分组）', 'Global Pool (Ungrouped)'))) +
           row(esc(tr('消息数 / 附图', 'Messages / Images')), fmt(d.messageCount || 0) + ' / ' + fmt(d.imageCount || 0)) +
           row(esc(tr('输出字数 / 思考 / 工具调用', 'Output Chars / Thinking / Tool Calls')), fmt(d.outputChars || 0) + ' / ' + (d.hasThinking ? tr('有', 'Yes') : tr('无', 'No')) + (d.thinkingEffort ? ' (' + esc(d.thinkingEffort) + ')' : '') + ' / ' + (d.emittedToolCallsCount || 0)) +
-          row(esc(tr('会话指纹', 'Conversation Hash')), esc(fp.conversation || '—')) +
+          row(
+            esc(tr('会话指纹', 'Conversation Hash')),
+            fp.conversation
+              ? '<button type="button" class="conv-hash-chip mono" data-click="filterLogByConv" data-arg="' + esc(fp.conversation) + '" title="' + esc(tr("点击按此会话筛选请求日志", "Click to filter logs by this session")) + '">#' + esc(fp.conversation) + '</button>'
+              : '—'
+          ) +
           row(esc(tr('前缀指纹 (上轮 → 本轮)', 'Prefix Hash (Prev → Cur)')), esc(fp.priorPrefix || '—') + ' → ' + esc(fp.currentPrefix || '—')) +
           row(esc(tr('挂载工具', 'Attached Tools')), tools.length ? esc(tools.join(', ')) : tr('无', 'None')) +
           row(esc(tr('客户端', 'Client')), esc(d.client || '—')) +

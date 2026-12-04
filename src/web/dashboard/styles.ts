@@ -599,6 +599,22 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
     .pill-err { color: #b91c1c; background: rgba(220,38,38,0.09); }
     :root[data-theme="dark"] .pill-err { color: #f87171; background: rgba(239,68,68,0.16); }
     .sig-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-height: 19px; }
+    .conv-hash-chip {
+      display: inline-flex; align-items: center; padding: 0 5px; height: 18px;
+      border-radius: 4px; border: 1px solid var(--border); background: var(--subtle);
+      color: var(--fg-muted); font-size: 10.5px; font-weight: 500; line-height: 1;
+      letter-spacing: 0.01em; cursor: pointer; white-space: nowrap; gap: 0;
+      transition: background-color 0.12s, color 0.12s, border-color 0.12s;
+    }
+    .conv-hash-chip:hover {
+      color: var(--fg); border-color: var(--border-strong); background: var(--panel-hover);
+    }
+    .conv-hash-chip.active {
+      color: #1d4ed8; background: rgba(37,99,235,0.10); border-color: rgba(37,99,235,0.32);
+    }
+    :root[data-theme="dark"] .conv-hash-chip.active {
+      color: #93c5fd; background: rgba(59,130,246,0.18); border-color: rgba(147,197,253,0.36);
+    }
     .ctx-meter {
       display: inline-flex; align-items: center; gap: 5px;
       padding: 1px 7px 1px 5px; border-radius: 99px;

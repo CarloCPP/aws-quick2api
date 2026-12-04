@@ -249,7 +249,7 @@ export const DASHBOARD_MARKUP = `
             <div class="batch-bar">
               <div class="batch-bar-row">
                 <div class="batch-bar-group">
-                  <input id="logSearchInput" type="text" placeholder="搜模型 / 客户端 / UA..." style="width:210px;" />
+                  <input id="logSearchInput" type="text" placeholder="搜模型 / #会话 / 客户端 / UA..." style="width:235px;" />
                   <select id="logAccountFilter" style="min-width:165px;">
                     <option value="all">全部执行账号</option>
                   </select>

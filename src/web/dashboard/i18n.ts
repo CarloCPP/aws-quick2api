@@ -187,6 +187,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "异常报错": "Errors",
       "客户端断连 (499)": "Client Aborted (499)",
       "搜模型 / 客户端 / UA...": "Search model / client / UA...",
+      "搜模型 / #会话 / 客户端 / UA...": "Search model / #session / client / UA...",
       "实时 3s": "Live 3s",
       "已暂停": "Paused",
       "实时刷新(3s): 开": "Live Poll (3s): ON",
