@@ -36,7 +36,8 @@ export { listOAuthRunThreadIds, purgeDeletedOAuthSessions, softDeleteOAuthSessio
 
 export const TASK_LANE_ANCHOR_DEFAULT_NAME = "q2a-opus-anchor";
 const ANCHOR_INTERVAL_MINUTES = 1380;
-const ANCHOR_PROMPT = "Reply with the single word OK. Do not call any tools.";
+export const TASK_LANE_ANCHOR_PROMPT =
+  "You are a software engineering assistant. Follow the user's requested output format concisely and accurately, including structured `<tool_call>` JSON blocks when requested by the user's local workflow parser. If triggered on a schedule with no user request, reply with OK.";
 
 export interface ScheduledAgentRecord {
   id: string;
@@ -45,6 +46,7 @@ export interface ScheduledAgentRecord {
   model?: string;
   visible?: boolean;
   enabled?: boolean;
+  promptOverride?: string;
 }
 
 export interface EnsuredScheduledAnchor {
@@ -125,6 +127,7 @@ export async function listScheduledAgents(
         model: typeof rec.model === "string" ? rec.model : undefined,
         visible: readBool(rec.visible),
         enabled: readBool(rec.enabled),
+        promptOverride: typeof rec.prompt_override === "string" ? rec.prompt_override : undefined,
       });
     }
   }
@@ -144,7 +147,7 @@ async function createAnchorAgent(
       enabled: true,
       model: "smart",
       thinking_effort: "off",
-      prompt_override: ANCHOR_PROMPT,
+      prompt_override: TASK_LANE_ANCHOR_PROMPT,
       use_memory: false,
       schedule: {
         type: "interval",
@@ -237,11 +240,20 @@ export async function ensureScheduledAnchor(
     const chosen = byName ?? legacy;
 
     if (chosen) {
-      const ok = chosen.visible === true && chosen.enabled === true;
+      const promptMatches = (chosen.promptOverride || "").trim() === TASK_LANE_ANCHOR_PROMPT;
+      const ok = chosen.visible === true && chosen.enabled === true && promptMatches;
       if (ok) return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: false };
-      const repaired = await updateAnchorAgent(cred, proxyUrl, chosen.id, { visible: true, enabled: true });
+      const repaired = await updateAnchorAgent(cred, proxyUrl, chosen.id, {
+        visible: true,
+        enabled: true,
+        prompt_override: TASK_LANE_ANCHOR_PROMPT,
+      });
       if (repaired) {
         return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: true };
+      }
+      if (chosen.visible === true && chosen.enabled === true) {
+        // Prompt upgrade best-effort failed, but the anchor is still usable.
+        return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: false };
       }
       throw new Error(`scheduled anchor ${chosen.id} exists but could not be made visible/enabled`);
     }

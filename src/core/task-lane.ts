@@ -657,27 +657,23 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
         this.activeEphemerals.set(plan.threadId, { cred: oauthCred, proxyUrl: input.effectiveProxy });
       }
 
-      // Upstream ignores `custom_prompt` in task_stream scope. Inline it BEFORE
-      // `buildPromptAndAttachmentsForTurn` / `finalizePromptChunksAndOutOfBandText` so
-      // 62KB frame budgeting & OOB `.txt` offloading account for it accurately.
-      // - Cold/first turn or changed tool list: wrap `customPrompt` in `<caller_context>` tags.
-      // - Warm incremental turn with unchanged active tools: prepend only a compact 1-line tool
-      //   reminder instead of re-sending 44KB of schemas every turn (avoids context bloat & OOB drop).
-      // - Warm incremental turn with no tools: skip `customPrompt` completely.
-      let overridePromptText = input.overridePromptText;
+      // Upstream ignores `custom_prompt` in task_stream scope. Instead of prepending it onto
+      // `overridePromptText` (which would cause >140KB OOB `.txt` offloading or multi-chunk
+      // splitting to bury `<caller_context>` + `Schemas:` inside chunk 0 or an archive file!),
+      // pass it as `customPrompt` with `inlineCustomPromptMode` so `finalizePromptChunksAndOutOfBandText`
+      // reserves exact byte headroom and folds it directly into the FINAL WS message frame right
+      // beside the user's latest turn.
+      let laneCustomPrompt: string | null = null;
+      let inlineCustomPromptMode: "caller_context" | "raw" | undefined;
       if (input.customPrompt) {
-        const baseText =
-          overridePromptText !== undefined
-            ? overridePromptText
-            : plan.incremental
-              ? (input.turn.incrementalUserText ?? input.turn.fullTranscriptText)
-              : input.turn.fullTranscriptText;
         if (!plan.incremental || (input.hasActiveClientTools && !plan.toolSignatureUnchanged)) {
-          overridePromptText = `<caller_context>\n${input.customPrompt}\n</caller_context>\n\n${baseText}`;
+          laneCustomPrompt = input.customPrompt;
+          inlineCustomPromptMode = "caller_context";
         } else if (input.hasActiveClientTools) {
           const compactReminder = buildFastClientToolPromptReminder(input.turn.tools);
           if (compactReminder) {
-            overridePromptText = `${compactReminder}\n\n${baseText}`;
+            laneCustomPrompt = compactReminder;
+            inlineCustomPromptMode = "raw";
           }
         }
       }
@@ -689,8 +685,9 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
         threadId: plan.threadId,
         incremental: plan.incremental,
         allowTaskStreamScope: true,
-        customPrompt: null,
-        overridePromptText,
+        customPrompt: laneCustomPrompt,
+        ...(inlineCustomPromptMode ? { inlineCustomPromptMode } : {}),
+        overridePromptText: input.overridePromptText,
         onTurnCompleted: (nextPrefixHashes) => {
           completed = true;
           if (!plan.ephemeral) {

@@ -33,6 +33,12 @@ export interface ExecutionLaneTurnHandle {
   readonly incremental: boolean;
   readonly allowTaskStreamScope: boolean;
   readonly customPrompt: string | null;
+  /**
+   * When set, `finalizePromptChunksAndOutOfBandText` folds `effectiveCustomPrompt` into the final
+   * WS message chunk (after OOB `.txt` offloading & multi-chunk splitting) and clears `effectiveCustomPrompt`
+   * so lanes that ignore native `custom_prompt` never lose tool schemas inside OOB archives or early chunks.
+   */
+  readonly inlineCustomPromptMode?: "caller_context" | "raw";
   readonly overridePromptText?: string;
   onResolvedModel?(modelId: string): void;
   onTurnCompleted?(nextPrefixHashes: string[]): void;

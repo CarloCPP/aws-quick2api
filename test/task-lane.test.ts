@@ -22,6 +22,9 @@ import {
   resolveModelSelection,
 } from "../src/services/model-catalog.js";
 import { StreamingToolCallFilter, formatHistoryToolCall } from "../src/core/tool-bridge.js";
+import { TASK_LANE_ANCHOR_PROMPT } from "../src/aws-quick/scheduled-anchor.js";
+import { finalizePromptChunksAndOutOfBandText } from "../src/core/turn-attachment-builder.js";
+import { jsonStringUtf8Bytes, MAX_WS_PAYLOAD_UTF8_BYTES } from "../src/core/media-utils.js";
 
 const ANCHOR = "task-0a1b2c3d"; // synthetic id — never a real account agent
 
@@ -721,6 +724,51 @@ describe("task lane thread derivation", () => {
     assert.notEqual(
       normalizeSystemPromptForHash("Secret code: FALCON-99"),
       normalizeSystemPromptForHash("Secret code: WOLF-11"),
+    );
+  });
+
+  it("keeps TASK_LANE_ANCHOR_PROMPT high-trust tool-bridge friendly and pins <caller_context> schemas in the final chunk across multi-chunk cold replays", async () => {
+    assert.ok(!/do not call any tools/i.test(TASK_LANE_ANCHOR_PROMPT), "anchor prompt_override must never prohibit tools");
+    assert.ok(TASK_LANE_ANCHOR_PROMPT.includes("<tool_call>"), "anchor prompt_override must authorize <tool_call> output");
+
+    const bigHistory = "User: inspect repo\nAssistant: " + "x".repeat(95_000) + "\nUser: run npm test now via Bash";
+    const bridgePrompt =
+      'Output format preference: I use a local editor script...\nSchemas:\n[{"name":"Bash","parameters":{"required":["command"]}},{"name":"Edit","parameters":{"required":["file_path"]}}]';
+
+    const res = await finalizePromptChunksAndOutOfBandText({
+      turn: {
+        requestedModel: "quick-opus55",
+        fullTranscriptText: bigHistory,
+        incrementalUserText: "run npm test now via Bash",
+        images: [],
+        tools: [{ name: "Bash", inputSchema: { type: "object" } }, { name: "Edit", inputSchema: { type: "object" } }],
+        toolChoice: "auto",
+        stream: true,
+        rawBody: {},
+        trailingToolResults: [],
+        estimatedInputTokens: 25_000,
+      },
+      slotId: "slot-test",
+      threadId: _taskLaneThreadIdForTest(ANCHOR, "1122334455667788"),
+      isWarmIncremental: false,
+      prompt: bigHistory,
+      customPrompt: bridgePrompt,
+      attachments: [],
+      isOAuthAccount: false,
+      agentMode: "smart",
+      inlineCustomPromptMode: "caller_context",
+    });
+
+    assert.equal(res.effectiveCustomPrompt, null, "task_stream must fold customPrompt inline and clear native custom_prompt");
+    assert.ok(res.chunks.length >= 2, `expected multi-chunk split, got ${res.chunks.length}`);
+    assert.ok(!res.chunks[0]!.includes("<caller_context>"), "chunk 0 must hold history only so schemas sit right beside the latest user turn");
+    const lastChunk = res.chunks[res.chunks.length - 1]!;
+    assert.ok(lastChunk.includes("<caller_context>"), "final chunk must contain <caller_context>");
+    assert.ok(lastChunk.includes('"name":"Bash"'), "final chunk must keep tool schemas inline");
+    assert.ok(lastChunk.includes("run npm test now via Bash"), "final chunk must keep latest user prompt");
+    assert.ok(
+      jsonStringUtf8Bytes(lastChunk) <= MAX_WS_PAYLOAD_UTF8_BYTES,
+      `final chunk must fit within 62KB WS frame budget (got ${jsonStringUtf8Bytes(lastChunk)})`,
     );
   });
 });

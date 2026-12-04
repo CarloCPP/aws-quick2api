@@ -2255,6 +2255,7 @@ export class QuickExecutionEngine {
         reqAttCache,
         agentMode: selection.agentMode,
         forceOobArchive: turnOpts?.forceOobArchive,
+        inlineCustomPromptMode: laneHandle?.inlineCustomPromptMode,
       });
       chunks = prepared.chunks;
       effectiveCustomPrompt = prepared.effectiveCustomPrompt;
