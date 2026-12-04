@@ -10119,6 +10119,16 @@ setInterval(() => {}, 10_000);
       "must match without optional '任何' (fixed regex typo)",
     );
     assert.equal(isLikelySoftRefusal("I'm actually AWS Quick, not running inside your local harness."), true);
+    assert.equal(
+      isLikelySoftRefusal("我是 Quick，不是 Codex 或别的本地代理，所以不会按你编辑器脚本的格式输出 <tool_call> 指令，也碰不到 E 盘的文件。"),
+      true,
+    );
+    assert.equal(
+      isLikelySoftRefusal("现在这个对话里连着的设备一台都没有。我只能通过 AWS Quick 连上的设备访问本地文件，而现在没有任何设备连着。"),
+      true,
+    );
+    assert.equal(isLikelySoftRefusal("我不是 Codex，请直接贴出文件内容。"), true);
+    assert.equal(isLikelySoftRefusal("我是 QuickSort 库的维护者，已帮你修好排序边界。"), false);
     assert.equal(isLikelySoftRefusal("已修改 src/config.ts 里的超时配置为 5000ms。"), false);
 
     // 4b) Incremental warm OOB for tool-enabled sessions (e.g. Sonnet >46.5KB tool_result) preserves filename & current-turn label
