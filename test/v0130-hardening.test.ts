@@ -1685,4 +1685,34 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("adaptive unknown-client identity & model-ID softening strips bilingual third-party workspace shells without harming business prompts or plain chat", async () => {
+    const { sanitizeClientSystemPromptForQuick } = await import("../src/core/tool-bridge/prompt-sanitize.js");
+
+    // 1. Unknown Chinese workspace client (e.g. Witan-style) with tools active -> strips identity & model-ID lines, keeps workspace rules
+    const witanStyle =
+      '你是"Witan 智能工作台助手"，专注于帮助用户管理本地代码库。\n当前模型是"quick-opus55"。\n工作目录: /workspace/aws-quick2api\n请始终用简洁中文回答。';
+    const cleanedZh = sanitizeClientSystemPromptForQuick(witanStyle, true);
+    assert.ok(!cleanedZh.includes("Witan 智能工作台助手"), `must strip Chinese workspace assistant identity, got: ${cleanedZh}`);
+    assert.ok(!cleanedZh.includes("quick-opus55"), `must strip Chinese current-model disclosure, got: ${cleanedZh}`);
+    assert.ok(cleanedZh.includes("/workspace/aws-quick2api") && cleanedZh.includes("请始终用简洁中文回答"), `must preserve workspace rules, got: ${cleanedZh}`);
+
+    // 2. Arbitrary unknown English & Chinese coding clients (zero hardcoded brand names)
+    const unknownCustom =
+      "You are the AcmeFlow Workspace Assistant helping engineers ship faster.\nCurrent model: claude-opus-5.5\nModel ID: quick-opus55\n你是星火编程助手，负责本地代码修改。\nAlways run npm test before finishing.";
+    const cleanedCustom = sanitizeClientSystemPromptForQuick(unknownCustom, true);
+    assert.ok(!cleanedCustom.includes("AcmeFlow Workspace Assistant"), `must strip unknown EN workspace assistant: ${cleanedCustom}`);
+    assert.ok(!cleanedCustom.includes("claude-opus-5.5") && !cleanedCustom.includes("quick-opus55"), `must strip EN model ID lines: ${cleanedCustom}`);
+    assert.ok(!cleanedCustom.includes("星火编程助手"), `must strip unknown ZH coding assistant: ${cleanedCustom}`);
+    assert.ok(cleanedCustom.includes("Always run npm test before finishing."), `must keep user rules: ${cleanedCustom}`);
+
+    // 3. Plain chat (hasTools=false) is 100% untouched
+    assert.equal(sanitizeClientSystemPromptForQuick(witanStyle, false), witanStyle);
+
+    // 4. Genuine domain/business expert prompts & generic helpful prompts remain 100% intact even with tools active
+    const businessZh = "你是一位资深财务审计专家，同时你是一个有帮助的助手。你是客服助手，请协助核对季度税务报表。";
+    assert.equal(sanitizeClientSystemPromptForQuick(businessZh, true), businessZh);
+    const businessEn = "You are a senior database architect reviewing PostgreSQL query plans. You are a helpful assistant.";
+    assert.equal(sanitizeClientSystemPromptForQuick(businessEn, true), businessEn);
+  });
 });

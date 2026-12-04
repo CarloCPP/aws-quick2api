@@ -338,6 +338,10 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
       "",
     )
     .replace(
+      /\bYou are (?:the\s+)?[A-Z][\w.-]{1,32}\s+(?:(?:AI|Smart|Intelligent)\s+)?(?:Workspace|Coding|Code|Developer|Desktop|Terminal|IDE|CLI)\s+(?:Assistant|Agent|Copilot)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
+      "",
+    )
+    .replace(
       /\bYou are (?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic|coding|software|developer|interactive)(?:\s+(?:AI|autonomous|agentic|coding|software|developer|interactive|pair[\s-]programming))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*?\b(?:powered by|built by|created by|made by|developed by|designed by|running in(?:side)?|operating in(?:side)?|from)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
       "",
     )
@@ -356,6 +360,14 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
     .replace(
       /\bYou are powered by the model(?:\s+named)?\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?(?:[ \t]*The exact model ID is\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?)?[ \t]*/gi,
       "",
+    )
+    .replace(
+      /\bYou are (?:running on|currently using|backed by)\s+(?:the\s+)?model\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      "",
+    )
+    .replace(
+      /(^|\n)[ \t]*(?:[-*][ \t]*)?(?:Current\s+model|Active\s+model|Model\s+ID|Model\s+name|Running\s+model|Underlying\s+model)\s*[:=]\s*["'`]?[A-Za-z0-9._:/()\[\]-]{2,64}["'`]?[ \t]*\.?[ \t]*(?=\r?\n|$)/gi,
+      "$1",
     )
     .replace(
       /^IMPORTANT:\s*Assist with authorized security testing,\s*defensive security,\s*CTF challenges,\s*and educational contexts\.[^\n]*defensive use cases\.\s*$/gim,
@@ -399,6 +411,14 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
     )
     .replace(
       /(^|\n)你是[^\n。]{1,28}(?:研发|开发|打造|推出)的[^\n。]{0,28}(?:代理|助手|智能体|工具)[^\n。]*。?[ \t]*/g,
+      "$1",
+    )
+    .replace(
+      /(^|\n|[ \t]*)(?:你是|你作为|你的身份是)\s*[“"'「『]?(?:(?:[A-Za-z0-9_.\-]{2,24}\s*(?:智能|AI|人工智能)?|(?:[^\n。，,；;！？!?\s]{1,12}\s*)?(?:智能工作台|AI\s*工作台|编程|代码|编码|开发|桌面|终端|IDE|CLI|AI|人工智能))\s*(?:工作台|编程|代码|编码|开发|桌面|终端|IDE|CLI|智能|AI)?\s*(?:助手|智能体|代理|Agent|Copilot))[”"'」』]?(?:[^\n。！？!?]{0,120})?[。！？!?]?[ \t]*/gi,
+      "$1",
+    )
+    .replace(
+      /(^|\n|[ \t]*)(?:[-*][ \t]*)?(?:你(?:当前)?(?:使用的|运行的|基于的)?(?:底层)?模型|当前(?:使用的)?模型(?:ID|名称|版本)?|底层模型(?:ID|名称)?|模型\s*ID)\s*(?:是|为|[:：=])\s*[“"'「『`]?[A-Za-z0-9._:/()\[\]-]{2,64}[”"'」』`]?(?:[。；;，,\s]*(?=\r?\n|$)|[。；;，,][ \t]*)/gi,
       "$1",
     );
   const res = replaced === systemPrompt ? systemPrompt : replaced.replace(/^\n+/, "").trim();
