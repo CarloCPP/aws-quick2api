@@ -534,6 +534,32 @@ export const DASHBOARD_MARKUP = `
               </table>
             </div>
           </div>
+
+          <div class="panel-box adv-collapse-box" id="modelAliasesBox" style="margin-top:16px;">
+            <button type="button" class="adv-collapse-hdr" id="modelAliasesToggleBtn" aria-expanded="false" aria-controls="modelAliasesBody">
+              <span class="adv-collapse-left">
+                <svg class="adv-collapse-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>
+                <span class="adv-collapse-title">内置模型别名映射参考</span>
+                <span class="adv-collapse-count" id="modelAliasesCount">4 组</span>
+              </span>
+              <span class="adv-collapse-summary" id="modelAliasesSummary">直接传 Claude / Codex 官方模型名自动映射 · 均受白名单与禁用规则管控</span>
+            </button>
+            <div class="adv-collapse-body" id="modelAliasesBody">
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="width:170px;">目标规范模型</th>
+                      <th>内置兼容别名（可直接填写）</th>
+                      <th style="width:280px;">规则说明</th>
+                    </tr>
+                  </thead>
+                  <tbody id="modelAliasesBodyRows"></tbody>
+                </table>
+              </div>
+              <div class="alias-ref-foot" id="modelAliasesFoot"></div>
+            </div>
+          </div>
         </div>
 
         <!-- TAB 5: ROUTING & AFFINITY -->

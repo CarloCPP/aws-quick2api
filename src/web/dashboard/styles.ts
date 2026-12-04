@@ -969,6 +969,22 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       border-top: 1px solid var(--border);
     }
     .adv-collapse-box.open .adv-collapse-body { display: block; }
+    .alias-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+    .alias-chip {
+      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px; line-height: 1.4; padding: 2px 7px; border-radius: 5px;
+      background: var(--subtle); border: 1px solid var(--border); color: var(--fg);
+      white-space: nowrap;
+    }
+    .alias-ref-foot {
+      padding: 10px 18px; font-size: 12px; color: var(--fg-muted); line-height: 1.5;
+      border-top: 1px solid var(--border); background: var(--subtle);
+    }
+    .alias-ref-foot code {
+      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px; padding: 1px 4px; border-radius: 4px;
+      background: var(--panel); border: 1px solid var(--border); color: var(--fg);
+    }
     @media (prefers-reduced-motion: reduce) {
       .adv-collapse-chev, .adv-collapse-summary { transition: none; }
     }

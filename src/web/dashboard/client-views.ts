@@ -371,6 +371,62 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
           '<td class="mono" style="color:var(--fg-muted);">' + esc(paramsStr) + '</td>' +
         '</tr>';
       }).join("") : '<tr><td colspan="6" style="text-align:center;color:var(--fg-muted);padding:24px;">' + esc(tr("无匹配模型", "No matching models")) + '</td></tr>';
+      renderModelAliasesRef();
+    }
+
+    function renderModelAliasesRef() {
+      const tbody = $("modelAliasesBodyRows");
+      if (!tbody) return;
+      const rows = [
+        {
+          target: "quick-fast",
+          aliases: ["claude-haiku-4-5", "claude-haiku-5-5", "codex-mini", "gpt-luna"],
+          note: tr("含 haiku / fast / codex-mini 关键词自动命中", "Matches haiku / fast / codex-mini aliases")
+        },
+        {
+          target: "quick-balanced",
+          aliases: ["claude-sonnet-4-6", "claude-sonnet-5-5", "auto", "default", "gpt-terra"],
+          note: tr("默认主力；带 -think 后缀映射至 quick-balanced-think", "Default primary; -think variants route to quick-balanced-think")
+        },
+        {
+          target: "quick-smart",
+          aliases: ["claude-opus-4-6", "claude-opus-5-5", "claude-opus-5.5", "claude-fable-5-2", "gpt-5.3-codex", "codex-latest"],
+          note: tr("所有 Opus / Codex 别名；带 -think 映至 quick-smart-think", "All Opus / Codex aliases; -think routes to quick-smart-think")
+        },
+        {
+          target: "quick-advanced",
+          aliases: ["quick-advanced", "gpt-max"],
+          note: tr("含 advanced / gpt-max 关键词（需订阅权限）", "Matches advanced / gpt-max (requires tier access)")
+        }
+      ];
+      if ($("modelAliasesCount")) {
+        $("modelAliasesCount").textContent = tr(rows.length + " 组", rows.length + " groups");
+      }
+      if ($("modelAliasesSummary")) {
+        $("modelAliasesSummary").textContent = tr(
+          "直接传 Claude / Codex 官方模型名自动映射 · 均受白名单与禁用规则管控",
+          "Pass Claude / Codex model IDs directly · enforced by allowlists & disables"
+        );
+      }
+      tbody.innerHTML = rows.map((r) => (
+        '<tr>' +
+          '<td class="mono" style="font-weight:500;">' + esc(r.target) + '</td>' +
+          '<td><div class="alias-chips">' + r.aliases.map((a) => '<span class="alias-chip">' + esc(a) + '</span>').join("") + '</div></td>' +
+          '<td style="color:var(--fg-muted);font-size:12px;">' + esc(r.note) + '</td>' +
+        '</tr>'
+      )).join("");
+      if ($("modelAliasesFoot")) {
+        $("modelAliasesFoot").innerHTML = tr(
+          '支持前缀剥离（如 <code>quick/</code>）与思考强度后缀（<code>-low</code> / <code>-medium</code> / <code>-high</code> / <code>-max</code> / <code>-thinking</code> / <code>[effort=...]</code>）；所有别名均严格受上方启停开关与子密钥白名单管控。',
+          'Supports provider prefixes (e.g. <code>quick/</code>) and effort suffixes (<code>-low</code> / <code>-medium</code> / <code>-high</code> / <code>-max</code> / <code>-thinking</code> / <code>[effort=...]</code>); all aliases obey the toggles above and sub-key allowlists.'
+        );
+      }
+    }
+    if ($("modelAliasesToggleBtn") && $("modelAliasesBox")) {
+      $("modelAliasesToggleBtn").onclick = () => {
+        const isOpen = $("modelAliasesBox").classList.toggle("open");
+        $("modelAliasesToggleBtn").setAttribute("aria-expanded", isOpen ? "true" : "false");
+      };
     }
 
     function syncPgModelOptions() {
