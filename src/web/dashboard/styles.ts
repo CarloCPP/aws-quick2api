@@ -600,12 +600,31 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
     :root[data-theme="dark"] .pill-err { color: #f87171; background: rgba(239,68,68,0.16); }
     .sig-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-height: 19px; }
     .conv-hash-chip {
-      display: inline-flex; align-items: center; padding: 0 5px; height: 18px;
+      display: inline-flex; align-items: center; padding: 0 6px 0 5px; height: 18px;
       border-radius: 4px; border: 1px solid var(--border); background: var(--subtle);
       color: var(--fg-muted); font-size: 10.5px; font-weight: 500; line-height: 1;
-      letter-spacing: 0.01em; cursor: pointer; white-space: nowrap; gap: 0;
+      letter-spacing: 0.01em; cursor: pointer; white-space: nowrap; gap: 4px;
       transition: background-color 0.12s, color 0.12s, border-color 0.12s;
     }
+    .conv-dot {
+      width: 5.5px; height: 5.5px; border-radius: 50%; flex-shrink: 0; opacity: 0.85;
+    }
+    .conv-dot-0 { background: #6366f1; }
+    .conv-dot-1 { background: #0d9488; }
+    .conv-dot-2 { background: #d97706; }
+    .conv-dot-3 { background: #e11d48; }
+    .conv-dot-4 { background: #7c3aed; }
+    .conv-dot-5 { background: #0284c7; }
+    .conv-dot-6 { background: #059669; }
+    .conv-dot-7 { background: #64748b; }
+    :root[data-theme="dark"] .conv-dot-0 { background: #818cf8; }
+    :root[data-theme="dark"] .conv-dot-1 { background: #2dd4bf; }
+    :root[data-theme="dark"] .conv-dot-2 { background: #fbbf24; }
+    :root[data-theme="dark"] .conv-dot-3 { background: #fb7185; }
+    :root[data-theme="dark"] .conv-dot-4 { background: #a78bfa; }
+    :root[data-theme="dark"] .conv-dot-5 { background: #38bdf8; }
+    :root[data-theme="dark"] .conv-dot-6 { background: #34d399; }
+    :root[data-theme="dark"] .conv-dot-7 { background: #94a3b8; }
     .conv-hash-chip:hover {
       color: var(--fg); border-color: var(--border-strong); background: var(--panel-hover);
     }

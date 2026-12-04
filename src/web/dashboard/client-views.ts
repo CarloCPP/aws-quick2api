@@ -12,6 +12,16 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
       return "—";
     }
 
+    function convDotIdx(conv) {
+      let h = 2166136261;
+      const s = String(conv || "");
+      for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return (h >>> 0) % 8;
+    }
+
     function renderLogsTable() {
       const accFilter = $("logAccountFilter").value;
       const typeFilter = $("logFilterSelect").value;
@@ -110,7 +120,7 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
             ? tr("当前已按此会话筛选 · 点击取消筛选", "Filtering by this session · click to clear")
             : tr("会话指纹 #" + convRaw + " · 点击一键筛选同会话请求", "Session #" + convRaw + " · click to filter same-session requests");
           ctxSubParts.unshift(
-            '<button type="button" class="conv-hash-chip mono' + (isConvActive ? ' active' : '') + '" data-click="filterLogByConv" data-arg="' + esc(convRaw) + '" title="' + esc(convTip) + '">#' + esc(convShort) + '</button>'
+            '<button type="button" class="conv-hash-chip mono' + (isConvActive ? ' active' : '') + '" data-click="filterLogByConv" data-arg="' + esc(convRaw) + '" title="' + esc(convTip) + '"><span class="conv-dot conv-dot-' + convDotIdx(convRaw) + '" aria-hidden="true"></span>#' + esc(convShort) + '</button>'
           );
         }
 
@@ -286,7 +296,7 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
           row(
             esc(tr('会话指纹', 'Conversation Hash')),
             fp.conversation
-              ? '<button type="button" class="conv-hash-chip mono" data-click="filterLogByConv" data-arg="' + esc(fp.conversation) + '" title="' + esc(tr("点击按此会话筛选请求日志", "Click to filter logs by this session")) + '">#' + esc(fp.conversation) + '</button>'
+              ? '<button type="button" class="conv-hash-chip mono" data-click="filterLogByConv" data-arg="' + esc(fp.conversation) + '" title="' + esc(tr("点击按此会话筛选请求日志", "Click to filter logs by this session")) + '"><span class="conv-dot conv-dot-' + convDotIdx(fp.conversation) + '" aria-hidden="true"></span>#' + esc(fp.conversation) + '</button>'
               : '—'
           ) +
           row(esc(tr('前缀指纹 (上轮 → 本轮)', 'Prefix Hash (Prev → Cur)')), esc(fp.priorPrefix || '—') + ' → ' + esc(fp.currentPrefix || '—')) +
