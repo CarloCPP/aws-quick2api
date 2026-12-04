@@ -7,7 +7,6 @@ import {
   getOAuthFlowStatus,
   isPermanentOAuthRevocationError,
   listOAuthCloudSessions,
-  listOAuthRunThreadIds,
   parseOAuthCredential,
   purgeDeletedOAuthSessions,
   serializeOAuthCredential,
@@ -1314,19 +1313,8 @@ export async function tryHandleWebAdminRoute(
   const clearCloudForTarget = async (target: ReturnType<typeof keyPool.allManagedKeys>[number]) => {
     const cred = parseQuickCredential(target.rawKey);
     const list = await listCloudSessionsForTarget(target);
-    const idSet = new Set(list.map((s) => s.id));
-    let runsOk = true;
-    let runsError: string | undefined;
-    if (cred.mode === "oauth" && cred.oauth) {
-      try {
-        const runThreadIds = await listOAuthRunThreadIds(cred.oauth, 200, target.proxyUrl);
-        for (const tid of runThreadIds) idSet.add(tid);
-      } catch (err) {
-        runsOk = false;
-        runsError = err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160);
-      }
-    }
-    const allIds = [...idSet];
+    const allIds = [...new Set(list.map((s) => s.id))];
+    const runsOk = true;
     const deletedViaWs = allIds.length > 0
       ? await engine.deleteCloudSessionsForKey(target.rawKey, allIds, target.proxyUrl)
       : [];
@@ -1356,13 +1344,8 @@ export async function tryHandleWebAdminRoute(
     }
     const softRemaining = Math.max(0, allIds.length - deletedSet.size);
     const remaining = purgeOk ? softRemaining : allIds.length;
-    const partial = !runsOk || !purgeOk || softRemaining > 0;
-    const warning = [
-      !runsOk ? `api/runs failed: ${runsError}` : "",
-      !purgeOk ? `hard-purge failed: ${purgeError}` : "",
-    ]
-      .filter(Boolean)
-      .join("; ");
+    const partial = !purgeOk || softRemaining > 0;
+    const warning = !purgeOk ? `hard-purge failed: ${purgeError}` : "";
     keyPool.updateSlotQuotaCache(target.rawKey, undefined, undefined, undefined, {
       cloudSessionCount: remaining,
     });

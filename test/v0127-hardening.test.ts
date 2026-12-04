@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -1694,8 +1694,9 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     const { clientIpOf } = await import("../src/web/admin-auth.js");
     const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
 
-    // 1. P0-01: package.json & update-checker report 0.1.30
-    assert.equal(readPackageVersion(), "0.1.30");
+    // 1. P0-01: update-checker reports the exact semver version from package.json
+    const pkgJson = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")) as { version: string };
+    assert.equal(readPackageVersion(), pkgJson.version);
 
     // 2. P1-11: redactSecrets covers semicolon Web cookies, single-token proxies, OIDC refresh tokens & email masking
     const redactedWeb = redactSecrets(
